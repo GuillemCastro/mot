@@ -270,8 +270,8 @@ mod tests {
         assert_eq!(OPENED.load(Ordering::SeqCst), 1);
         assert!(start.auth_url.contains(&format!("state={}", start.state)));
 
-        assert!(svc.begin_oauth("openai").await.is_err());
-        assert!(svc.complete_oauth("openai", &start, "c#s").await.is_err());
+        assert!(svc.begin_oauth("gateway").await.is_err());
+        assert!(svc.complete_oauth("gateway", &start, "c#s").await.is_err());
         // A forged state fails locally, before any network access.
         let err = svc
             .complete_oauth("anthropic", &start, "code#forged")

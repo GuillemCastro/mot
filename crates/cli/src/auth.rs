@@ -300,11 +300,11 @@ mod tests {
         let flow = flow();
         let mut p = Script::new(&[], &["or-key"]);
         let mut out = Vec::new();
-        login(&flow, Some(" OpenRouter "), &mut p, &no_env, &mut out)
+        login(&flow, Some(" Gateway "), &mut p, &no_env, &mut out)
             .await
             .unwrap();
         assert_eq!(
-            flow.store().get("openrouter").unwrap(),
+            flow.store().get("gateway").unwrap(),
             Some(StoredCredential::ApiKey {
                 key: "or-key".into()
             })
@@ -430,15 +430,15 @@ mod tests {
     fn logout_removes_one_provider_reports_missing_ones_and_supports_all() {
         let flow = flow();
         flow.save_api_key("anthropic", "a").unwrap();
-        flow.save_api_key("openai", "o").unwrap();
+        flow.save_api_key("other", "o").unwrap();
         flow.save_api_key("my-gateway", "g").unwrap();
 
         let mut out = Vec::new();
-        logout(&flow, Some("openai"), false, &no_env, &mut out).unwrap();
-        logout(&flow, Some("openai"), false, &no_env, &mut out).unwrap();
+        logout(&flow, Some("other"), false, &no_env, &mut out).unwrap();
+        logout(&flow, Some("other"), false, &no_env, &mut out).unwrap();
         let out = text(out);
-        assert!(out.contains("Signed out of openai."), "{out}");
-        assert!(out.contains("No stored credentials for openai."), "{out}");
+        assert!(out.contains("Signed out of other."), "{out}");
+        assert!(out.contains("No stored credentials for other."), "{out}");
 
         let mut out = Vec::new();
         logout(&flow, None, true, &no_env, &mut out).unwrap();
@@ -478,7 +478,8 @@ mod tests {
             )
             .unwrap();
         flow.save_api_key("my-gateway", "SECRET-G").unwrap();
-        let env = |k: &str| (k == "OPENAI_API_KEY").then(|| "SECRET-E".to_string());
+        flow.save_api_key("other", "SECRET-O").unwrap();
+        let env = |k: &str| (k == "MY_GATEWAY_API_KEY").then(|| "SECRET-E".to_string());
         let rows = flow.auth_status_with(&env, None, 0);
         assert_eq!(
             rows.iter()
@@ -499,13 +500,22 @@ mod tests {
             row("anthropic").contains("access token expires in 2h 5m"),
             "{out}"
         );
-        assert!(row("my-gateway").contains("keyring (api_key)"), "{out}");
+        assert!(row("other").contains("keyring (api_key)"), "{out}");
         assert!(
-            row("openai").contains("env") && row("openai").contains("OPENAI_API_KEY"),
+            row("my-gateway").contains("env") && row("my-gateway").contains("MY_GATEWAY_API_KEY"),
             "{out}"
         );
-        assert!(row("openrouter").contains("unauthenticated"), "{out}");
         assert!(!out.contains("SECRET"), "{out}");
+
+        // Nothing configured: Anthropic is still listed, as unauthenticated.
+        let mut out = Vec::new();
+        status(
+            &self::flow().auth_status_with(&no_env, None, 0),
+            0,
+            &mut out,
+        )
+        .unwrap();
+        assert!(text(out).contains("anthropic  unauthenticated"));
     }
 
     #[test]

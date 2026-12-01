@@ -1594,7 +1594,7 @@ mod tests {
             );
         }
         // No entry for the active provider.
-        let mut s = state_with_auth(vec![auth_entry("openai", AuthSource::Env)]);
+        let mut s = state_with_auth(vec![auth_entry("my-gateway", AuthSource::Env)]);
         let out = screen(&mut s, 100, 10);
         assert!(out.last().unwrap().contains("claude-sonnet-5-5 no-auth │"));
     }
@@ -1647,8 +1647,12 @@ mod tests {
         assert!(list.iter().any(|l| l.contains("Anthropic")));
         assert!(list.iter().any(|l| l.contains("Custom provider…")));
 
-        press(&mut s, crossterm::event::KeyCode::Down); // OpenAI: straight to the key
+        press(&mut s, crossterm::event::KeyCode::Down); // Custom provider…
         press(&mut s, crossterm::event::KeyCode::Enter);
+        for c in "my-gateway".chars() {
+            press(&mut s, crossterm::event::KeyCode::Char(c));
+        }
+        press(&mut s, crossterm::event::KeyCode::Enter); // straight to the key
         for c in "sk-hunter2".chars() {
             press(&mut s, crossterm::event::KeyCode::Char(c));
         }
@@ -1720,7 +1724,7 @@ mod tests {
     #[test]
     fn logout_modal_lists_stored_credentials_and_notes_external_ones() {
         let anthropic = auth_entry("anthropic", AuthSource::Keyring(CredentialKind::OAuth));
-        let env = auth_entry("openai", AuthSource::Env);
+        let env = auth_entry("my-gateway", AuthSource::Env);
         let mut s = state_with_auth(vec![anthropic.clone()]);
         s.composer.insert_str("/logout ");
         press(&mut s, crossterm::event::KeyCode::Enter);
@@ -1739,7 +1743,7 @@ mod tests {
         );
         assert!(
             out.iter()
-                .any(|l| l.contains("openai — env (unset the variable)")),
+                .any(|l| l.contains("my-gateway — env (unset the variable)")),
             "{out:?}"
         );
 

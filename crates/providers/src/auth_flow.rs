@@ -16,7 +16,7 @@ use crate::credentials::{
 };
 
 /// Providers shown in `auth status` even when nothing is configured.
-const KNOWN_PROVIDERS: [&str; 3] = ["anthropic", "openai", "openrouter"];
+const KNOWN_PROVIDERS: [&str; 1] = ["anthropic"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthFlowError {
@@ -232,22 +232,22 @@ mod tests {
     #[test]
     fn api_keys_are_trimmed_validated_and_stored_under_the_provider() {
         let flow = flow();
-        flow.save_api_key(" OpenRouter ", "  sk-or-1 \n").unwrap();
+        flow.save_api_key(" Gateway ", "  sk-or-1 \n").unwrap();
         assert_eq!(
-            flow.store().get("openrouter").unwrap(),
+            flow.store().get("gateway").unwrap(),
             Some(StoredCredential::ApiKey {
                 key: "sk-or-1".into()
             })
         );
         assert!(matches!(
-            flow.save_api_key("openai", "  "),
+            flow.save_api_key("other", "  "),
             Err(AuthFlowError::EmptyKey)
         ));
         assert!(matches!(
             flow.save_api_key("bad id", "k"),
             Err(AuthFlowError::Store(StoreError::InvalidProvider(_)))
         ));
-        assert_eq!(flow.store().get("openai").unwrap(), None);
+        assert_eq!(flow.store().get("other").unwrap(), None);
     }
 
     #[test]
@@ -382,11 +382,11 @@ mod tests {
         let flow = flow();
         flow.save_api_key("anthropic", "a").unwrap();
         flow.save_api_key("my-gateway", "g").unwrap();
-        flow.save_api_key("openai", "o").unwrap();
+        flow.save_api_key("other", "o").unwrap();
 
-        assert!(flow.logout("openai").unwrap());
+        assert!(flow.logout("other").unwrap());
         assert!(
-            !flow.logout("openai").unwrap(),
+            !flow.logout("other").unwrap(),
             "second logout finds nothing"
         );
 
@@ -409,8 +409,9 @@ mod tests {
                 },
             )
             .unwrap();
-        flow.save_api_key("my-gateway", "SECRET-KEY").unwrap();
-        let env = |k: &str| (k == "OPENAI_API_KEY").then(|| "SECRET-ENV".to_string());
+        flow.save_api_key("other", "SECRET-KEY").unwrap();
+        flow.save_api_key("my-gateway", "SECRET-KEYRING").unwrap();
+        let env = |k: &str| (k == "MY_GATEWAY_API_KEY").then(|| "SECRET-ENV".to_string());
 
         let rows = flow.auth_status_with(&env, None, 0);
         let by = |p: &str| rows.iter().find(|r| r.provider == p).unwrap();
@@ -419,15 +420,15 @@ mod tests {
             AuthStatus::Keyring(CredentialKind::OAuth)
         );
         assert_eq!(by("anthropic").expires_at, Some(4242));
-        assert_eq!(
-            by("openai").status,
-            AuthStatus::Env {
-                var: "OPENAI_API_KEY".into()
-            }
-        );
-        assert_eq!(by("openrouter").status, AuthStatus::Unauthenticated);
+        // The environment wins over the keyring for custom providers too.
         assert_eq!(
             by("my-gateway").status,
+            AuthStatus::Env {
+                var: "MY_GATEWAY_API_KEY".into()
+            }
+        );
+        assert_eq!(
+            by("other").status,
             AuthStatus::Keyring(CredentialKind::ApiKey)
         );
         assert!(!format!("{rows:?}").contains("SECRET"));
@@ -449,7 +450,7 @@ mod tests {
         assert!(bare.iter().all(|r| r.status == AuthStatus::Unauthenticated));
         assert_eq!(
             bare.iter().map(|r| r.provider.as_str()).collect::<Vec<_>>(),
-            ["anthropic", "openai", "openrouter"]
+            ["anthropic"]
         );
     }
 }

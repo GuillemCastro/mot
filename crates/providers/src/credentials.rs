@@ -334,8 +334,6 @@ pub struct ProviderAuth {
 pub fn env_vars(provider: &str) -> Vec<String> {
     match provider {
         "anthropic" => vec!["ANTHROPIC_OAUTH_TOKEN".into(), "ANTHROPIC_API_KEY".into()],
-        "openai" => vec!["OPENAI_API_KEY".into()],
-        "openrouter" => vec!["OPENROUTER_API_KEY".into()],
         other => {
             let id: String = other
                 .chars()
@@ -480,8 +478,8 @@ mod tests {
     fn provider_ids_are_normalised_and_validated() {
         let store = store();
         let cred = StoredCredential::ApiKey { key: "k".into() };
-        store.set("  OpenAI ", &cred).unwrap();
-        assert_eq!(store.get("openai").unwrap(), Some(cred.clone()));
+        store.set("  Gateway ", &cred).unwrap();
+        assert_eq!(store.get("gateway").unwrap(), Some(cred.clone()));
         for bad in [
             "",
             "  ",
@@ -516,10 +514,10 @@ mod tests {
     #[test]
     fn a_corrupt_entry_is_an_error_naming_the_fix() {
         let backend = Arc::new(MemoryBackend::default());
-        backend.set("openai", "{not json").unwrap();
+        backend.set("gateway", "{not json").unwrap();
         let store = CredentialStore::with_backend(backend);
-        let err = store.get("openai").unwrap_err().to_string();
-        assert!(err.contains("mot logout openai"), "{err}");
+        let err = store.get("gateway").unwrap_err().to_string();
+        assert!(err.contains("mot logout gateway"), "{err}");
     }
 
     #[test]
@@ -527,7 +525,7 @@ mod tests {
         let store = store();
         store
             .set(
-                "openai",
+                "gateway",
                 &StoredCredential::ApiKey {
                     key: "from-keyring".into(),
                 },
@@ -535,8 +533,8 @@ mod tests {
             .unwrap();
 
         let r = resolve_secret(
-            "openai",
-            &env(&[("OPENAI_API_KEY", " from-env \n")]),
+            "gateway",
+            &env(&[("GATEWAY_API_KEY", " from-env \n")]),
             &store,
         )
         .unwrap()
@@ -545,19 +543,19 @@ mod tests {
         assert_eq!(
             r.status,
             AuthStatus::Env {
-                var: "OPENAI_API_KEY".into()
+                var: "GATEWAY_API_KEY".into()
             }
         );
 
         // A blank variable does not shadow the keyring entry.
-        let r = resolve_secret("openai", &env(&[("OPENAI_API_KEY", "  ")]), &store)
+        let r = resolve_secret("gateway", &env(&[("GATEWAY_API_KEY", "  ")]), &store)
             .unwrap()
             .unwrap();
         assert_eq!(r.secret, "from-keyring");
         assert_eq!(r.status, AuthStatus::Keyring(CredentialKind::ApiKey));
 
         assert_eq!(
-            resolve_secret("openrouter", &env(&[]), &store).unwrap(),
+            resolve_secret("unset-provider", &env(&[]), &store).unwrap(),
             None
         );
     }

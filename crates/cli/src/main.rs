@@ -65,7 +65,7 @@ enum Command {
     Models,
     /// Sign in to a provider; credentials go to the OS keyring
     Login {
-        /// Provider id (anthropic, openai, openrouter, or a custom id) [default: anthropic]
+        /// Provider id [default: anthropic]
         #[arg(value_parser = NonEmptyStringValueParser::new())]
         provider: Option<String>,
     },

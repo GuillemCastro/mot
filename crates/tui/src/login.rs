@@ -17,11 +17,7 @@ const BACKEND_STOPPED: &str = "The backend stopped responding.";
 
 const ANTHROPIC: &str = "anthropic";
 /// `(id, label)` of the providers offered in the list, before "Custom provider…".
-pub const PROVIDERS: [(&str, &str); 3] = [
-    (ANTHROPIC, "Anthropic"),
-    ("openai", "OpenAI"),
-    ("openrouter", "OpenRouter"),
-];
+pub const PROVIDERS: [(&str, &str); 1] = [(ANTHROPIC, "Anthropic")];
 /// Index of the "Custom provider…" row.
 pub const CUSTOM_ROW: usize = PROVIDERS.len();
 
@@ -581,18 +577,14 @@ mod tests {
         }
     }
 
-    /// A modal on the API key step for `provider` (listed provider index).
-    fn at_api_key(index: usize) -> (LoginModal, ReqIds) {
+    /// A modal on the API key step for the custom provider `my-gateway`.
+    fn at_custom_key() -> (LoginModal, ReqIds) {
         let mut ids = ReqIds::default();
         let mut m = LoginModal::new();
-        for _ in 0..index {
-            press(&mut m, &mut ids, KeyCode::Down);
-        }
+        press(&mut m, &mut ids, KeyCode::Down); // Custom provider…
         press(&mut m, &mut ids, KeyCode::Enter);
-        if m.provider == ANTHROPIC {
-            press(&mut m, &mut ids, KeyCode::Down);
-            press(&mut m, &mut ids, KeyCode::Enter);
-        }
+        type_str(&mut m, &mut ids, "my-gateway");
+        press(&mut m, &mut ids, KeyCode::Enter);
         assert!(matches!(m.step, LoginStep::ApiKey { .. }));
         (m, ids)
     }
@@ -614,7 +606,9 @@ mod tests {
         press(&mut m, &mut ids, KeyCode::Down);
         assert_eq!(selected(&m), 0);
         press(&mut m, &mut ids, KeyCode::Down);
-        assert_eq!(selected(&m), 1);
+        assert_eq!(selected(&m), CUSTOM_ROW);
+        press(&mut m, &mut ids, KeyCode::Down);
+        assert_eq!(selected(&m), 0, "wraps down to Anthropic");
         assert_eq!(press(&mut m, &mut ids, KeyCode::Esc), ModalKey::Close);
     }
 
@@ -626,10 +620,8 @@ mod tests {
         assert_eq!(m.provider, "anthropic");
         assert!(matches!(m.step, LoginStep::Method { selected: 0 }));
 
-        let mut m = LoginModal::new();
-        press(&mut m, &mut ids, KeyCode::Down);
-        press(&mut m, &mut ids, KeyCode::Enter);
-        assert_eq!(m.provider, "openai");
+        let (m, _) = at_custom_key();
+        assert_eq!(m.provider, "my-gateway");
         assert!(matches!(m.step, LoginStep::ApiKey { .. }));
     }
 
@@ -646,21 +638,13 @@ mod tests {
         press(&mut m, &mut ids, KeyCode::Esc);
         assert!(matches!(m.step, LoginStep::Provider { selected: 0 }));
 
-        // openai: key -> provider list (on its own row) -> closed.
-        let (mut m, mut ids) = at_api_key(1);
-        press(&mut m, &mut ids, KeyCode::Esc);
-        assert!(matches!(m.step, LoginStep::Provider { selected: 1 }));
+        // Esc on the provider list closes the modal.
         assert_eq!(press(&mut m, &mut ids, KeyCode::Esc), ModalKey::Close);
 
-        // custom: key -> id input (id kept) -> list.
-        let mut m = LoginModal::new();
-        press(&mut m, &mut ids, KeyCode::Up);
-        press(&mut m, &mut ids, KeyCode::Enter);
-        type_str(&mut m, &mut ids, "acme");
-        press(&mut m, &mut ids, KeyCode::Enter);
-        assert!(matches!(m.step, LoginStep::ApiKey { .. }));
+        // custom provider: key -> id input (id kept) -> list -> closed.
+        let (mut m, mut ids) = at_custom_key();
         press(&mut m, &mut ids, KeyCode::Esc);
-        assert!(matches!(&m.step, LoginStep::Custom { input } if input == "acme"));
+        assert!(matches!(&m.step, LoginStep::Custom { input } if input == "my-gateway"));
         press(&mut m, &mut ids, KeyCode::Esc);
         assert!(matches!(
             m.step,
@@ -668,6 +652,7 @@ mod tests {
                 selected: CUSTOM_ROW
             }
         ));
+        assert_eq!(press(&mut m, &mut ids, KeyCode::Esc), ModalKey::Close);
     }
 
     #[test]
@@ -705,9 +690,9 @@ mod tests {
         assert!(matches!(&m.step, LoginStep::Custom { input } if input.is_empty()));
 
         // Normalised: trimmed + lowercased.
-        type_str(&mut m, &mut ids, "  OpenAI-Compat ");
+        type_str(&mut m, &mut ids, "  My-Gateway ");
         press(&mut m, &mut ids, KeyCode::Enter);
-        assert_eq!(m.provider, "openai-compat");
+        assert_eq!(m.provider, "my-gateway");
         assert!(matches!(m.step, LoginStep::ApiKey { .. }));
 
         // A custom id of "anthropic" still gets the method step.
@@ -721,7 +706,7 @@ mod tests {
 
     #[test]
     fn api_key_enter_moves_the_exact_key_into_the_effect() {
-        let (mut m, mut ids) = at_api_key(1);
+        let (mut m, mut ids) = at_custom_key();
         // Empty key: Enter does nothing.
         assert_eq!(press(&mut m, &mut ids, KeyCode::Enter), ModalKey::Stay);
 
@@ -734,7 +719,7 @@ mod tests {
             sent,
             ModalKey::Send(Effect::SaveApiKey {
                 req: 1,
-                provider: "openai".into(),
+                provider: "my-gateway".into(),
                 key: Secret::new("sk-abcZ-tail"),
             })
         );
@@ -747,7 +732,7 @@ mod tests {
 
     #[test]
     fn ctrl_u_clears_the_key_and_masking_never_shows_it() {
-        let (mut m, mut ids) = at_api_key(1);
+        let (mut m, mut ids) = at_custom_key();
         type_str(&mut m, &mut ids, "sk-secret");
         let LoginStep::ApiKey { key: k } = &m.step else {
             panic!("api key step");
@@ -767,17 +752,20 @@ mod tests {
 
     #[test]
     fn saving_a_key_succeeds_with_a_notice_and_the_unsupported_hint() {
-        let (mut m, mut ids) = at_api_key(1);
+        let (mut m, mut ids) = at_custom_key();
         type_str(&mut m, &mut ids, "k");
         press(&mut m, &mut ids, KeyCode::Enter);
         // Typing while busy is ignored; Esc is not (abandon).
         type_str(&mut m, &mut ids, "zzz");
-        let entries = vec![entry("openai", AuthSource::Keyring(CredentialKind::ApiKey))];
+        let entries = vec![entry(
+            "my-gateway",
+            AuthSource::Keyring(CredentialKind::ApiKey),
+        )];
         let done = m.reply(1, AuthReply::Entries(Ok(entries.clone()))).unwrap();
         assert_eq!(done.entries, entries);
         assert_eq!(
             done.notice,
-            format!("Saved API key for openai (api-key). {UNSUPPORTED_HINT}")
+            format!("Saved API key for my-gateway (api-key). {UNSUPPORTED_HINT}")
         );
     }
 
@@ -796,7 +784,7 @@ mod tests {
 
     #[test]
     fn key_save_errors_show_inline_and_allow_retry() {
-        let (mut m, mut ids) = at_api_key(2);
+        let (mut m, mut ids) = at_custom_key();
         type_str(&mut m, &mut ids, "bad");
         press(&mut m, &mut ids, KeyCode::Enter);
         assert!(
@@ -938,8 +926,8 @@ mod tests {
     fn status() -> Vec<AuthEntry> {
         vec![
             entry("anthropic", AuthSource::Keyring(CredentialKind::OAuth)),
-            entry("openai", AuthSource::Env),
-            entry("openrouter", AuthSource::Keyring(CredentialKind::ApiKey)),
+            entry("corp-proxy", AuthSource::Env),
+            entry("my-gateway", AuthSource::Keyring(CredentialKind::ApiKey)),
             entry("legacy", AuthSource::Legacy),
             entry("nothing", AuthSource::None),
         ]
@@ -956,9 +944,9 @@ mod tests {
 
         assert!(m.reply(1, AuthReply::Status(status()), &[]).is_none());
         let removable: Vec<_> = m.removable().iter().map(|e| e.provider.as_str()).collect();
-        assert_eq!(removable, ["anthropic", "openrouter"]);
+        assert_eq!(removable, ["anthropic", "my-gateway"]);
         let external: Vec<_> = m.external().iter().map(|e| e.provider.as_str()).collect();
-        assert_eq!(external, ["openai", "legacy"]);
+        assert_eq!(external, ["corp-proxy", "legacy"]);
         assert_eq!(m.key(key(KeyCode::Esc), &mut ids), ModalKey::Close);
     }
 
@@ -973,19 +961,19 @@ mod tests {
             sent,
             ModalKey::Send(Effect::Logout {
                 req: 2,
-                provider: "openrouter".into()
+                provider: "my-gateway".into()
             })
         );
         assert!(m.is_busy());
         // Busy: further Enter is ignored.
         assert_eq!(m.key(key(KeyCode::Enter), &mut ids), ModalKey::Stay);
 
-        let after = vec![entry("openrouter", AuthSource::None)];
+        let after = vec![entry("my-gateway", AuthSource::None)];
         let done = m
             .reply(2, AuthReply::Entries(Ok(after.clone())), &[])
             .unwrap();
         assert_eq!(done.entries, after);
-        assert_eq!(done.notice, "Signed out of openrouter.");
+        assert_eq!(done.notice, "Signed out of my-gateway.");
     }
 
     #[test]

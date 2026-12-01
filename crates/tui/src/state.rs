@@ -1657,7 +1657,7 @@ mod tests {
         assert_eq!(s.entries.len(), 1);
 
         // Another provider being signed in does not count.
-        let s = state_with_auth(vec![auth_entry("openai", AuthSource::Env)]);
+        let s = state_with_auth(vec![auth_entry("my-gateway", AuthSource::Env)]);
         assert_eq!(s.auth_badge(), "no-auth");
         assert_eq!(s.entries.len(), 1);
 
@@ -1707,7 +1707,9 @@ mod tests {
         let mut s = state_with_auth(Vec::new());
         type_str(&mut s, "/login ");
         s.handle_key(key(KeyCode::Enter));
-        s.handle_key(key(KeyCode::Down)); // openai
+        s.handle_key(key(KeyCode::Down)); // Custom provider…
+        s.handle_key(key(KeyCode::Enter));
+        type_str(&mut s, "my-gateway");
         s.handle_key(key(KeyCode::Enter)); // API key step
         type_str(&mut s, "k");
         s.handle_key(key(KeyCode::Enter)); // req 1
