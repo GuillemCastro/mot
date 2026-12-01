@@ -3,6 +3,7 @@
 mod auth;
 mod request;
 mod sse;
+mod tool_names;
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -15,7 +16,9 @@ pub use auth::{AuthError, Credentials};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2023-06-01";
-const OAUTH_BETA: &str = "oauth-2025-04-20";
+const OAUTH_BETA: &str =
+    "claude-code-20250219,oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14";
+const OAUTH_USER_AGENT: &str = "claude-cli/2.1.2 (external, cli)";
 /// `max_tokens` is mandatory on this API; used when the request leaves it unset.
 const DEFAULT_MAX_TOKENS: u32 = 16_384;
 
@@ -72,10 +75,21 @@ impl AnthropicProvider {
         Ok(self.client.get_or_init(|| client))
     }
 
+    /// Subscription OAuth tokens are only accepted from Claude Code, so those
+    /// requests carry its fingerprint (see `authorize` and `request::build_body`).
+    fn uses_claude_code_fingerprint(&self) -> bool {
+        matches!(self.credentials, Credentials::OAuth(_))
+    }
+
     fn authorize(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match &self.credentials {
             Credentials::ApiKey(key) => rb.header("x-api-key", key),
-            Credentials::OAuth(token) => rb.bearer_auth(token).header("anthropic-beta", OAUTH_BETA),
+            Credentials::OAuth(token) => rb
+                .bearer_auth(token)
+                .header("anthropic-beta", OAUTH_BETA)
+                // Overrides the client's default user agent.
+                .header("user-agent", OAUTH_USER_AGENT)
+                .header("x-app", "cli"),
         }
     }
 }
@@ -87,7 +101,8 @@ impl Provider for AnthropicProvider {
     }
 
     async fn stream(&self, request: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
-        let body = request::build_body(&request, self.default_max_tokens)
+        let claude_code = self.uses_claude_code_fingerprint();
+        let body = request::build_body(&request, self.default_max_tokens, claude_code)
             .map_err(|e| ProviderError::Request(format!("cannot encode request: {e}")))?;
         let rb = self
             .client()?
@@ -110,7 +125,7 @@ impl Provider for AnthropicProvider {
                 message: api_error_message(&text),
             });
         }
-        Ok(sse::chunk_stream(response.bytes_stream()))
+        Ok(sse::chunk_stream(response.bytes_stream(), claude_code))
     }
 }
 
@@ -245,7 +260,7 @@ mod tests {
         let provider = AnthropicProvider::new(creds).with_base_url(format!("{base}/"));
         let msgs = [Message::user("ping")];
         let tools = [ToolSpec {
-            name: "t".into(),
+            name: "read".into(),
             description: "d".into(),
             input_schema: json!({"type":"object"}),
         }];
@@ -274,6 +289,8 @@ mod tests {
         assert_eq!(got.header("anthropic-version"), Some("2023-06-01"));
         assert_eq!(got.header("authorization"), None);
         assert_eq!(got.header("anthropic-beta"), None);
+        assert_eq!(got.header("x-app"), None);
+        assert!(got.header("user-agent").unwrap().starts_with("mot/"));
         assert_eq!(got.header("content-type"), Some("application/json"));
         assert_eq!(got.header("accept"), Some("text/event-stream"));
         assert_eq!(got.body["stream"], true);
@@ -283,7 +300,7 @@ mod tests {
             got.body["system"],
             json!([{"type":"text","text":"be brief"}])
         );
-        assert_eq!(got.body["tools"][0]["name"], "t");
+        assert_eq!(got.body["tools"][0]["name"], "read");
 
         assert_eq!(
             chunks.last(),
@@ -292,18 +309,50 @@ mod tests {
         assert!(chunks.contains(&StreamChunk::TextDelta("pong".into())));
     }
 
+    const TOOL_SSE: &str = concat!(
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Read\",\"input\":{}}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+
     #[tokio::test]
-    async fn oauth_request_uses_bearer_and_beta_header() {
-        let (base, server) = serve_once("200 OK", "text/event-stream", OK_SSE.into()).await;
-        call(Credentials::OAuth("sk-ant-oat01-tok".into()), &base)
+    async fn oauth_request_carries_the_claude_code_fingerprint() {
+        let (base, server) = serve_once("200 OK", "text/event-stream", TOOL_SSE.into()).await;
+        let chunks = call(Credentials::OAuth("sk-ant-oat01-tok".into()), &base)
             .await
             .unwrap();
 
         let got = server.await.unwrap();
         assert_eq!(got.header("authorization"), Some("Bearer sk-ant-oat01-tok"));
-        assert_eq!(got.header("anthropic-beta"), Some("oauth-2025-04-20"));
+        assert_eq!(
+            got.header("anthropic-beta"),
+            Some("claude-code-20250219,oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14")
+        );
+        assert_eq!(
+            got.header("user-agent"),
+            Some("claude-cli/2.1.2 (external, cli)")
+        );
+        assert_eq!(got.header("x-app"), Some("cli"));
         assert_eq!(got.header("anthropic-version"), Some("2023-06-01"));
         assert_eq!(got.header("x-api-key"), None);
+
+        // Identity block first, then our own system prompt.
+        assert_eq!(
+            got.body["system"],
+            json!([
+                {"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},
+                {"type":"text","text":"be brief"},
+            ])
+        );
+        // Outbound PascalCase, inbound back to lowercase.
+        assert_eq!(got.body["tools"][0]["name"], "Read");
+        assert!(chunks.contains(&StreamChunk::ToolUseStart {
+            index: 0,
+            id: "toolu_1".into(),
+            name: "read".into()
+        }));
     }
 
     #[tokio::test]

@@ -11,6 +11,8 @@ use futures_util::{Stream, StreamExt};
 use mot_core::{ChunkStream, ProviderError, StopReason, StreamChunk, Usage};
 use serde::Deserialize;
 
+use super::tool_names;
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Event {
@@ -115,15 +117,25 @@ enum Block {
     Ignored,
 }
 
-#[derive(Default)]
 pub(super) struct Parser {
     open: HashMap<u32, Block>,
     /// Cumulative usage already emitted; `Usage` chunks carry deltas.
     reported: Usage,
+    /// Map Claude Code's PascalCase tool names back to ours.
+    claude_code: bool,
     pub(super) finished: bool,
 }
 
 impl Parser {
+    pub(super) fn new(claude_code: bool) -> Self {
+        Self {
+            open: HashMap::new(),
+            reported: Usage::default(),
+            claude_code,
+            finished: false,
+        }
+    }
+
     /// Translate one SSE `data:` payload, appending chunks to `out`.
     pub(super) fn handle(
         &mut self,
@@ -161,6 +173,11 @@ impl Parser {
                         Block::Thinking
                     }
                     BlockStart::ToolUse { id, name } => {
+                        let name = if self.claude_code {
+                            tool_names::from_wire(&name).into_owned()
+                        } else {
+                            name
+                        };
                         out.push(StreamChunk::ToolUseStart { index, id, name });
                         Block::ToolUse
                     }
@@ -273,8 +290,9 @@ struct State<S> {
 }
 
 /// Adapt a raw HTTP body (any chunking) into normalized chunks. Ends after
-/// `message_stop`; a connection that closes earlier yields an error.
-pub(super) fn chunk_stream<S, B, E>(bytes: S) -> ChunkStream
+/// `message_stop`; a connection that closes earlier yields an error. With
+/// `claude_code`, built-in tool names are mapped from the PascalCase wire form.
+pub(super) fn chunk_stream<S, B, E>(bytes: S, claude_code: bool) -> ChunkStream
 where
     S: Stream<Item = Result<B, E>> + Send + 'static,
     B: AsRef<[u8]> + Send + 'static,
@@ -282,7 +300,7 @@ where
 {
     let state = State {
         events: Box::pin(bytes).eventsource(),
-        parser: Parser::default(),
+        parser: Parser::new(claude_code),
         queue: VecDeque::new(),
         scratch: Vec::new(),
         ended: false,
@@ -349,12 +367,20 @@ mod tests {
 
     /// Feed `raw` through the full byte-stream pipeline in `split`-byte pieces.
     async fn run(raw: &str, split: usize) -> Vec<Result<StreamChunk, ProviderError>> {
+        run_as(raw, split, false).await
+    }
+
+    async fn run_as(
+        raw: &str,
+        split: usize,
+        claude_code: bool,
+    ) -> Vec<Result<StreamChunk, ProviderError>> {
         let pieces: Vec<Result<Vec<u8>, std::convert::Infallible>> = raw
             .as_bytes()
             .chunks(split)
             .map(|c| Ok(c.to_vec()))
             .collect();
-        chunk_stream(futures_util::stream::iter(pieces))
+        chunk_stream(futures_util::stream::iter(pieces), claude_code)
             .collect()
             .await
     }
@@ -545,7 +571,7 @@ mod tests {
             async fn stream(&self, _: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
                 let piece: Result<Vec<u8>, std::convert::Infallible> =
                     Ok(self.0.clone().into_bytes());
-                Ok(chunk_stream(futures_util::stream::iter([piece])))
+                Ok(chunk_stream(futures_util::stream::iter([piece]), false))
             }
         }
 
@@ -747,5 +773,56 @@ mod tests {
         raw.push_str("event: ping\ndata: {\"type\":\"ping\"}\n\n");
         let items = ok(&raw, 1000).await;
         assert_eq!(items.len(), 5);
+    }
+
+    fn tool_call_sse(name: &str) -> String {
+        let start = format!(
+            r#"{{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"t","name":"{name}","input":{{}}}}}}"#
+        );
+        sse(&[
+            ("content_block_start", start.as_str()),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"a\":1}"}}"#,
+            ),
+            (
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":0}"#,
+            ),
+            STOP,
+        ])
+    }
+
+    fn started_name(chunks: Vec<Result<StreamChunk, ProviderError>>) -> String {
+        chunks
+            .into_iter()
+            .find_map(|c| match c {
+                Ok(StreamChunk::ToolUseStart { name, .. }) => Some(name),
+                _ => None,
+            })
+            .expect("a ToolUseStart chunk")
+    }
+
+    #[tokio::test]
+    async fn claude_code_mode_maps_builtin_tool_names_back_to_lowercase() {
+        for (wire, ours) in [
+            ("Read", "read"),
+            ("Write", "write"),
+            ("Edit", "edit"),
+            ("Bash", "bash"),
+            ("Grep", "grep"),
+            ("Glob", "glob"),
+            ("mcp__fs__Read", "mcp__fs__Read"),
+            ("use_skill", "use_skill"),
+        ] {
+            let got = started_name(run_as(&tool_call_sse(wire), 1000, true).await);
+            assert_eq!(got, ours, "wire name {wire}");
+        }
+    }
+
+    #[tokio::test]
+    async fn standard_mode_leaves_tool_names_alone() {
+        let got = started_name(run_as(&tool_call_sse("Read"), 1000, false).await);
+        assert_eq!(got, "Read");
     }
 }

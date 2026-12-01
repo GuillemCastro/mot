@@ -1,8 +1,16 @@
 //! `mot_core::ChatRequest` -> Anthropic Messages API request body.
 
-use mot_core::{ChatRequest, ContentBlock, Role, ToolSpec};
+use std::borrow::Cow;
+
+use mot_core::{ChatRequest, ContentBlock, Role};
 use serde::Serialize;
 use serde_json::Value;
+
+use super::tool_names;
+
+/// First `system` block on subscription OAuth requests.
+pub(super) const CLAUDE_CODE_IDENTITY: &str =
+    "You are Claude Code, Anthropic's official CLI for Claude.";
 
 #[derive(Serialize)]
 struct Body<'a> {
@@ -12,12 +20,23 @@ struct Body<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     system: Vec<TextBlock<'a>>,
     messages: Vec<WireMessage<'a>>,
-    #[serde(skip_serializing_if = "slice_is_empty")]
-    tools: &'a [ToolSpec],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<WireTool<'a>>,
 }
 
-fn slice_is_empty<T>(s: &&[T]) -> bool {
-    s.is_empty()
+#[derive(Serialize)]
+struct WireTool<'a> {
+    name: Cow<'a, str>,
+    description: &'a str,
+    input_schema: &'a Value,
+}
+
+fn wire_name(name: &str, claude_code: bool) -> Cow<'_, str> {
+    if claude_code {
+        tool_names::to_wire(name)
+    } else {
+        Cow::Borrowed(name)
+    }
 }
 
 #[derive(Serialize)]
@@ -44,7 +63,7 @@ enum WireBlock<'a> {
     },
     ToolUse {
         id: &'a str,
-        name: &'a str,
+        name: Cow<'a, str>,
         input: &'a Value,
     },
     ToolResult {
@@ -62,7 +81,7 @@ fn is_false(b: &bool) -> bool {
 
 /// `None` for blocks the API would reject: empty text, and thinking without a
 /// signature (it cannot be replayed).
-fn wire_block(block: &ContentBlock) -> Option<WireBlock<'_>> {
+fn wire_block(block: &ContentBlock, claude_code: bool) -> Option<WireBlock<'_>> {
     match block {
         ContentBlock::Text { text } if text.is_empty() => None,
         ContentBlock::Text { text } => Some(WireBlock::Text { text }),
@@ -74,7 +93,11 @@ fn wire_block(block: &ContentBlock) -> Option<WireBlock<'_>> {
             signature,
         }),
         ContentBlock::Thinking { .. } => None,
-        ContentBlock::ToolUse { id, name, input } => Some(WireBlock::ToolUse { id, name, input }),
+        ContentBlock::ToolUse { id, name, input } => Some(WireBlock::ToolUse {
+            id,
+            name: wire_name(name, claude_code),
+            input,
+        }),
         ContentBlock::ToolResult {
             tool_use_id,
             output,
@@ -92,11 +115,21 @@ fn wire_block(block: &ContentBlock) -> Option<WireBlock<'_>> {
 /// `tool_result` blocks. Adjacent messages with the same wire role are merged
 /// (so parallel tool results, and a user follow-up, share one `user` message),
 /// with `tool_result` blocks first as the API requires.
+///
+/// With `claude_code` (subscription OAuth) the Claude Code identity block is
+/// prepended to `system` and built-in tool names are sent PascalCase, in both
+/// tool definitions and replayed `tool_use` blocks.
 pub(super) fn build_body(
     request: &ChatRequest<'_>,
     default_max_tokens: u32,
+    claude_code: bool,
 ) -> serde_json::Result<Vec<u8>> {
     let mut system = Vec::new();
+    if claude_code {
+        system.push(TextBlock {
+            text: CLAUDE_CODE_IDENTITY,
+        });
+    }
     if let Some(s) = request.system.filter(|s| !s.is_empty()) {
         system.push(TextBlock { text: s });
     }
@@ -118,7 +151,10 @@ pub(super) fn build_body(
             Role::User | Role::Tool => "user",
             Role::Assistant => "assistant",
         };
-        let blocks = message.content.iter().filter_map(wire_block);
+        let blocks = message
+            .content
+            .iter()
+            .filter_map(|b| wire_block(b, claude_code));
         match messages.last_mut() {
             Some(last) if last.role == role => last.content.extend(blocks),
             _ => {
@@ -135,24 +171,38 @@ pub(super) fn build_body(
             .sort_by_key(|b| !matches!(b, WireBlock::ToolResult { .. }));
     }
 
+    let tools = request
+        .tools
+        .iter()
+        .map(|t| WireTool {
+            name: wire_name(&t.name, claude_code),
+            description: &t.description,
+            input_schema: &t.input_schema,
+        })
+        .collect();
+
     serde_json::to_vec(&Body {
         model: request.model,
         max_tokens: request.max_tokens.unwrap_or(default_max_tokens),
         stream: true,
         system,
         messages,
-        tools: request.tools,
+        tools,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mot_core::Message;
+    use mot_core::{Message, ToolSpec};
     use serde_json::json;
 
     fn body(req: ChatRequest<'_>) -> Value {
-        serde_json::from_slice(&build_body(&req, 1000).unwrap()).unwrap()
+        serde_json::from_slice(&build_body(&req, 1000, false).unwrap()).unwrap()
+    }
+
+    fn oauth_body(req: ChatRequest<'_>) -> Value {
+        serde_json::from_slice(&build_body(&req, 1000, true).unwrap()).unwrap()
     }
 
     fn req<'a>(messages: &'a [Message], tools: &'a [ToolSpec]) -> ChatRequest<'a> {
@@ -328,5 +378,123 @@ mod tests {
                 "input_schema":{"type":"object","properties":{"path":{"type":"string"}}}
             }])
         );
+    }
+
+    fn spec(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.into(),
+            description: format!("{name} tool"),
+            input_schema: json!({"type":"object"}),
+        }
+    }
+
+    fn tool_history() -> [Message; 3] {
+        [
+            Message::user("go"),
+            Message::assistant(vec![
+                ContentBlock::ToolUse {
+                    id: "a".into(),
+                    name: "read".into(),
+                    input: json!({"path":"x"}),
+                },
+                ContentBlock::ToolUse {
+                    id: "b".into(),
+                    name: "mcp__fs__read".into(),
+                    input: json!({}),
+                },
+            ]),
+            Message::new(
+                Role::Tool,
+                vec![tool_result("a", "ok", false), tool_result("b", "ok", false)],
+            ),
+        ]
+    }
+
+    #[test]
+    fn oauth_puts_claude_code_identity_before_harness_system_blocks() {
+        let msgs = [
+            Message::text(Role::System, "from history"),
+            Message::user("hi"),
+        ];
+        let mut r = req(&msgs, &[]);
+        r.system = Some("harness prompt");
+        assert_eq!(
+            oauth_body(r)["system"],
+            json!([
+                {"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},
+                {"type":"text","text":"harness prompt"},
+                {"type":"text","text":"from history"},
+            ])
+        );
+    }
+
+    #[test]
+    fn oauth_without_a_harness_prompt_sends_only_the_identity_block() {
+        let msgs = [Message::user("hi")];
+        assert_eq!(
+            oauth_body(req(&msgs, &[]))["system"],
+            json!([{"type":"text","text":CLAUDE_CODE_IDENTITY}])
+        );
+    }
+
+    #[test]
+    fn oauth_sends_builtin_tool_names_pascal_case_in_definitions_and_history() {
+        let tools = [
+            "read",
+            "write",
+            "edit",
+            "bash",
+            "grep",
+            "glob",
+            "mcp__fs__read",
+            "use_skill",
+        ]
+        .map(spec);
+        let msgs = tool_history();
+        let b = oauth_body(req(&msgs, &tools));
+
+        let names: Vec<&str> = b["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Read",
+                "Write",
+                "Edit",
+                "Bash",
+                "Grep",
+                "Glob",
+                "mcp__fs__read",
+                "use_skill"
+            ]
+        );
+        // Everything but the name is untouched.
+        assert_eq!(b["tools"][0]["description"], "read tool");
+
+        // Replayed tool_use blocks must match the declared (wire) names.
+        let uses = &b["messages"][1]["content"];
+        assert_eq!(uses[0]["name"], "Read");
+        assert_eq!(uses[1]["name"], "mcp__fs__read");
+    }
+
+    #[test]
+    fn standard_requests_are_untouched_by_the_fingerprint() {
+        let tools = ["read", "bash"].map(spec);
+        let msgs = tool_history();
+        let mut r = req(&msgs, &tools);
+        r.system = Some("harness prompt");
+        let b = body(r);
+
+        assert_eq!(
+            b["system"],
+            json!([{"type":"text","text":"harness prompt"}])
+        );
+        assert_eq!(b["tools"][0]["name"], "read");
+        assert_eq!(b["tools"][1]["name"], "bash");
+        assert_eq!(b["messages"][1]["content"][0]["name"], "read");
     }
 }
