@@ -1,16 +1,19 @@
-//! `mot` binary entrypoint: config, `--prompt` headless mode.
+//! `mot` binary entrypoint: config, interactive TUI (default) and `--prompt` headless mode.
 
 mod config;
 mod headless;
+mod interactive;
 mod models;
 
+use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Parser, Subcommand};
-use mot_core::{CancellationToken, ToolRegistry};
+use mot_core::{CancellationToken, SessionStore, ToolRegistry};
 use mot_providers::anthropic::AnthropicProvider;
 use mot_tools_coding::register_coding_tools;
 
@@ -21,14 +24,16 @@ const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 const DEFAULT_MAX_TURNS: u32 = 50;
 
 /// mot: a fast, lightweight AI agent harness.
+///
+/// Without --prompt, opens the interactive terminal UI.
 #[derive(Parser)]
-#[command(name = "mot", version, subcommand_negates_reqs = true)]
+#[command(name = "mot", version)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 
     /// Run this prompt non-interactively and stream the reply to stdout
-    #[arg(short, long, required = true, value_parser = NonEmptyStringValueParser::new())]
+    #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
     prompt: Option<String>,
 
     /// Model to use [default: claude-sonnet-5-5]
@@ -38,6 +43,15 @@ struct Cli {
     /// Maximum model requests per run [default: 50]
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     max_turns: Option<u32>,
+
+    /// Reopen a previous session in the interactive UI
+    #[arg(
+        long,
+        value_name = "SESSION_ID",
+        conflicts_with = "prompt",
+        value_parser = NonEmptyStringValueParser::new()
+    )]
+    resume: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -57,9 +71,15 @@ fn main() -> ExitCode {
 }
 
 fn real_main() -> Result<ExitCode> {
-    let cli = Cli::parse();
-    match cli.command {
-        Some(Command::Models) => {
+    let Cli {
+        command,
+        prompt,
+        model,
+        max_turns,
+        resume,
+    } = Cli::parse();
+    match (command, prompt) {
+        (Some(Command::Models), _) => {
             let provider = AnthropicProvider::from_env()?;
             let status = runtime()?.block_on(models::run(
                 &provider,
@@ -68,37 +88,92 @@ fn real_main() -> Result<ExitCode> {
             ));
             Ok(exit_code(status))
         }
-        None => {
-            let Some(prompt) = cli.prompt else {
-                bail!("--prompt is required");
-            };
-            let config = Config::load()?;
-            let (model, max_turns) = resolve(cli.model, cli.max_turns, config)?;
-            let provider = AnthropicProvider::from_env()?;
-            let mut registry = ToolRegistry::new();
-            register_coding_tools(&mut registry);
-            let cwd = std::env::current_dir().context("cannot determine working directory")?;
-            let status = runtime()?.block_on(async {
-                let cancel = CancellationToken::new();
-                spawn_ctrl_c_handler(cancel.clone());
-                headless::run(
-                    Arc::new(provider),
-                    Options {
-                        prompt,
-                        model,
-                        max_turns,
-                        system: Some(system_prompt(&cwd)),
-                        registry,
-                    },
-                    cancel,
-                    std::io::stdout(),
-                    std::io::stderr(),
-                )
-                .await
-            });
-            Ok(exit_code(status))
-        }
+        (None, Some(prompt)) => headless_mode(prompt, model, max_turns),
+        (None, None) => interactive_mode(model, max_turns, resume),
     }
+}
+
+/// `mot --prompt ...`: one turn, reply streamed to stdout.
+fn headless_mode(
+    prompt: String,
+    model: Option<String>,
+    max_turns: Option<u32>,
+) -> Result<ExitCode> {
+    let config = Config::load()?;
+    let (model, max_turns) = resolve(model, max_turns, config)?;
+    let provider = AnthropicProvider::from_env()?;
+    let mut registry = ToolRegistry::new();
+    register_coding_tools(&mut registry);
+    let cwd = std::env::current_dir().context("cannot determine working directory")?;
+    let status = runtime()?.block_on(async {
+        let cancel = CancellationToken::new();
+        spawn_ctrl_c_handler(cancel.clone());
+        headless::run(
+            Arc::new(provider),
+            Options {
+                prompt,
+                model,
+                max_turns,
+                system: Some(system_prompt(&cwd)),
+                registry,
+            },
+            cancel,
+            std::io::stdout(),
+            std::io::stderr(),
+        )
+        .await
+    });
+    Ok(exit_code(status))
+}
+
+/// `mot` with no prompt: the terminal UI.
+fn interactive_mode(
+    model: Option<String>,
+    max_turns: Option<u32>,
+    resume: Option<String>,
+) -> Result<ExitCode> {
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        bail!(
+            "no --prompt given and stdin/stdout is not a terminal; \
+             use `mot --prompt \"...\"` for non-interactive runs"
+        );
+    }
+    let config = Config::load()?;
+    let (model, max_turns) = resolve(model, max_turns, config)?;
+    let provider = AnthropicProvider::from_env()?;
+    let mut registry = ToolRegistry::new();
+    register_coding_tools(&mut registry);
+    let cwd = std::env::current_dir().context("cannot determine working directory")?;
+    let store = SessionStore::default_location().context("cannot locate the session directory")?;
+
+    // Two workers keep rendering responsive while the backend parses streams.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("cannot start async runtime")?;
+    let outcome = runtime.block_on(interactive::run(
+        Arc::new(provider),
+        interactive::Options {
+            model,
+            max_turns,
+            system: Some(system_prompt(&cwd)),
+            registry,
+            store,
+            resume,
+            cwd,
+        },
+    ));
+    // Don't let a stray background task keep the process alive.
+    runtime.shutdown_timeout(Duration::from_millis(500));
+    let outcome = outcome?;
+    if outcome.saved > 0 {
+        println!(
+            "Resume this session with: mot --resume {}",
+            outcome.session_id
+        );
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Short instructions for the model; the tool schemas carry the details.
@@ -180,11 +255,26 @@ mod tests {
     }
 
     #[test]
-    fn prompt_is_required_and_zero_turns_or_empty_prompt_rejected() {
-        assert!(Cli::try_parse_from(["mot"]).is_err());
-        assert!(Cli::try_parse_from(["mot", "--model", "m"]).is_err());
+    fn no_arguments_means_the_interactive_ui() {
+        let cli = Cli::try_parse_from(["mot"]).unwrap();
+        assert!(cli.prompt.is_none() && cli.command.is_none() && cli.resume.is_none());
+        let cli = Cli::try_parse_from(["mot", "--model", "m"]).unwrap();
+        assert!(cli.prompt.is_none());
+    }
+
+    #[test]
+    fn zero_turns_and_empty_values_are_rejected() {
         assert!(Cli::try_parse_from(["mot", "-p", ""]).is_err());
         assert!(Cli::try_parse_from(["mot", "-p", "x", "--max-turns", "0"]).is_err());
+        assert!(Cli::try_parse_from(["mot", "--resume", ""]).is_err());
+    }
+
+    #[test]
+    fn resume_takes_a_session_id_and_excludes_prompt() {
+        let cli = Cli::try_parse_from(["mot", "--resume", "0192abc-1f2e"]).unwrap();
+        assert_eq!(cli.resume.as_deref(), Some("0192abc-1f2e"));
+        assert!(Cli::try_parse_from(["mot", "--resume", "x", "-p", "hi"]).is_err());
+        assert!(Cli::try_parse_from(["mot", "--resume"]).is_err());
     }
 
     #[test]

@@ -1,0 +1,162 @@
+//! The event loop: terminal input, agent events and frame timing in one
+//! `select!`, so typing and scrolling never wait on the backend.
+
+use std::io;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, EventStream, KeyEventKind};
+use futures_util::StreamExt;
+use mot_core::{AgentEvent, ModelInfo, ToolSpec};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
+use tokio::time::{MissedTickBehavior, interval};
+
+use crate::render::{ViewCache, draw};
+use crate::state::{AppState, Effect};
+use crate::terminal::TerminalGuard;
+use crate::{TuiConfig, UiCommand};
+
+/// ~60 fps.
+const FRAME: Duration = Duration::from_millis(16);
+/// Agent events handled per wakeup before the loop gets a chance to draw.
+const EVENT_BATCH: usize = 256;
+
+type Reply<T> = Option<oneshot::Receiver<T>>;
+
+/// Resolve when the reply arrives; never when there is nothing pending.
+async fn reply<T>(rx: &mut Reply<T>) -> Result<T, oneshot::error::RecvError> {
+    match rx {
+        Some(rx) => rx.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Run the interface until the user quits. Returns when the terminal has
+/// been restored.
+pub async fn run(
+    config: TuiConfig,
+    mut events: UnboundedReceiver<AgentEvent>,
+    commands: UnboundedSender<UiCommand>,
+) -> io::Result<()> {
+    let _guard = TerminalGuard::enter()?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+
+    let mut state = AppState::new(&config);
+    let mut cache = ViewCache::default();
+    let mut input = EventStream::new();
+    let mut tick = interval(FRAME);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    let mut models_rx: Reply<Result<Vec<ModelInfo>, String>> = None;
+    let mut tools_rx: Reply<Vec<ToolSpec>> = None;
+    let mut clear_rx: Reply<String> = None;
+
+    let mut dirty = true;
+    let mut last_draw = Instant::now() - FRAME;
+    let mut last_spinner = 0usize;
+
+    loop {
+        if dirty && last_draw.elapsed() >= FRAME {
+            let now = Instant::now();
+            terminal.draw(|f| draw(f, &mut state, &mut cache, now))?;
+            dirty = false;
+            last_draw = now;
+        }
+        if state.should_quit {
+            break;
+        }
+
+        let mut effects: Vec<Effect> = Vec::new();
+        tokio::select! {
+            biased;
+            ev = input.next() => match ev {
+                Some(Ok(ev)) => {
+                    dirty = true;
+                    match ev {
+                        Event::Key(k) if k.kind != KeyEventKind::Release => {
+                            effects = state.handle_key(k);
+                        }
+                        Event::Mouse(m) => effects = state.handle_mouse(m),
+                        Event::Paste(text) => state.handle_paste(&text),
+                        _ => {} // resize is picked up by the next draw
+                    }
+                }
+                Some(Err(e)) => return Err(e),
+                None => break,
+            },
+            ev = events.recv() => match ev {
+                Some(ev) => {
+                    state.apply(ev);
+                    // Coalesce a burst of tokens into one frame.
+                    for _ in 0..EVENT_BATCH {
+                        match events.try_recv() {
+                            Ok(ev) => state.apply(ev),
+                            Err(_) => break,
+                        }
+                    }
+                    dirty = true;
+                }
+                None => break, // backend is gone
+            },
+            r = reply(&mut models_rx) => {
+                models_rx = None;
+                state.models_loaded(r.unwrap_or_else(|_| Err("backend stopped".into())));
+                dirty = true;
+            }
+            r = reply(&mut tools_rx) => {
+                tools_rx = None;
+                state.tools_loaded(r.unwrap_or_default());
+                dirty = true;
+            }
+            r = reply(&mut clear_rx) => {
+                clear_rx = None;
+                if let Ok(id) = r {
+                    state.session_cleared(id);
+                    dirty = true;
+                }
+            }
+            _ = tick.tick() => {
+                let now = Instant::now();
+                dirty |= state.tick(now);
+                if state.is_animating() {
+                    let frame = cache.frame(now);
+                    if frame != last_spinner {
+                        last_spinner = frame;
+                        dirty = true;
+                    }
+                }
+            }
+        }
+
+        for effect in effects {
+            let sent = match effect {
+                Effect::Submit(text) => commands.send(UiCommand::Submit(text)),
+                Effect::Cancel => commands.send(UiCommand::Cancel),
+                Effect::SetModel(id) => commands.send(UiCommand::SetModel(id)),
+                Effect::Clear => {
+                    let (tx, rx) = oneshot::channel();
+                    clear_rx = Some(rx);
+                    commands.send(UiCommand::Clear { reply: tx })
+                }
+                Effect::RequestModels => {
+                    let (tx, rx) = oneshot::channel();
+                    models_rx = Some(rx);
+                    commands.send(UiCommand::ListModels { reply: tx })
+                }
+                Effect::RequestTools => {
+                    let (tx, rx) = oneshot::channel();
+                    tools_rx = Some(rx);
+                    commands.send(UiCommand::ListTools { reply: tx })
+                }
+                Effect::Quit => Ok(()), // `should_quit` ends the loop
+            };
+            if sent.is_err() {
+                state.push_notice("The backend stopped responding.", true);
+                dirty = true;
+            }
+        }
+    }
+    Ok(())
+}

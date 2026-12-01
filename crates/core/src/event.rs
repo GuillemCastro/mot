@@ -39,4 +39,7 @@ pub enum AgentEvent {
     },
     /// The run ended abnormally (provider failure, `max_turns`, cancellation).
     Error(String),
+    /// `AgentLoop::run` returned. Always the last event of a run, whether it
+    /// succeeded or ended with `Error`; consumers use it to go back to idle.
+    RunFinished,
 }

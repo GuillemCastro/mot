@@ -1,0 +1,570 @@
+//! Interactive mode: owns the agent loop and session, and serves the TUI.
+//!
+//! `mot-tui` only sees `AgentEvent`s going out and `UiCommand`s coming in;
+//! everything else (provider, tools, persistence, model choice) lives here.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use mot_core::{
+    AgentConfig, AgentEvent, AgentLoop, CancellationToken, Message, Provider, SessionStore,
+    SessionWriter, ToolRegistry,
+};
+use mot_tui::{TuiConfig, UiCommand};
+use tokio::sync::RwLock;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::task::{JoinError, JoinHandle};
+
+pub struct Options {
+    pub model: String,
+    pub max_turns: u32,
+    pub system: Option<String>,
+    pub registry: ToolRegistry,
+    pub store: SessionStore,
+    /// Session to continue instead of starting a new one.
+    pub resume: Option<String>,
+    pub cwd: PathBuf,
+}
+
+/// What is left of the session when the UI closes.
+pub struct Outcome {
+    pub session_id: String,
+    /// Messages in the session file; `0` means it was removed.
+    pub saved: usize,
+}
+
+pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> {
+    let (history, writer) = match &opts.resume {
+        Some(id) => {
+            let (session, writer) = opts
+                .store
+                .resume(id)
+                .with_context(|| format!("cannot resume session {id}"))?;
+            (session.messages, writer)
+        }
+        None => (
+            Vec::new(),
+            opts.store
+                .create(&opts.cwd)
+                .context("cannot create a session file")?,
+        ),
+    };
+
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (command_tx, command_rx) = mpsc::unbounded_channel();
+    let tui_config = TuiConfig {
+        model: opts.model.clone(),
+        session_id: writer.id().to_string(),
+        cwd: opts.cwd.clone(),
+        history: history.clone(),
+    };
+    let backend = Backend {
+        provider,
+        registry: Arc::new(RwLock::new(opts.registry)),
+        store: opts.store,
+        saved: history.len(),
+        writer,
+        history,
+        model: opts.model,
+        max_turns: opts.max_turns,
+        system: opts.system,
+        cwd: opts.cwd,
+        events: event_tx,
+        cancel: CancellationToken::new(),
+        persisted: 0,
+    };
+    let backend = tokio::spawn(backend.serve(command_rx));
+
+    // `run` owns the command sender: when the UI returns, the backend sees the
+    // channel close, cancels any running turn and finishes.
+    let ui = mot_tui::run(tui_config, event_rx, command_tx).await;
+    let outcome = backend.await.context("backend task failed")?;
+    ui.context("terminal error")?;
+    Ok(outcome)
+}
+
+struct Backend {
+    provider: Arc<dyn Provider>,
+    registry: Arc<RwLock<ToolRegistry>>,
+    store: SessionStore,
+    writer: SessionWriter,
+    /// Messages in the session file.
+    saved: usize,
+    history: Vec<Message>,
+    model: String,
+    max_turns: u32,
+    system: Option<String>,
+    cwd: PathBuf,
+    events: UnboundedSender<AgentEvent>,
+    /// Cancels the run in flight.
+    cancel: CancellationToken,
+    /// `history` length already written when the current run started.
+    persisted: usize,
+}
+
+type Run = JoinHandle<Vec<Message>>;
+
+/// Resolves when the run finishes; never while there is none.
+async fn finished(run: &mut Option<Run>) -> Result<Vec<Message>, JoinError> {
+    match run {
+        Some(handle) => handle.await,
+        None => std::future::pending().await,
+    }
+}
+
+impl Backend {
+    async fn serve(mut self, mut commands: UnboundedReceiver<UiCommand>) -> Outcome {
+        let mut run: Option<Run> = None;
+        loop {
+            tokio::select! {
+                command = commands.recv() => match command {
+                    Some(command) => self.handle(command, &mut run).await,
+                    None => break,
+                },
+                done = finished(&mut run) => {
+                    run = None;
+                    self.finish_run(done);
+                }
+            }
+        }
+        if let Some(handle) = run.take() {
+            self.cancel.cancel();
+            self.finish_run(handle.await);
+        }
+        self.discard_if_empty();
+        Outcome {
+            session_id: self.writer.id().to_string(),
+            saved: self.saved,
+        }
+    }
+
+    async fn handle(&mut self, command: UiCommand, run: &mut Option<Run>) {
+        match command {
+            UiCommand::Submit(text) => {
+                if run.is_some() {
+                    return; // the UI does not send this mid-run
+                }
+                let message = Message::user(text);
+                self.save(std::slice::from_ref(&message));
+                self.history.push(message);
+                *run = Some(self.start_run());
+            }
+            UiCommand::Cancel => self.cancel.cancel(),
+            UiCommand::SetModel(model) => self.model = model,
+            UiCommand::Clear { reply } => {
+                if let Some(handle) = run.take() {
+                    self.cancel.cancel();
+                    self.finish_run(handle.await);
+                }
+                self.discard_if_empty();
+                match self.store.create(&self.cwd) {
+                    Ok(writer) => {
+                        self.writer = writer;
+                        self.history.clear();
+                        self.saved = 0;
+                    }
+                    Err(e) => self.error(format!("cannot start a new session: {e}")),
+                }
+                let _ = reply.send(self.writer.id().to_string());
+            }
+            UiCommand::ListModels { reply } => {
+                let provider = self.provider.clone();
+                tokio::spawn(async move {
+                    let _ = reply.send(provider.list_models().await.map_err(|e| e.to_string()));
+                });
+            }
+            UiCommand::ListTools { reply } => {
+                let _ = reply.send(self.registry.read().await.specs());
+            }
+        }
+    }
+
+    /// Run the agent over the current history on its own task.
+    fn start_run(&mut self) -> Run {
+        let mut config = AgentConfig::new(self.model.clone());
+        config.max_turns = self.max_turns;
+        config.system = self.system.clone();
+        config.cwd = self.cwd.clone();
+        let agent = AgentLoop::new(
+            self.provider.clone(),
+            self.registry.clone(),
+            self.events.clone(),
+            config,
+        );
+        self.cancel = CancellationToken::new();
+        let cancel = self.cancel.clone();
+        let mut history = std::mem::take(&mut self.history);
+        self.persisted = history.len();
+        tokio::spawn(async move {
+            // Failures are reported through the event stream.
+            let _ = agent.run(&mut history, &cancel).await;
+            history
+        })
+    }
+
+    fn finish_run(&mut self, done: Result<Vec<Message>, JoinError>) {
+        match done {
+            Ok(history) => {
+                let new = history[self.persisted.min(history.len())..].to_vec();
+                self.save(&new);
+                self.history = history;
+            }
+            Err(e) => {
+                // The agent task panicked and took the history with it.
+                self.error(format!("internal error: {e}"));
+                let _ = self.events.send(AgentEvent::RunFinished);
+            }
+        }
+    }
+
+    fn save(&mut self, messages: &[Message]) {
+        for message in messages {
+            match self.writer.append(message) {
+                Ok(()) => self.saved += 1,
+                Err(e) => {
+                    self.error(format!("cannot save the session: {e}"));
+                    return;
+                }
+            }
+        }
+    }
+
+    fn error(&self, message: String) {
+        let _ = self.events.send(AgentEvent::Error(message));
+    }
+
+    /// A session without messages is not worth keeping on disk.
+    fn discard_if_empty(&mut self) {
+        if self.saved == 0 {
+            let _ = self.store.delete(self.writer.id());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use mot_core::{ChatRequest, ChunkStream, ModelInfo, ProviderError, StopReason, StreamChunk};
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use tokio::sync::oneshot;
+
+    /// Scripted provider that also records every request it receives.
+    struct Fake {
+        replies: Mutex<VecDeque<Vec<StreamChunk>>>,
+        /// `(model, message count)` per request.
+        seen: Mutex<Vec<(String, Vec<Message>)>>,
+        hang: bool,
+    }
+
+    impl Fake {
+        fn new(replies: &[&str]) -> Arc<Self> {
+            Arc::new(Self {
+                replies: Mutex::new(
+                    replies
+                        .iter()
+                        .map(|t| {
+                            vec![
+                                StreamChunk::TextDelta((*t).into()),
+                                StreamChunk::StopReason(StopReason::EndTurn),
+                            ]
+                        })
+                        .collect(),
+                ),
+                seen: Mutex::default(),
+                hang: false,
+            })
+        }
+
+        fn hanging() -> Arc<Self> {
+            Arc::new(Self {
+                replies: Mutex::default(),
+                seen: Mutex::default(),
+                hang: true,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Provider for Fake {
+        fn name(&self) -> &str {
+            "fake"
+        }
+
+        async fn stream(&self, req: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((req.model.to_string(), req.messages.to_vec()));
+            if self.hang {
+                return Ok(Box::pin(futures_util::stream::pending()));
+            }
+            let chunks = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| ProviderError::Request("no more replies".into()))?;
+            Ok(Box::pin(futures_util::stream::iter(
+                chunks.into_iter().map(Ok),
+            )))
+        }
+
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+            Ok(vec![ModelInfo {
+                id: "fake-1".into(),
+                display_name: "Fake One".into(),
+                provider: "fake".into(),
+                context_window: None,
+                max_output_tokens: None,
+            }])
+        }
+    }
+
+    struct Harness {
+        commands: UnboundedSender<UiCommand>,
+        events: UnboundedReceiver<AgentEvent>,
+        backend: JoinHandle<Outcome>,
+        store: SessionStore,
+        session_id: String,
+        _dir: tempfile::TempDir,
+    }
+
+    fn harness(provider: Arc<dyn Provider>, resume_messages: Option<&[Message]>) -> Harness {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let mut writer = store.create(dir.path()).unwrap();
+        let mut history = Vec::new();
+        for m in resume_messages.unwrap_or_default() {
+            writer.append(m).unwrap();
+            history.push(m.clone());
+        }
+        let (event_tx, events) = mpsc::unbounded_channel();
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let session_id = writer.id().to_string();
+        let backend = Backend {
+            provider,
+            registry: Arc::new(RwLock::new(ToolRegistry::new())),
+            store: SessionStore::new(dir.path().join("sessions")),
+            saved: history.len(),
+            writer,
+            history,
+            model: "model-a".into(),
+            max_turns: 5,
+            system: None,
+            cwd: dir.path().to_path_buf(),
+            events: event_tx,
+            cancel: CancellationToken::new(),
+            persisted: 0,
+        };
+        Harness {
+            commands,
+            events,
+            backend: tokio::spawn(backend.serve(command_rx)),
+            store,
+            session_id,
+            _dir: dir,
+        }
+    }
+
+    impl Harness {
+        fn send(&self, c: UiCommand) {
+            self.commands.send(c).unwrap();
+        }
+
+        /// Collect events up to and including the next `RunFinished`.
+        async fn until_finished(&mut self) -> Vec<AgentEvent> {
+            let mut out = Vec::new();
+            while let Some(ev) = self.events.recv().await {
+                let done = matches!(ev, AgentEvent::RunFinished);
+                out.push(ev);
+                if done {
+                    break;
+                }
+            }
+            out
+        }
+
+        /// Close the UI side and wait for the backend. The temp dir is returned so
+        /// the session files outlive this call.
+        async fn finish(self) -> (Outcome, SessionStore, tempfile::TempDir) {
+            drop(self.commands);
+            (self.backend.await.unwrap(), self.store, self._dir)
+        }
+    }
+
+    fn text_of(events: &[AgentEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TokenDelta(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_turn_streams_events_and_persists_the_conversation() {
+        let provider = Fake::new(&["hello there"]);
+        let mut h = harness(provider.clone(), None);
+        h.send(UiCommand::Submit("hi".into()));
+        let events = h.until_finished().await;
+        assert_eq!(text_of(&events), "hello there");
+        assert!(matches!(events.last(), Some(AgentEvent::RunFinished)));
+
+        let id = h.session_id.clone();
+        let (outcome, store, _dir) = h.finish().await;
+        assert_eq!(
+            (outcome.session_id.as_str(), outcome.saved),
+            (id.as_str(), 2)
+        );
+        let session = store.load(&id).unwrap();
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[0].text_content(), "hi");
+        assert_eq!(session.messages[1].text_content(), "hello there");
+    }
+
+    #[tokio::test]
+    async fn set_model_applies_to_the_next_turn_and_history_carries_over() {
+        let provider = Fake::new(&["one", "two"]);
+        let mut h = harness(provider.clone(), None);
+        h.send(UiCommand::Submit("first".into()));
+        h.until_finished().await;
+        h.send(UiCommand::SetModel("model-b".into()));
+        h.send(UiCommand::Submit("second".into()));
+        h.until_finished().await;
+        h.finish().await;
+
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen[0].0, "model-a");
+        assert_eq!(seen[1].0, "model-b");
+        // Second request carries user, assistant, user.
+        let texts: Vec<String> = seen[1].1.iter().map(|m| m.text_content()).collect();
+        assert_eq!(texts, ["first", "one", "second"]);
+    }
+
+    #[tokio::test]
+    async fn clear_starts_a_fresh_session_and_keeps_the_old_one() {
+        let provider = Fake::new(&["a1", "b1"]);
+        let mut h = harness(provider.clone(), None);
+        h.send(UiCommand::Submit("old".into()));
+        h.until_finished().await;
+
+        let (tx, rx) = oneshot::channel();
+        h.send(UiCommand::Clear { reply: tx });
+        let new_id = rx.await.unwrap();
+        assert_ne!(new_id, h.session_id);
+
+        h.send(UiCommand::Submit("new".into()));
+        h.until_finished().await;
+        let old_id = h.session_id.clone();
+        let (outcome, store, _dir) = h.finish().await;
+
+        // The new turn did not see the old conversation.
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen[1].1.len(), 1);
+        assert_eq!(outcome.session_id, new_id);
+        assert_eq!(store.load(&old_id).unwrap().messages.len(), 2);
+        assert_eq!(store.load(&new_id).unwrap().messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sessions_without_messages_are_removed() {
+        let h = harness(Fake::new(&[]), None);
+        let first = h.session_id.clone();
+        let (tx, rx) = oneshot::channel();
+        h.send(UiCommand::Clear { reply: tx });
+        let second = rx.await.unwrap();
+        // The untouched first session was dropped when it was replaced.
+        assert!(!h.store.list().unwrap().contains(&first));
+        assert!(h.store.list().unwrap().contains(&second));
+
+        let (outcome, store, _dir) = h.finish().await;
+        assert_eq!(outcome.saved, 0);
+        assert!(
+            store.list().unwrap().is_empty(),
+            "closing an unused session deletes it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resumed_session_continues_with_its_history() {
+        let prior = [
+            Message::user("earlier"),
+            Message::assistant(vec![mot_core::ContentBlock::Text {
+                text: "answer".into(),
+            }]),
+        ];
+        let provider = Fake::new(&["next"]);
+        let mut h = harness(provider.clone(), Some(&prior));
+        h.send(UiCommand::Submit("more".into()));
+        h.until_finished().await;
+        let id = h.session_id.clone();
+        let (outcome, store, _dir) = h.finish().await;
+
+        let seen = provider.seen.lock().unwrap();
+        let texts: Vec<String> = seen[0].1.iter().map(|m| m.text_content()).collect();
+        assert_eq!(texts, ["earlier", "answer", "more"]);
+        assert_eq!(outcome.saved, 4);
+        assert_eq!(store.load(&id).unwrap().messages.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn cancel_ends_a_hung_turn_and_the_user_message_is_still_saved() {
+        let mut h = harness(Fake::hanging(), None);
+        h.send(UiCommand::Submit("stuck".into()));
+        // Wait until the turn is really in flight.
+        loop {
+            if matches!(h.events.recv().await, Some(AgentEvent::TurnStarted { .. })) {
+                break;
+            }
+        }
+        h.send(UiCommand::Cancel);
+        let events = h.until_finished().await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Error(m) if m == "cancelled"))
+        );
+
+        let id = h.session_id.clone();
+        let (outcome, store, _dir) = h.finish().await;
+        assert_eq!(outcome.saved, 1);
+        assert_eq!(store.load(&id).unwrap().messages[0].text_content(), "stuck");
+    }
+
+    #[tokio::test]
+    async fn closing_the_ui_mid_turn_cancels_it_and_still_shuts_down() {
+        let mut h = harness(Fake::hanging(), None);
+        h.send(UiCommand::Submit("stuck".into()));
+        loop {
+            if matches!(h.events.recv().await, Some(AgentEvent::TurnStarted { .. })) {
+                break;
+            }
+        }
+        // Dropping the command channel is what closing the TUI does.
+        let (outcome, ..) = tokio::time::timeout(std::time::Duration::from_secs(5), h.finish())
+            .await
+            .expect("backend must not hang on a running turn");
+        assert_eq!(outcome.saved, 1);
+    }
+
+    #[tokio::test]
+    async fn model_and_tool_listings_are_answered_through_reply_channels() {
+        let h = harness(Fake::new(&[]), None);
+        let (tx, rx) = oneshot::channel();
+        h.send(UiCommand::ListModels { reply: tx });
+        let models = rx.await.unwrap().unwrap();
+        assert_eq!(models[0].id, "fake-1");
+
+        let (tx, rx) = oneshot::channel();
+        h.send(UiCommand::ListTools { reply: tx });
+        assert!(
+            rx.await.unwrap().is_empty(),
+            "registry is empty in this harness"
+        );
+        h.finish().await;
+    }
+}

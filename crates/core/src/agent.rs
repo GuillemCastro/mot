@@ -93,7 +93,8 @@ impl AgentLoop {
     /// (cancelled calls get an error result). A response interrupted by
     /// cancellation or a stream error is discarded whole.
     ///
-    /// Every `Err` is also emitted as `AgentEvent::Error`.
+    /// Every `Err` is also emitted as `AgentEvent::Error`, and the run always
+    /// ends with `AgentEvent::RunFinished`.
     pub async fn run(
         &self,
         history: &mut Vec<Message>,
@@ -103,6 +104,7 @@ impl AgentLoop {
         if let Err(e) = &result {
             self.emit(AgentEvent::Error(e.to_string()));
         }
+        self.emit(AgentEvent::RunFinished);
         result
     }
 
@@ -691,6 +693,7 @@ mod tests {
                 AgentEvent::TurnCompleted { .. } => "turn_completed",
                 AgentEvent::ApprovalRequired { .. } => "approval",
                 AgentEvent::Error(_) => "error",
+                AgentEvent::RunFinished => "run_finished",
             })
             .collect();
         assert_eq!(
@@ -705,7 +708,8 @@ mod tests {
                 "turn_completed",
                 "turn_started",
                 "token",
-                "turn_completed"
+                "turn_completed",
+                "run_finished"
             ]
         );
         match &events[4] {
@@ -865,7 +869,10 @@ mod tests {
         assert_eq!(history.len(), 7);
         assert_eq!(history.last().unwrap().role, Role::Tool);
         let events = drain(&mut h.rx);
-        assert!(matches!(events.last(), Some(AgentEvent::Error(m)) if m.contains("3 turns")));
+        assert!(matches!(
+            events.as_slice(),
+            [.., AgentEvent::Error(m), AgentEvent::RunFinished] if m.contains("3 turns")
+        ));
     }
 
     #[tokio::test]
@@ -909,9 +916,10 @@ mod tests {
 
         assert!(matches!(err, AgentError::Provider(_)));
         assert_eq!(history.len(), 1);
+        let events = drain(&mut h.rx);
         assert!(matches!(
-            drain(&mut h.rx).last(),
-            Some(AgentEvent::Error(_))
+            events.as_slice(),
+            [.., AgentEvent::Error(_), AgentEvent::RunFinished]
         ));
     }
 

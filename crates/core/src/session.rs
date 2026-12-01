@@ -147,6 +147,14 @@ impl SessionStore {
         ))
     }
 
+    /// Remove a session file. A file that is already gone is not an error.
+    pub fn delete(&self, id: &str) -> Result<(), SessionError> {
+        match fs::remove_file(self.path(id)?) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
     /// Session ids, newest first. Empty if the directory does not exist yet.
     pub fn list(&self) -> Result<Vec<String>, SessionError> {
         let entries = match fs::read_dir(&self.dir) {
@@ -368,5 +376,20 @@ mod tests {
             store.list().unwrap(),
             ["00000000003-aaaa", "00000000002-aaaa", "00000000001-aaaa"]
         );
+    }
+
+    #[test]
+    fn delete_removes_the_file_and_tolerates_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        let id = store.create(Path::new("/p")).unwrap().id().to_string();
+        assert_eq!(store.list().unwrap(), std::slice::from_ref(&id));
+        store.delete(&id).unwrap();
+        assert!(store.list().unwrap().is_empty());
+        store.delete(&id).unwrap();
+        assert!(matches!(
+            store.delete("../x"),
+            Err(SessionError::InvalidId(_))
+        ));
     }
 }
