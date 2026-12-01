@@ -4,8 +4,10 @@
 //! thread so a slow or blocked stdout can never stall the runtime, and every
 //! token is flushed the moment it arrives.
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::Arc;
+use std::time::Instant;
 
 use mot_core::{
     AgentConfig, AgentError, AgentEvent, AgentLoop, CancellationToken, Message, Provider,
@@ -17,6 +19,8 @@ pub struct Options {
     pub prompt: String,
     pub model: String,
     pub max_turns: u32,
+    pub system: Option<String>,
+    pub registry: ToolRegistry,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,12 +58,8 @@ where
 
     let mut config = AgentConfig::new(opts.model);
     config.max_turns = opts.max_turns;
-    let agent = AgentLoop::new(
-        provider,
-        Arc::new(RwLock::new(ToolRegistry::new())),
-        tx,
-        config,
-    );
+    config.system = opts.system;
+    let agent = AgentLoop::new(provider, Arc::new(RwLock::new(opts.registry)), tx, config);
     let mut history = vec![Message::user(opts.prompt)];
     let result = agent.run(&mut history, &cancel).await;
     // Dropping the loop drops the last sender, which ends the consumer.
@@ -94,7 +94,16 @@ fn consume<O: Write, E: Write>(
 ) -> Consumed<O, E> {
     let mut mid_line = false;
     let mut broken = false;
+    let mut started: HashMap<String, Instant> = HashMap::new();
     while let Some(event) = rx.blocking_recv() {
+        // Status and error lines go to stderr; first end any partial reply
+        // line on stdout so the two streams don't interleave mid-line.
+        let break_line = |out: &mut O, mid_line: &mut bool| {
+            if *mid_line {
+                let _ = write_flush(out, b"\n");
+                *mid_line = false;
+            }
+        };
         match event {
             AgentEvent::TokenDelta(s) if !broken => {
                 if write_flush(&mut out, s.as_bytes()).is_err() {
@@ -104,15 +113,33 @@ fn consume<O: Write, E: Write>(
                     mid_line = *last != b'\n';
                 }
             }
-            AgentEvent::Error(message) if !broken => {
-                if mid_line {
-                    let _ = write_flush(&mut out, b"\n");
-                    mid_line = false;
+            AgentEvent::ToolCallStarted { id, name, input } if !broken => {
+                break_line(&mut out, &mut mid_line);
+                let _ = writeln!(err, "[{name}] {}", describe_call(&name, &input));
+                started.insert(id, Instant::now());
+            }
+            AgentEvent::ToolCallFinished {
+                id,
+                output,
+                is_error,
+            } if !broken => {
+                let took = started
+                    .remove(&id)
+                    .map(|t| format!(" ({})", format_duration(t.elapsed())))
+                    .unwrap_or_default();
+                if is_error {
+                    let first = output.lines().next().unwrap_or("");
+                    let _ = writeln!(err, "  -> error: {}{took}", truncate(first, 120));
+                } else {
+                    let _ = writeln!(err, "  -> ok{took}");
                 }
+            }
+            AgentEvent::Error(message) if !broken => {
+                break_line(&mut out, &mut mid_line);
                 let _ = writeln!(err, "mot: error: {message}");
             }
-            // Thinking and tool events are not shown headlessly; approval
-            // requests are denied by dropping their responder.
+            // Thinking is not shown headlessly; approval requests are denied
+            // by dropping their responder.
             _ => {}
         }
     }
@@ -122,6 +149,45 @@ fn consume<O: Write, E: Write>(
 fn write_flush<W: Write>(w: &mut W, bytes: &[u8]) -> io::Result<()> {
     w.write_all(bytes)?;
     w.flush()
+}
+
+/// One-line summary of a tool call's most telling argument.
+fn describe_call(name: &str, input: &serde_json::Value) -> String {
+    let text = |key: &str| input.get(key).and_then(|v| v.as_str());
+    let summary = match name {
+        "read" | "edit" | "write" => text("path").map(str::to_string),
+        "grep" | "glob" => text("pattern").map(|p| {
+            let mut s = p.to_string();
+            if let Some(path) = text("path") {
+                s.push_str(&format!(" in {path}"));
+            }
+            if let Some(glob) = text("glob") {
+                s.push_str(&format!(" ({glob})"));
+            }
+            s
+        }),
+        "bash" => text("command").map(|c| c.lines().next().unwrap_or("").to_string()),
+        _ => None,
+    };
+    truncate(&summary.unwrap_or_else(|| input.to_string()), 100)
+}
+
+/// At most `max` characters, ending in `…` when cut.
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+fn format_duration(d: std::time::Duration) -> String {
+    if d.as_millis() >= 1000 {
+        format!("{:.1}s", d.as_secs_f64())
+    } else {
+        format!("{}ms", d.as_millis())
+    }
 }
 
 fn format_usage(u: &Usage) -> String {
@@ -196,6 +262,8 @@ mod tests {
             prompt: "hi".into(),
             model: "m".into(),
             max_turns: 5,
+            system: None,
+            registry: ToolRegistry::new(),
         }
     }
 
@@ -309,6 +377,192 @@ mod tests {
         assert_eq!(out.text(), "partial\n");
         assert_eq!(err.text(), "mot: error: boom\n");
         assert!(!c.mid_line);
+    }
+
+    /// Strip the volatile `(12ms)` timing so lines can be compared.
+    fn untimed(s: &str) -> String {
+        s.lines()
+            .map(|l| match l.rfind(" (") {
+                Some(i) if l.ends_with("ms)") || l.ends_with("s)") => l[..i].to_string(),
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn tool_events_print_status_lines_to_stderr_and_leave_stdout_alone() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(AgentEvent::TokenDelta("Searching".into())).unwrap();
+        tx.send(AgentEvent::ToolCallStarted {
+            id: "a".into(),
+            name: "grep".into(),
+            input: serde_json::json!({"pattern": "ToolRegistry", "path": "crates"}),
+        })
+        .unwrap();
+        tx.send(AgentEvent::ToolCallFinished {
+            id: "a".into(),
+            output: "x".into(),
+            is_error: false,
+        })
+        .unwrap();
+        tx.send(AgentEvent::ToolCallStarted {
+            id: "b".into(),
+            name: "read".into(),
+            input: serde_json::json!({"path": "crates/core/src/lib.rs"}),
+        })
+        .unwrap();
+        tx.send(AgentEvent::ToolCallFinished {
+            id: "b".into(),
+            output: "Edit rejected\nsecond line".into(),
+            is_error: true,
+        })
+        .unwrap();
+        tx.send(AgentEvent::TokenDelta("Found it.\n".into()))
+            .unwrap();
+        drop(tx);
+        let (out, err) = (Shared::default(), Shared::default());
+        let c = consume(rx, out.clone(), err.clone(), &CancellationToken::new());
+
+        // Text streams unbroken except for the line break before the first status line.
+        assert_eq!(out.text(), "Searching\nFound it.\n");
+        assert!(!c.mid_line);
+        assert_eq!(
+            untimed(&err.text()),
+            "[grep] ToolRegistry in crates\n  -> ok\n[read] crates/core/src/lib.rs\n  -> error: Edit rejected"
+        );
+    }
+
+    #[test]
+    fn tool_calls_are_described_by_their_most_telling_argument() {
+        use serde_json::json;
+        let d = |name, input| describe_call(name, &input);
+        assert_eq!(d("read", json!({"path": "a.rs"})), "a.rs");
+        assert_eq!(
+            d("edit", json!({"path": "a.rs", "start_anchor": "1:abcd"})),
+            "a.rs"
+        );
+        assert_eq!(d("write", json!({"path": "n.rs", "content": "x"})), "n.rs");
+        assert_eq!(d("grep", json!({"pattern": "foo"})), "foo");
+        assert_eq!(
+            d(
+                "grep",
+                json!({"pattern": "foo", "path": "src", "glob": "*.rs"})
+            ),
+            "foo in src (*.rs)"
+        );
+        assert_eq!(
+            d("glob", json!({"pattern": "**/*.rs", "path": "crates"})),
+            "**/*.rs in crates"
+        );
+        assert_eq!(
+            d("bash", json!({"command": "cargo test\nsecond"})),
+            "cargo test"
+        );
+        assert_eq!(
+            d("bash", json!({"command": "x".repeat(300)}))
+                .chars()
+                .count(),
+            100
+        );
+        // Unknown tools (e.g. MCP) fall back to their compact arguments.
+        assert_eq!(d("mcp__fs__stat", json!({"p": 1})), r#"{"p":1}"#);
+    }
+
+    #[test]
+    fn durations_are_compact() {
+        use std::time::Duration;
+        assert_eq!(format_duration(Duration::from_micros(400)), "0ms");
+        assert_eq!(format_duration(Duration::from_millis(12)), "12ms");
+        assert_eq!(format_duration(Duration::from_millis(1500)), "1.5s");
+    }
+
+    /// Replays one scripted response per request, recording what it was sent.
+    struct Script {
+        turns: Mutex<std::collections::VecDeque<Vec<StreamChunk>>>,
+        seen: Mutex<Vec<Vec<mot_core::Message>>>,
+    }
+
+    #[async_trait]
+    impl Provider for Script {
+        fn name(&self) -> &str {
+            "script"
+        }
+        async fn stream(&self, req: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
+            self.seen.lock().unwrap().push(req.messages.to_vec());
+            let chunks = self
+                .turns
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| ProviderError::Request("script exhausted".into()))?;
+            Ok(Box::pin(futures_util::stream::iter(
+                chunks.into_iter().map(Ok),
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_real_coding_tools_end_to_end() {
+        // cwd during tests is this crate's directory, which has a Cargo.toml.
+        let turn1 = vec![
+            StreamChunk::TextDelta("Looking.".into()),
+            StreamChunk::ToolUseStart {
+                index: 0,
+                id: "t1".into(),
+                name: "read".into(),
+            },
+            StreamChunk::ToolUseDelta {
+                index: 0,
+                partial_json: r#"{"path":"Cargo.toml","limit":2}"#.into(),
+            },
+            StreamChunk::ToolUseEnd { index: 0 },
+            StreamChunk::StopReason(StopReason::ToolUse),
+        ];
+        let turn2 = vec![StreamChunk::TextDelta("Done.".into())];
+        let provider = Arc::new(Script {
+            turns: Mutex::new([turn1, turn2].into()),
+            seen: Mutex::default(),
+        });
+        let mut registry = ToolRegistry::new();
+        mot_tools_coding::register_coding_tools(&mut registry);
+        let mut o = opts();
+        o.registry = registry;
+        let (out, err) = (Shared::default(), Shared::default());
+
+        let status = run(
+            provider.clone(),
+            o,
+            CancellationToken::new(),
+            out.clone(),
+            err.clone(),
+        )
+        .await;
+
+        assert_eq!(status, Status::Ok);
+        assert_eq!(out.text(), "Looking.\nDone.\n");
+        let stderr = untimed(&err.text());
+        assert!(
+            stderr.starts_with("[read] Cargo.toml\n  -> ok\n"),
+            "{stderr}"
+        );
+
+        // The model's second request carried the real tool output: anchored lines.
+        let seen = provider.seen.lock().unwrap();
+        let last = seen[1].last().unwrap();
+        match &last.content[0] {
+            mot_core::ContentBlock::ToolResult {
+                output, is_error, ..
+            } => {
+                assert!(!is_error);
+                let first = output.lines().next().unwrap();
+                assert!(
+                    first.starts_with("1:") && first.ends_with(" | [package]"),
+                    "{output}"
+                );
+            }
+            other => panic!("expected a tool result, got {other:?}"),
+        }
     }
 
     #[test]

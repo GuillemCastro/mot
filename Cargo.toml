@@ -15,7 +15,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/GuillemCastro/mot"
-rust-version = "1.85"
+rust-version = "1.87"
 
 [workspace.dependencies]
 # Internal crates
@@ -40,6 +40,12 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "h
 eventsource-stream = "0.2"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
+memchr = "2"
+xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
+ignore = "0.4"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

@@ -1,0 +1,156 @@
+//! Workspace confinement: resolve tool paths against `ctx.cwd`.
+
+use std::ffi::OsString;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use mot_core::ToolError;
+
+/// The directory tools operate in, canonicalized once per call.
+pub struct Workspace {
+    root: PathBuf,
+    allow_outside: bool,
+}
+
+impl Workspace {
+    pub async fn new(cwd: &Path, allow_outside: bool) -> Result<Self, ToolError> {
+        let root = tokio::fs::canonicalize(cwd).await.map_err(|e| {
+            ToolError::Failed(format!(
+                "cannot resolve working directory {}: {e}",
+                cwd.display()
+            ))
+        })?;
+        Ok(Self {
+            root,
+            allow_outside,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Resolve `raw` (relative to the workspace, or absolute). Symlinks are
+    /// followed and the result must stay inside the workspace unless
+    /// `allow_outside` is set. Missing trailing components are allowed so new
+    /// files can be created.
+    pub async fn resolve(&self, raw: &str) -> Result<PathBuf, ToolError> {
+        if raw.trim().is_empty() {
+            return Err(ToolError::InvalidInput("path must not be empty".into()));
+        }
+        let joined = lexical_normalize(&self.root.join(raw));
+        let resolved = canonicalize_lenient(&joined)
+            .await
+            .map_err(|e| ToolError::Failed(format!("cannot resolve {raw}: {e}")))?;
+        if !self.allow_outside && !resolved.starts_with(&self.root) {
+            return Err(ToolError::Failed(format!(
+                "path {raw} is outside the working directory {}",
+                self.root.display()
+            )));
+        }
+        Ok(resolved)
+    }
+
+    /// Workspace-relative form for output; absolute when outside.
+    pub fn display(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// Remove `.` and fold `..` without touching the filesystem.
+fn lexical_normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Canonicalize the longest existing prefix and re-append the missing rest.
+async fn canonicalize_lenient(p: &Path) -> io::Result<PathBuf> {
+    let mut missing: Vec<OsString> = Vec::new();
+    let mut cur = p.to_path_buf();
+    loop {
+        match tokio::fs::canonicalize(&cur).await {
+            Ok(mut resolved) => {
+                resolved.extend(missing.iter().rev());
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = cur.file_name().map(|n| n.to_owned()) else {
+                    return Err(e);
+                };
+                missing.push(name);
+                cur.pop();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn ws(dir: &Path, allow: bool) -> Workspace {
+        Workspace::new(dir, allow).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn resolves_relative_and_new_paths_inside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        let w = ws(dir.path(), false).await;
+
+        let existing = w.resolve("src/../src").await.unwrap();
+        assert_eq!(existing, w.root().join("src"));
+        let new = w.resolve("src/deep/new.rs").await.unwrap();
+        assert_eq!(new, w.root().join("src/deep/new.rs"));
+        assert_eq!(w.display(&new), "src/deep/new.rs");
+    }
+
+    #[tokio::test]
+    async fn rejects_traversal_and_absolute_paths_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = ws(dir.path(), false).await;
+        for bad in ["../x", "a/../../x", "/etc/passwd"] {
+            let err = w.resolve(bad).await.unwrap_err().to_string();
+            assert!(
+                err.contains("outside the working directory"),
+                "{bad}: {err}"
+            );
+        }
+        assert!(w.resolve("").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn outside_paths_are_allowed_only_when_explicitly_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = ws(dir.path(), true).await;
+        assert!(w.resolve("/etc/hostname").await.is_ok());
+        assert!(w.resolve("../sibling").await.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinks_cannot_be_used_to_escape() {
+        let inside = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "s").unwrap();
+        std::os::unix::fs::symlink(outside.path(), inside.path().join("link")).unwrap();
+        let w = ws(inside.path(), false).await;
+
+        assert!(w.resolve("link/secret").await.is_err());
+        // Creating a file through the link would also land outside.
+        assert!(w.resolve("link/new.txt").await.is_err());
+    }
+}

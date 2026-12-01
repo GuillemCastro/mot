@@ -10,8 +10,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Parser, Subcommand};
-use mot_core::CancellationToken;
+use mot_core::{CancellationToken, ToolRegistry};
 use mot_providers::anthropic::AnthropicProvider;
+use mot_tools_coding::register_coding_tools;
 
 use config::Config;
 use headless::{Options, Status};
@@ -74,6 +75,9 @@ fn real_main() -> Result<ExitCode> {
             let config = Config::load()?;
             let (model, max_turns) = resolve(cli.model, cli.max_turns, config)?;
             let provider = AnthropicProvider::from_env()?;
+            let mut registry = ToolRegistry::new();
+            register_coding_tools(&mut registry);
+            let cwd = std::env::current_dir().context("cannot determine working directory")?;
             let status = runtime()?.block_on(async {
                 let cancel = CancellationToken::new();
                 spawn_ctrl_c_handler(cancel.clone());
@@ -83,6 +87,8 @@ fn real_main() -> Result<ExitCode> {
                         prompt,
                         model,
                         max_turns,
+                        system: Some(system_prompt(&cwd)),
+                        registry,
                     },
                     cancel,
                     std::io::stdout(),
@@ -93,6 +99,17 @@ fn real_main() -> Result<ExitCode> {
             Ok(exit_code(status))
         }
     }
+}
+
+/// Short instructions for the model; the tool schemas carry the details.
+fn system_prompt(cwd: &std::path::Path) -> String {
+    format!(
+        "You are mot, a fast terminal coding agent. Working directory: {}.\n\
+         Use the tools instead of guessing: grep and glob to find code, read to view files, \
+         edit and write to change them, bash to run commands. `read` and `grep` print \
+         `line:hash` anchors; pass them to `edit` as start_anchor/end_anchor. Be concise.",
+        cwd.display()
+    )
 }
 
 /// Single-threaded runtime: no worker threads to spawn at startup.
@@ -168,6 +185,15 @@ mod tests {
         assert!(Cli::try_parse_from(["mot", "--model", "m"]).is_err());
         assert!(Cli::try_parse_from(["mot", "-p", ""]).is_err());
         assert!(Cli::try_parse_from(["mot", "-p", "x", "--max-turns", "0"]).is_err());
+    }
+
+    #[test]
+    fn system_prompt_names_the_workspace_and_the_anchor_workflow() {
+        let p = system_prompt(std::path::Path::new("/work/proj"));
+        assert!(p.contains("/work/proj"));
+        for needle in ["grep", "read", "edit", "start_anchor"] {
+            assert!(p.contains(needle), "{needle}");
+        }
     }
 
     #[test]

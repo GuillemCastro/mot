@@ -1,0 +1,222 @@
+//! `grep`: in-process regex search emitting edit-ready anchors.
+
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use grep_regex::RegexMatcherBuilder;
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
+use ignore::WalkState;
+use mot_core::{CancellationToken, Tool, ToolContext, ToolError, ToolSpec};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::CodingConfig;
+use crate::lines::{self, display, strip_eol};
+use crate::paths::Workspace;
+use crate::walk;
+
+const DEFAULT_MAX_RESULTS: usize = 100;
+const MAX_MAX_RESULTS: usize = 5000;
+/// Matched lines are cut to this many bytes for display (the hash covers the full line).
+const MAX_LINE_DISPLAY: usize = 500;
+
+pub struct GrepTool {
+    config: Arc<CodingConfig>,
+}
+
+impl GrepTool {
+    pub fn new(config: Arc<CodingConfig>) -> Self {
+        Self { config }
+    }
+}
+
+#[derive(Deserialize)]
+struct Input {
+    pattern: String,
+    path: Option<String>,
+    glob: Option<String>,
+    case_sensitive: Option<bool>,
+    max_results: Option<usize>,
+}
+
+struct Hit {
+    line: u64,
+    hash: u16,
+    text: String,
+}
+
+/// Collects matches for one file. The hash is computed on the raw matched
+/// slice (terminator removed), exactly as `read` does.
+struct MatchSink<'a> {
+    hits: &'a mut Vec<Hit>,
+    total: &'a AtomicUsize,
+    truncated: &'a AtomicBool,
+    max: usize,
+}
+
+impl Sink for MatchSink<'_> {
+    type Error = io::Error;
+
+    fn matched(&mut self, _: &Searcher, m: &SinkMatch<'_>) -> Result<bool, io::Error> {
+        // The (max+1)-th match is counted but not kept: it proves truncation.
+        if self.total.fetch_add(1, Ordering::Relaxed) >= self.max {
+            self.truncated.store(true, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let line = strip_eol(m.bytes());
+        self.hits.push(Hit {
+            line: m.line_number().unwrap_or(0),
+            hash: lines::hash(line),
+            text: display(line, MAX_LINE_DISPLAY),
+        });
+        Ok(true)
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    total: AtomicUsize,
+    truncated: AtomicBool,
+    files: Mutex<Vec<(PathBuf, Vec<Hit>)>>,
+}
+
+#[async_trait]
+impl Tool for GrepTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "grep".into(),
+            description: "Search file contents with a regular expression (Rust regex syntax). \
+                Respects .gitignore. Each match is `<path>:<line>:<hash> | <text>`; the \
+                `line:hash` part is a valid anchor for `edit`, so no `read` is needed first. \
+                Results are sorted by path."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Regular expression (single-line)"},
+                    "path": {"type": "string", "description": "File or directory to search (default: working directory)"},
+                    "glob": {"type": "string", "description": "Only search files matching this glob, e.g. \"*.rs\" or \"src/**/*.toml\""},
+                    "case_sensitive": {"type": "boolean", "description": "Default true"},
+                    "max_results": {"type": "integer", "minimum": 1, "description": "Maximum matches returned (default 100)"}
+                },
+                "required": ["pattern"]
+            }),
+        }
+    }
+
+    async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {
+        let input: Input = crate::parse_input(input)?;
+        let ws = Workspace::new(&ctx.cwd, self.config.allow_outside_cwd).await?;
+        let root = match &input.path {
+            Some(p) => ws.resolve(p).await?,
+            None => ws.root().to_path_buf(),
+        };
+        if tokio::fs::metadata(&root).await.is_err() {
+            return Err(ToolError::Failed(format!(
+                "{} does not exist",
+                ws.display(&root)
+            )));
+        }
+        let matcher = RegexMatcherBuilder::new()
+            // Lets the builder reject patterns containing a newline.
+            .line_terminator(Some(b'\n'))
+            .case_insensitive(!input.case_sensitive.unwrap_or(true))
+            .build(&input.pattern)
+            .map_err(|e| ToolError::InvalidInput(format!("invalid regex: {e}")))?;
+        let filter = walk::GlobFilter::new(&root, input.glob.as_deref())?;
+        let walker = walk::builder(&root);
+        let max = input
+            .max_results
+            .unwrap_or(DEFAULT_MAX_RESULTS)
+            .clamp(1, MAX_MAX_RESULTS);
+        let cancel = ctx.cancel.clone();
+
+        let shared =
+            tokio::task::spawn_blocking(move || search(walker, filter, matcher, max, cancel))
+                .await
+                .map_err(|e| ToolError::Failed(format!("search task failed: {e}")))?;
+        if ctx.cancel.is_cancelled() {
+            return Err(ToolError::Cancelled);
+        }
+
+        let truncated = shared.truncated.load(Ordering::Relaxed);
+        let mut files = shared.files.into_inner().unwrap_or_else(|p| p.into_inner());
+        if files.is_empty() {
+            return Ok("No matches found.".into());
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut out = String::new();
+        for (path, hits) in &files {
+            let shown = ws.display(path);
+            for h in hits {
+                out.push_str(&format!("{shown}:{}:{:04x} | {}\n", h.line, h.hash, h.text));
+            }
+        }
+        if truncated {
+            out.push_str(&format!(
+                "[truncated at {max} matches; narrow the pattern, path or glob]"
+            ));
+        }
+        Ok(out.trim_end().to_string())
+    }
+}
+
+fn search(
+    walker: ignore::WalkBuilder,
+    filter: walk::GlobFilter,
+    matcher: grep_regex::RegexMatcher,
+    max: usize,
+    cancel: CancellationToken,
+) -> Shared {
+    let shared = Arc::new(Shared::default());
+    walker.build_parallel().run(|| {
+        let shared = Arc::clone(&shared);
+        let matcher = matcher.clone();
+        let filter = filter.clone();
+        let cancel = cancel.clone();
+        let mut searcher = SearcherBuilder::new()
+            .binary_detection(BinaryDetection::quit(b'\0'))
+            .line_number(true)
+            .build();
+        Box::new(move |entry| {
+            let Ok(entry) = entry else {
+                return WalkState::Continue;
+            };
+            if !entry.file_type().is_some_and(|t| t.is_file()) || !filter.allows(entry.path()) {
+                return WalkState::Continue;
+            }
+            if cancel.is_cancelled() || shared.truncated.load(Ordering::Relaxed) {
+                return WalkState::Quit;
+            }
+            let mut hits = Vec::new();
+            {
+                let mut sink = MatchSink {
+                    hits: &mut hits,
+                    total: &shared.total,
+                    truncated: &shared.truncated,
+                    max,
+                };
+                // Unreadable files are skipped, like ripgrep does.
+                let _ = searcher.search_path(&matcher, entry.path(), &mut sink);
+            }
+            if !hits.is_empty() {
+                shared
+                    .files
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((entry.into_path(), hits));
+            }
+            if shared.truncated.load(Ordering::Relaxed) {
+                WalkState::Quit
+            } else {
+                WalkState::Continue
+            }
+        })
+    });
+    // All worker closures (and their Arc clones) are gone once `run` returns.
+    Arc::try_unwrap(shared).unwrap_or_default()
+}

@@ -9,8 +9,18 @@ rust-version.workspace = true
 
 [dependencies]
 mot-core.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process", "fs", "io-util", "time", "net"] }
 serde.workspace = true
 serde_json.workspace = true
 async-trait.workspace = true
-thiserror.workspace = true
+memchr.workspace = true
+xxhash-rust.workspace = true
+ignore.workspace = true
+grep-regex.workspace = true
+grep-searcher.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
