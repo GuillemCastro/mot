@@ -184,8 +184,10 @@ impl AgentLoop {
             let chunk = item?;
             builder.apply(&chunk)?;
             match chunk {
-                StreamChunk::TextDelta(s) => self.emit(AgentEvent::TokenDelta(s)),
-                StreamChunk::ThinkingDelta(s) => self.emit(AgentEvent::ThinkingDelta(s)),
+                StreamChunk::TextDelta(s) if !s.is_empty() => self.emit(AgentEvent::TokenDelta(s)),
+                StreamChunk::ThinkingDelta(s) if !s.is_empty() => {
+                    self.emit(AgentEvent::ThinkingDelta(s))
+                }
                 _ => {}
             }
         }
@@ -300,9 +302,14 @@ impl TurnBuilder {
                 Some(ContentBlock::Text { text }) => text.push_str(s),
                 _ => self.blocks.push(ContentBlock::Text { text: s.clone() }),
             },
-            StreamChunk::ThinkingDelta(s) if s.is_empty() => {}
+            // A signature closes a thinking block, so the next delta (even an
+            // empty one) starts a new block. Providers emit an empty delta at
+            // block start so signature-only blocks still get a block.
             StreamChunk::ThinkingDelta(s) => match self.blocks.last_mut() {
-                Some(ContentBlock::Thinking { thinking, .. }) => thinking.push_str(s),
+                Some(ContentBlock::Thinking {
+                    thinking,
+                    signature: None,
+                }) => thinking.push_str(s),
                 _ => self.blocks.push(ContentBlock::Thinking {
                     thinking: s.clone(),
                     signature: None,
@@ -559,6 +566,43 @@ mod tests {
 
     fn text(s: &str) -> StreamChunk {
         StreamChunk::TextDelta(s.into())
+    }
+
+    #[tokio::test]
+    async fn signature_closes_a_thinking_block() {
+        let turn1 = vec![
+            StreamChunk::ThinkingDelta("a".into()),
+            StreamChunk::ThinkingDelta("b".into()),
+            StreamChunk::ThinkingSignatureDelta("s1".into()),
+            // Second block has no visible thinking, only a signature.
+            StreamChunk::ThinkingDelta(String::new()),
+            StreamChunk::ThinkingSignatureDelta("s2".into()),
+            text("done"),
+        ];
+        let h = harness(Scripted::new(vec![turn1]), 10);
+        let mut history = vec![Message::user("go")];
+
+        h.agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            history[1].content,
+            [
+                ContentBlock::Thinking {
+                    thinking: "ab".into(),
+                    signature: Some("s1".into())
+                },
+                ContentBlock::Thinking {
+                    thinking: String::new(),
+                    signature: Some("s2".into())
+                },
+                ContentBlock::Text {
+                    text: "done".into()
+                },
+            ]
+        );
     }
 
     fn results(msg: &Message) -> Vec<(&str, &str, bool)> {

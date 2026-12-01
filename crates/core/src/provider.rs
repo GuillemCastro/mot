@@ -46,6 +46,9 @@ pub enum StopReason {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamChunk {
     TextDelta(String),
+    /// Extends the current unsigned thinking block. A signature closes a
+    /// block, so the next delta starts a new one: providers should emit an
+    /// (even empty) `ThinkingDelta` when a thinking block begins.
     ThinkingDelta(String),
     ThinkingSignatureDelta(String),
     ToolUseStart {
