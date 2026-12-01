@@ -18,7 +18,9 @@ pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2023-06-01";
 const OAUTH_BETA: &str =
     "claude-code-20250219,oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14";
-const OAUTH_USER_AGENT: &str = "claude-cli/2.1.2 (external, cli)";
+/// Claude Code version advertised in the OAuth `user-agent`. Bump this when
+/// Anthropic starts rejecting the current one.
+pub const CLAUDE_CODE_VERSION: &str = "2.1.2";
 /// `max_tokens` is mandatory on this API; used when the request leaves it unset.
 const DEFAULT_MAX_TOKENS: u32 = 16_384;
 
@@ -88,7 +90,10 @@ impl AnthropicProvider {
                 .bearer_auth(token)
                 .header("anthropic-beta", OAUTH_BETA)
                 // Overrides the client's default user agent.
-                .header("user-agent", OAUTH_USER_AGENT)
+                .header(
+                    "user-agent",
+                    format!("claude-cli/{CLAUDE_CODE_VERSION} (external, cli)"),
+                )
                 .header("x-app", "cli"),
         }
     }
@@ -332,7 +337,7 @@ mod tests {
         );
         assert_eq!(
             got.header("user-agent"),
-            Some("claude-cli/2.1.2 (external, cli)")
+            Some(format!("claude-cli/{CLAUDE_CODE_VERSION} (external, cli)").as_str())
         );
         assert_eq!(got.header("x-app"), Some("cli"));
         assert_eq!(got.header("anthropic-version"), Some("2023-06-01"));
