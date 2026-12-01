@@ -1,0 +1,42 @@
+//! Events streamed from the agent loop to any consumer (TUI, CLI, tests).
+
+use serde_json::Value;
+use tokio::sync::{mpsc::UnboundedSender, oneshot};
+
+use crate::provider::Usage;
+
+pub type EventSender = UnboundedSender<AgentEvent>;
+
+#[derive(Debug)]
+pub enum AgentEvent {
+    /// One model request plus the execution of its tool calls begins.
+    TurnStarted {
+        turn: u32,
+    },
+    TokenDelta(String),
+    ThinkingDelta(String),
+    /// Emitted right before a tool executes, with fully assembled input.
+    ToolCallStarted {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolCallFinished {
+        id: String,
+        output: String,
+        is_error: bool,
+    },
+    /// A tool asks permission for `action`. `id` is the tool call id.
+    /// Dropping `responder` (or answering `false`) denies.
+    ApprovalRequired {
+        id: String,
+        action: String,
+        responder: oneshot::Sender<bool>,
+    },
+    /// The turn finished; `usage` covers this turn only.
+    TurnCompleted {
+        usage: Usage,
+    },
+    /// The run ended abnormally (provider failure, `max_turns`, cancellation).
+    Error(String),
+}

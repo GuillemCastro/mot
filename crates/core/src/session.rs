@@ -1,0 +1,372 @@
+//! Append-only JSONL session files: `<data_dir>/sessions/<id>.jsonl`.
+//!
+//! Line 1 is a header record, every further line one message. Each record is
+//! written with a single `write_all`, newline included, so a crash can only
+//! leave an unterminated tail; readers ignore it and `resume` truncates it.
+//! Writes are tiny page-cache appends and are deliberately synchronous.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::message::Message;
+
+const FORMAT_VERSION: u32 = 1;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error("session i/o error: {0}")]
+    Io(#[from] io::Error),
+    #[error("corrupt session record on line {line}: {source}")]
+    Corrupt {
+        line: usize,
+        source: serde_json::Error,
+    },
+    #[error("session file has no header record")]
+    MissingHeader,
+    #[error("unexpected header record on line {0}")]
+    UnexpectedHeader(usize),
+    #[error("invalid session id {0:?}")]
+    InvalidId(String),
+    #[error("cannot locate data dir: neither XDG_DATA_HOME nor HOME is set")]
+    NoDataDir,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionHeader {
+    pub version: u32,
+    pub id: String,
+    /// Unix seconds.
+    pub created_at: u64,
+    pub cwd: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Session {
+    pub header: SessionHeader,
+    pub messages: Vec<Message>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Record {
+    Header(SessionHeader),
+    Message(Message),
+}
+
+/// Borrowing twin of `Record` with the same wire format, to avoid cloning on write.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RecordRef<'a> {
+    Header(&'a SessionHeader),
+    Message(&'a Message),
+}
+
+pub struct SessionStore {
+    dir: PathBuf,
+}
+
+impl SessionStore {
+    /// Store rooted at an explicit directory (created lazily).
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// `$XDG_DATA_HOME/mot/sessions`, else `~/.local/share/mot/sessions`.
+    pub fn default_location() -> Result<Self, SessionError> {
+        let base = match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            Some(x) => PathBuf::from(x),
+            None => PathBuf::from(std::env::var_os("HOME").ok_or(SessionError::NoDataDir)?)
+                .join(".local/share"),
+        };
+        Ok(Self::new(base.join("mot").join("sessions")))
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn path(&self, id: &str) -> Result<PathBuf, SessionError> {
+        let ok = !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !ok {
+            return Err(SessionError::InvalidId(id.to_string()));
+        }
+        Ok(self.dir.join(format!("{id}.jsonl")))
+    }
+
+    /// Start a new session and write its header.
+    pub fn create(&self, cwd: &Path) -> Result<SessionWriter, SessionError> {
+        fs::create_dir_all(&self.dir)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        // Fixed-width hex millis keeps ids sortable by creation time.
+        let salt = (now.subsec_nanos() ^ std::process::id()) & 0xffff;
+        let id = format!("{:011x}-{:04x}", now.as_millis(), salt);
+        let file = OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(self.path(&id)?)?;
+        let header = SessionHeader {
+            version: FORMAT_VERSION,
+            id: id.clone(),
+            created_at: now.as_secs(),
+            cwd: cwd.to_string_lossy().into_owned(),
+        };
+        let mut writer = SessionWriter { file, id };
+        writer.write_record(&RecordRef::Header(&header))?;
+        Ok(writer)
+    }
+
+    pub fn load(&self, id: &str) -> Result<Session, SessionError> {
+        let text = fs::read_to_string(self.path(id)?)?;
+        Ok(parse(&text)?.0)
+    }
+
+    /// Load a session and reopen it for appending, dropping any torn tail.
+    pub fn resume(&self, id: &str) -> Result<(Session, SessionWriter), SessionError> {
+        let path = self.path(id)?;
+        let text = fs::read_to_string(&path)?;
+        let (session, valid_len) = parse(&text)?;
+        let file = OpenOptions::new().append(true).open(&path)?;
+        if valid_len < text.len() {
+            file.set_len(valid_len as u64)?;
+        }
+        Ok((
+            session,
+            SessionWriter {
+                file,
+                id: id.to_string(),
+            },
+        ))
+    }
+
+    /// Session ids, newest first. Empty if the directory does not exist yet.
+    pub fn list(&self) -> Result<Vec<String>, SessionError> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let name = entry?.file_name();
+            if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".jsonl")) {
+                ids.push(id.to_string());
+            }
+        }
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        Ok(ids)
+    }
+}
+
+pub struct SessionWriter {
+    file: File,
+    id: String,
+}
+
+impl SessionWriter {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn append(&mut self, message: &Message) -> Result<(), SessionError> {
+        self.write_record(&RecordRef::Message(message))
+    }
+
+    fn write_record(&mut self, record: &RecordRef<'_>) -> Result<(), SessionError> {
+        let mut line = serde_json::to_vec(record).map_err(|e| SessionError::Io(e.into()))?;
+        line.push(b'\n');
+        self.file.write_all(&line)?;
+        Ok(())
+    }
+}
+
+/// Parse complete lines; returns the session and the byte length of the
+/// valid prefix (everything before an unterminated final line).
+fn parse(text: &str) -> Result<(Session, usize), SessionError> {
+    let mut header: Option<SessionHeader> = None;
+    let mut messages = Vec::new();
+    let mut valid_len = 0;
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        if !line.ends_with('\n') {
+            break;
+        }
+        valid_len += line.len();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let line_no = i + 1;
+        let record: Record =
+            serde_json::from_str(line).map_err(|source| SessionError::Corrupt {
+                line: line_no,
+                source,
+            })?;
+        match record {
+            Record::Header(h) if header.is_none() => header = Some(h),
+            Record::Header(_) => return Err(SessionError::UnexpectedHeader(line_no)),
+            Record::Message(m) => {
+                if header.is_none() {
+                    return Err(SessionError::MissingHeader);
+                }
+                messages.push(m);
+            }
+        }
+    }
+    let header = header.ok_or(SessionError::MissingHeader)?;
+    Ok((Session { header, messages }, valid_len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::{ContentBlock, Role};
+    use serde_json::json;
+
+    fn sample() -> Vec<Message> {
+        vec![
+            Message::user("list files"),
+            Message::assistant(vec![
+                ContentBlock::Thinking {
+                    thinking: "need ls".into(),
+                    signature: Some("sig".into()),
+                },
+                ContentBlock::Text {
+                    text: "sure — ünïcode \"quoted\"\nnewline".into(),
+                },
+                ContentBlock::ToolUse {
+                    id: "t1".into(),
+                    name: "bash".into(),
+                    input: json!({"cmd":"ls","nested":{"a":[1,2,3]}}),
+                },
+            ]),
+            Message::new(
+                Role::Tool,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    output: "a\nb".into(),
+                    is_error: true,
+                }],
+            ),
+        ]
+    }
+
+    #[test]
+    fn round_trip_preserves_header_and_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let mut w = store.create(Path::new("/work/proj")).unwrap();
+        let id = w.id().to_string();
+        let msgs = sample();
+        for m in &msgs {
+            w.append(m).unwrap();
+        }
+
+        let s = store.load(&id).unwrap();
+        assert_eq!(s.messages, msgs);
+        assert_eq!(s.header.id, id);
+        assert_eq!(s.header.cwd, "/work/proj");
+        assert_eq!(s.header.version, FORMAT_VERSION);
+
+        // One JSON object per line: header + messages.
+        let raw = fs::read_to_string(store.dir().join(format!("{id}.jsonl"))).unwrap();
+        assert_eq!(raw.lines().count(), 1 + msgs.len());
+        assert!(raw.ends_with('\n'));
+    }
+
+    #[test]
+    fn resume_appends_after_existing_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        let mut w = store.create(Path::new("/p")).unwrap();
+        let id = w.id().to_string();
+        w.append(&Message::user("one")).unwrap();
+        drop(w);
+
+        let (s, mut w) = store.resume(&id).unwrap();
+        assert_eq!(s.messages.len(), 1);
+        w.append(&Message::user("two")).unwrap();
+
+        let s = store.load(&id).unwrap();
+        let texts: Vec<_> = s.messages.iter().map(|m| m.text_content()).collect();
+        assert_eq!(texts, ["one", "two"]);
+    }
+
+    #[test]
+    fn torn_tail_is_ignored_on_load_and_truncated_on_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        let mut w = store.create(Path::new("/p")).unwrap();
+        let id = w.id().to_string();
+        w.append(&Message::user("kept")).unwrap();
+        drop(w);
+        let path = store.dir().join(format!("{id}.jsonl"));
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(br#"{"type":"message","message":{"role":"us"#)
+            .unwrap();
+        drop(f);
+
+        assert_eq!(store.load(&id).unwrap().messages.len(), 1);
+
+        let (_, mut w) = store.resume(&id).unwrap();
+        w.append(&Message::user("after")).unwrap();
+        let s = store.load(&id).unwrap();
+        let texts: Vec<_> = s.messages.iter().map(|m| m.text_content()).collect();
+        assert_eq!(texts, ["kept", "after"]);
+    }
+
+    #[test]
+    fn corrupt_middle_line_is_an_error_with_line_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        let mut w = store.create(Path::new("/p")).unwrap();
+        let id = w.id().to_string();
+        w.append(&Message::user("a")).unwrap();
+        drop(w);
+        let path = store.dir().join(format!("{id}.jsonl"));
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"not json\n").unwrap();
+        f.write_all(b"{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[]}}\n")
+            .unwrap();
+        drop(f);
+
+        assert!(matches!(
+            store.load(&id),
+            Err(SessionError::Corrupt { line: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn ids_cannot_escape_the_sessions_dir() {
+        let store = SessionStore::new("/tmp/does-not-matter");
+        for bad in ["", "../x", "a/b", "a.b", "x\0"] {
+            assert!(
+                matches!(store.load(bad), Err(SessionError::InvalidId(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_is_newest_first_and_empty_when_dir_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("nope"));
+        assert!(store.list().unwrap().is_empty());
+
+        let store = SessionStore::new(dir.path());
+        for id in ["00000000001-aaaa", "00000000003-aaaa", "00000000002-aaaa"] {
+            fs::write(dir.path().join(format!("{id}.jsonl")), "").unwrap();
+        }
+        fs::write(dir.path().join("ignored.txt"), "").unwrap();
+        assert_eq!(
+            store.list().unwrap(),
+            ["00000000003-aaaa", "00000000002-aaaa", "00000000001-aaaa"]
+        );
+    }
+}

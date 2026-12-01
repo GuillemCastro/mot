@@ -2,3 +2,22 @@
 //! `AgentEvent` channel and session persistence.
 //!
 //! Contains no concrete tools, no provider clients and no UI code.
+
+pub mod agent;
+pub mod event;
+pub mod message;
+pub mod provider;
+pub mod registry;
+pub mod session;
+pub mod tool;
+
+pub use agent::{AgentConfig, AgentError, AgentLoop, RunSummary};
+pub use event::{AgentEvent, EventSender};
+pub use message::{ContentBlock, Message, Role};
+pub use provider::{
+    ChatRequest, ChunkStream, Provider, ProviderError, StopReason, StreamChunk, Usage,
+};
+pub use registry::ToolRegistry;
+pub use session::{Session, SessionError, SessionHeader, SessionStore, SessionWriter};
+pub use tokio_util::sync::CancellationToken;
+pub use tool::{Tool, ToolContext, ToolError, ToolSpec};

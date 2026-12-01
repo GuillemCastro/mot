@@ -1,0 +1,905 @@
+//! The headless agent loop: stream a response, run requested tools, repeat.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
+
+use crate::event::{AgentEvent, EventSender};
+use crate::message::{ContentBlock, Message, Role};
+use crate::provider::{
+    ChatRequest, ChunkStream, Provider, ProviderError, StopReason, StreamChunk, Usage,
+};
+use crate::registry::ToolRegistry;
+use crate::tool::ToolContext;
+
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub model: String,
+    pub system: Option<String>,
+    pub max_tokens: Option<u32>,
+    /// Maximum model requests per `run`. Hitting it yields `AgentError::MaxTurns`.
+    pub max_turns: u32,
+    /// Working directory handed to tools.
+    pub cwd: PathBuf,
+}
+
+impl AgentConfig {
+    pub fn new(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            system: None,
+            max_tokens: None,
+            max_turns: 50,
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AgentError {
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
+    #[error("reached the maximum of {0} turns")]
+    MaxTurns(u32),
+    #[error("cancelled")]
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSummary {
+    /// Model requests made.
+    pub turns: u32,
+    /// Usage summed over all turns.
+    pub usage: Usage,
+    /// Stop reason reported by the final response, if any.
+    pub stop_reason: Option<StopReason>,
+}
+
+pub struct AgentLoop {
+    provider: Arc<dyn Provider>,
+    registry: Arc<RwLock<ToolRegistry>>,
+    events: EventSender,
+    config: AgentConfig,
+}
+
+impl AgentLoop {
+    pub fn new(
+        provider: Arc<dyn Provider>,
+        registry: Arc<RwLock<ToolRegistry>>,
+        events: EventSender,
+        config: AgentConfig,
+    ) -> Self {
+        Self {
+            provider,
+            registry,
+            events,
+            config,
+        }
+    }
+
+    pub fn config(&self) -> &AgentConfig {
+        &self.config
+    }
+
+    /// Drive `history` forward until the model answers without tool calls.
+    ///
+    /// `history` gains the assistant and tool messages as they complete, and
+    /// always stays replayable: every `ToolUse` has a matching `ToolResult`
+    /// (cancelled calls get an error result). A response interrupted by
+    /// cancellation or a stream error is discarded whole.
+    ///
+    /// Every `Err` is also emitted as `AgentEvent::Error`.
+    pub async fn run(
+        &self,
+        history: &mut Vec<Message>,
+        cancel: &CancellationToken,
+    ) -> Result<RunSummary, AgentError> {
+        let result = self.drive(history, cancel).await;
+        if let Err(e) = &result {
+            self.emit(AgentEvent::Error(e.to_string()));
+        }
+        result
+    }
+
+    fn emit(&self, event: AgentEvent) {
+        let _ = self.events.send(event);
+    }
+
+    async fn drive(
+        &self,
+        history: &mut Vec<Message>,
+        cancel: &CancellationToken,
+    ) -> Result<RunSummary, AgentError> {
+        let mut total = Usage::default();
+        let mut turns = 0u32;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(AgentError::Cancelled);
+            }
+            if turns >= self.config.max_turns {
+                return Err(AgentError::MaxTurns(self.config.max_turns));
+            }
+            turns += 1;
+            self.emit(AgentEvent::TurnStarted { turn: turns });
+
+            // Re-read each turn so tools registered mid-run become visible.
+            let specs = self.registry.read().await.specs();
+            let request = ChatRequest {
+                model: &self.config.model,
+                system: self.config.system.as_deref(),
+                messages: history,
+                tools: &specs,
+                max_tokens: self.config.max_tokens,
+            };
+            let stream = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                s = self.provider.stream(request) => s?,
+            };
+            let turn = self.consume(stream, cancel).await?;
+
+            total.add(&turn.usage);
+            if !turn.blocks.is_empty() {
+                history.push(Message::assistant(turn.blocks));
+            }
+
+            if turn.calls.is_empty() {
+                self.emit(AgentEvent::TurnCompleted { usage: turn.usage });
+                return Ok(RunSummary {
+                    turns,
+                    usage: total,
+                    stop_reason: turn.stop_reason,
+                });
+            }
+
+            let (results, cancelled) = self.run_tools(turn.calls, cancel).await;
+            history.push(Message::new(Role::Tool, results));
+            if cancelled {
+                return Err(AgentError::Cancelled);
+            }
+            self.emit(AgentEvent::TurnCompleted { usage: turn.usage });
+        }
+    }
+
+    /// Forward deltas immediately while assembling the full response.
+    async fn consume(
+        &self,
+        mut stream: ChunkStream,
+        cancel: &CancellationToken,
+    ) -> Result<Turn, AgentError> {
+        let mut builder = TurnBuilder::default();
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                n = stream.next() => n,
+            };
+            let Some(item) = next else { break };
+            let chunk = item?;
+            builder.apply(&chunk)?;
+            match chunk {
+                StreamChunk::TextDelta(s) => self.emit(AgentEvent::TokenDelta(s)),
+                StreamChunk::ThinkingDelta(s) => self.emit(AgentEvent::ThinkingDelta(s)),
+                _ => {}
+            }
+        }
+        Ok(builder.finish())
+    }
+
+    /// Execute calls in order. Returns the result blocks and whether the run
+    /// was cancelled (remaining calls then get an error result, unexecuted).
+    async fn run_tools(
+        &self,
+        calls: Vec<Call>,
+        cancel: &CancellationToken,
+    ) -> (Vec<ContentBlock>, bool) {
+        let mut results = Vec::with_capacity(calls.len());
+        let mut cancelled = false;
+        for call in calls {
+            if cancelled || cancel.is_cancelled() {
+                cancelled = true;
+                results.push(ContentBlock::ToolResult {
+                    tool_use_id: call.id,
+                    output: "cancelled".into(),
+                    is_error: true,
+                });
+                continue;
+            }
+            self.emit(AgentEvent::ToolCallStarted {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                input: call.input.as_ref().cloned().unwrap_or(Value::Null),
+            });
+            let (output, is_error) = self.execute_call(&call, cancel).await;
+            self.emit(AgentEvent::ToolCallFinished {
+                id: call.id.clone(),
+                output: output.clone(),
+                is_error,
+            });
+            cancelled = cancel.is_cancelled();
+            results.push(ContentBlock::ToolResult {
+                tool_use_id: call.id,
+                output,
+                is_error,
+            });
+        }
+        (results, cancelled)
+    }
+
+    /// Never fails: every problem becomes an error result for the model.
+    async fn execute_call(&self, call: &Call, cancel: &CancellationToken) -> (String, bool) {
+        let input = match &call.input {
+            Ok(v) => v.clone(),
+            Err(e) => return (format!("invalid tool arguments: {e}"), true),
+        };
+        // Release the lock before executing; tools may write to the registry.
+        let tool = self.registry.read().await.get(&call.name);
+        let Some(tool) = tool else {
+            return (format!("unknown tool: {}", call.name), true);
+        };
+        let ctx = ToolContext {
+            call_id: call.id.clone(),
+            cwd: self.config.cwd.clone(),
+            cancel: cancel.clone(),
+            events: self.events.clone(),
+            registry: self.registry.clone(),
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => ("cancelled".to_string(), true),
+            r = tool.execute(input, &ctx) => match r {
+                Ok(out) => (out, false),
+                Err(e) => (e.to_string(), true),
+            },
+        }
+    }
+}
+
+struct Call {
+    id: String,
+    name: String,
+    /// `Err` holds why the streamed arguments could not be parsed.
+    input: Result<Value, String>,
+}
+
+struct Turn {
+    blocks: Vec<ContentBlock>,
+    calls: Vec<Call>,
+    usage: Usage,
+    stop_reason: Option<StopReason>,
+}
+
+struct PendingCall {
+    /// Position of the placeholder `ToolUse` block.
+    pos: usize,
+    json: String,
+}
+
+/// Pure chunk-to-message assembler; performs no I/O and emits no events.
+#[derive(Default)]
+struct TurnBuilder {
+    blocks: Vec<ContentBlock>,
+    pending: HashMap<u32, PendingCall>,
+    /// Block position -> parse failure for that tool call's arguments.
+    invalid: HashMap<usize, String>,
+    usage: Usage,
+    stop_reason: Option<StopReason>,
+}
+
+impl TurnBuilder {
+    fn apply(&mut self, chunk: &StreamChunk) -> Result<(), ProviderError> {
+        match chunk {
+            StreamChunk::TextDelta(s) if s.is_empty() => {}
+            StreamChunk::TextDelta(s) => match self.blocks.last_mut() {
+                Some(ContentBlock::Text { text }) => text.push_str(s),
+                _ => self.blocks.push(ContentBlock::Text { text: s.clone() }),
+            },
+            StreamChunk::ThinkingDelta(s) if s.is_empty() => {}
+            StreamChunk::ThinkingDelta(s) => match self.blocks.last_mut() {
+                Some(ContentBlock::Thinking { thinking, .. }) => thinking.push_str(s),
+                _ => self.blocks.push(ContentBlock::Thinking {
+                    thinking: s.clone(),
+                    signature: None,
+                }),
+            },
+            StreamChunk::ThinkingSignatureDelta(s) => match self.blocks.last_mut() {
+                Some(ContentBlock::Thinking { signature, .. }) => {
+                    signature.get_or_insert_with(String::new).push_str(s)
+                }
+                _ => {
+                    return Err(ProviderError::Protocol(
+                        "thinking signature without a preceding thinking block".into(),
+                    ));
+                }
+            },
+            StreamChunk::ToolUseStart { index, id, name } => {
+                if self.pending.contains_key(index) {
+                    return Err(ProviderError::Protocol(format!(
+                        "tool use index {index} started twice"
+                    )));
+                }
+                self.pending.insert(
+                    *index,
+                    PendingCall {
+                        pos: self.blocks.len(),
+                        json: String::new(),
+                    },
+                );
+                self.blocks.push(ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: Value::Null,
+                });
+            }
+            StreamChunk::ToolUseDelta {
+                index,
+                partial_json,
+            } => match self.pending.get_mut(index) {
+                Some(p) => p.json.push_str(partial_json),
+                None => {
+                    return Err(ProviderError::Protocol(format!(
+                        "tool use delta for unopened index {index}"
+                    )));
+                }
+            },
+            StreamChunk::ToolUseEnd { index } => match self.pending.remove(index) {
+                Some(p) => self.finalize(p),
+                None => {
+                    return Err(ProviderError::Protocol(format!(
+                        "tool use end for unopened index {index}"
+                    )));
+                }
+            },
+            StreamChunk::Usage(u) => self.usage.add(u),
+            StreamChunk::StopReason(r) => self.stop_reason = Some(r.clone()),
+        }
+        Ok(())
+    }
+
+    /// Parse the buffered arguments into the placeholder block. Empty
+    /// arguments mean `{}`; anything unparsable or non-object is recorded
+    /// as invalid and the block keeps `{}` so history stays well-formed.
+    fn finalize(&mut self, call: PendingCall) {
+        let parsed = if call.json.trim().is_empty() {
+            Ok(json!({}))
+        } else {
+            serde_json::from_str::<Value>(&call.json).map_err(|e| e.to_string())
+        };
+        let input = match parsed {
+            Ok(v @ Value::Object(_)) => v,
+            Ok(_) => {
+                self.invalid
+                    .insert(call.pos, "expected a JSON object".to_string());
+                json!({})
+            }
+            Err(e) => {
+                self.invalid.insert(call.pos, e);
+                json!({})
+            }
+        };
+        if let Some(ContentBlock::ToolUse { input: slot, .. }) = self.blocks.get_mut(call.pos) {
+            *slot = input;
+        }
+    }
+
+    fn finish(mut self) -> Turn {
+        // Streams cut short (e.g. max_tokens) may leave blocks unclosed.
+        let open: Vec<PendingCall> = self.pending.drain().map(|(_, p)| p).collect();
+        for p in open {
+            self.finalize(p);
+        }
+        let mut calls = Vec::new();
+        for (pos, block) in self.blocks.iter().enumerate() {
+            if let ContentBlock::ToolUse { id, name, input } = block {
+                calls.push(Call {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: match self.invalid.remove(&pos) {
+                        Some(e) => Err(e),
+                        None => Ok(input.clone()),
+                    },
+                });
+            }
+        }
+        Turn {
+            blocks: self.blocks,
+            calls,
+            usage: self.usage,
+            stop_reason: self.stop_reason,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::ProviderError;
+    use crate::tool::{Tool, ToolError, ToolSpec};
+    use async_trait::async_trait;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use tokio::sync::mpsc;
+
+    /// Replays scripted responses; once exhausted, repeats `fallback` if set.
+    struct Scripted {
+        turns: Mutex<VecDeque<Vec<StreamChunk>>>,
+        fallback: Option<Vec<StreamChunk>>,
+        /// History snapshot seen by each request.
+        seen: Mutex<Vec<Vec<Message>>>,
+    }
+
+    impl Scripted {
+        fn new(turns: Vec<Vec<StreamChunk>>) -> Arc<Self> {
+            Arc::new(Self {
+                turns: Mutex::new(turns.into()),
+                fallback: None,
+                seen: Mutex::default(),
+            })
+        }
+        fn looping(chunks: Vec<StreamChunk>) -> Arc<Self> {
+            Arc::new(Self {
+                turns: Mutex::default(),
+                fallback: Some(chunks),
+                seen: Mutex::default(),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Provider for Scripted {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+        async fn stream(&self, request: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
+            self.seen.lock().unwrap().push(request.messages.to_vec());
+            let next = self.turns.lock().unwrap().pop_front();
+            let chunks = next
+                .or_else(|| self.fallback.clone())
+                .ok_or_else(|| ProviderError::Request("script exhausted".into()))?;
+            Ok(Box::pin(futures_util::stream::iter(
+                chunks.into_iter().map(Ok),
+            )))
+        }
+    }
+
+    struct Echo;
+
+    #[async_trait]
+    impl Tool for Echo {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "echo".into(),
+                description: "echo text".into(),
+                input_schema: json!({"type":"object"}),
+            }
+        }
+        async fn execute(&self, input: Value, _: &ToolContext) -> Result<String, ToolError> {
+            Ok(input["text"].as_str().unwrap_or_default().to_string())
+        }
+    }
+
+    struct Fail;
+
+    #[async_trait]
+    impl Tool for Fail {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "fail".into(),
+                description: String::new(),
+                input_schema: json!({"type":"object"}),
+            }
+        }
+        async fn execute(&self, _: Value, _: &ToolContext) -> Result<String, ToolError> {
+            Err(ToolError::Failed("boom".into()))
+        }
+    }
+
+    struct Hang;
+
+    #[async_trait]
+    impl Tool for Hang {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "hang".into(),
+                description: String::new(),
+                input_schema: json!({"type":"object"}),
+            }
+        }
+        async fn execute(&self, _: Value, _: &ToolContext) -> Result<String, ToolError> {
+            std::future::pending().await
+        }
+    }
+
+    struct Harness {
+        agent: AgentLoop,
+        rx: mpsc::UnboundedReceiver<AgentEvent>,
+    }
+
+    fn harness(provider: Arc<Scripted>, max_turns: u32) -> Harness {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Echo));
+        registry.register(Arc::new(Fail));
+        registry.register(Arc::new(Hang));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut config = AgentConfig::new("test-model");
+        config.max_turns = max_turns;
+        let agent = AgentLoop::new(provider, Arc::new(RwLock::new(registry)), tx, config);
+        Harness { agent, rx }
+    }
+
+    fn drain(rx: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Vec<AgentEvent> {
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            out.push(e);
+        }
+        out
+    }
+
+    fn tool_use(index: u32, id: &str, name: &str, json_parts: &[&str]) -> Vec<StreamChunk> {
+        let mut v = vec![StreamChunk::ToolUseStart {
+            index,
+            id: id.into(),
+            name: name.into(),
+        }];
+        for p in json_parts {
+            v.push(StreamChunk::ToolUseDelta {
+                index,
+                partial_json: (*p).into(),
+            });
+        }
+        v.push(StreamChunk::ToolUseEnd { index });
+        v
+    }
+
+    fn text(s: &str) -> StreamChunk {
+        StreamChunk::TextDelta(s.into())
+    }
+
+    fn results(msg: &Message) -> Vec<(&str, &str, bool)> {
+        msg.content
+            .iter()
+            .map(|b| match b {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    output,
+                    is_error,
+                } => (tool_use_id.as_str(), output.as_str(), *is_error),
+                other => panic!("expected tool result, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn multi_turn_tool_execution() {
+        let mut turn1 = vec![
+            text("Let me "),
+            text("check."),
+            StreamChunk::ThinkingDelta("hm".into()),
+        ];
+        turn1.extend(tool_use(0, "call_1", "echo", &[r#"{"text":"hi"}"#]));
+        turn1.push(StreamChunk::Usage(Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            ..Default::default()
+        }));
+        turn1.push(StreamChunk::StopReason(StopReason::ToolUse));
+        let turn2 = vec![
+            text("Done: hi"),
+            StreamChunk::Usage(Usage {
+                input_tokens: 20,
+                output_tokens: 3,
+                ..Default::default()
+            }),
+            StreamChunk::StopReason(StopReason::EndTurn),
+        ];
+        let provider = Scripted::new(vec![turn1, turn2]);
+        let mut h = harness(provider.clone(), 10);
+        let mut history = vec![Message::user("go")];
+
+        let summary = h
+            .agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(summary.turns, 2);
+        assert_eq!(summary.stop_reason, Some(StopReason::EndTurn));
+        assert_eq!(summary.usage.input_tokens, 30);
+        assert_eq!(summary.usage.output_tokens, 8);
+
+        // History: user, assistant(text+thinking+tool_use), tool(result), assistant(text)
+        assert_eq!(history.len(), 4);
+        assert_eq!(history[1].role, Role::Assistant);
+        assert_eq!(
+            history[1].content[2],
+            ContentBlock::ToolUse {
+                id: "call_1".into(),
+                name: "echo".into(),
+                input: json!({"text":"hi"}),
+            }
+        );
+        assert_eq!(history[2].role, Role::Tool);
+        assert_eq!(results(&history[2]), [("call_1", "hi", false)]);
+        assert_eq!(history[3].text_content(), "Done: hi");
+
+        // The second request already contained the tool result.
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].len(), 1);
+        assert_eq!(seen[1].len(), 3);
+
+        // Event order.
+        let events = drain(&mut h.rx);
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|e| match e {
+                AgentEvent::TurnStarted { .. } => "turn_started",
+                AgentEvent::TokenDelta(_) => "token",
+                AgentEvent::ThinkingDelta(_) => "thinking",
+                AgentEvent::ToolCallStarted { .. } => "tool_started",
+                AgentEvent::ToolCallFinished { .. } => "tool_finished",
+                AgentEvent::TurnCompleted { .. } => "turn_completed",
+                AgentEvent::ApprovalRequired { .. } => "approval",
+                AgentEvent::Error(_) => "error",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "turn_started",
+                "token",
+                "token",
+                "thinking",
+                "tool_started",
+                "tool_finished",
+                "turn_completed",
+                "turn_started",
+                "token",
+                "turn_completed"
+            ]
+        );
+        match &events[4] {
+            AgentEvent::ToolCallStarted { id, name, input } => {
+                assert_eq!((id.as_str(), name.as_str()), ("call_1", "echo"));
+                assert_eq!(input, &json!({"text":"hi"}));
+            }
+            e => panic!("unexpected {e:?}"),
+        }
+        match &events[6] {
+            AgentEvent::TurnCompleted { usage } => assert_eq!(usage.input_tokens, 10),
+            e => panic!("unexpected {e:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn assembles_split_and_interleaved_json_fragments() {
+        let turn1 = vec![
+            StreamChunk::ToolUseStart {
+                index: 0,
+                id: "a".into(),
+                name: "echo".into(),
+            },
+            StreamChunk::ToolUseStart {
+                index: 1,
+                id: "b".into(),
+                name: "echo".into(),
+            },
+            StreamChunk::ToolUseDelta {
+                index: 0,
+                partial_json: r#"{"te"#.into(),
+            },
+            StreamChunk::ToolUseDelta {
+                index: 1,
+                partial_json: r#"{"text":"se"#.into(),
+            },
+            StreamChunk::ToolUseDelta {
+                index: 0,
+                partial_json: r#"xt":"fir"#.into(),
+            },
+            StreamChunk::ToolUseDelta {
+                index: 0,
+                partial_json: r#"st"}"#.into(),
+            },
+            StreamChunk::ToolUseEnd { index: 0 },
+            StreamChunk::ToolUseDelta {
+                index: 1,
+                partial_json: r#"cond"}"#.into(),
+            },
+            StreamChunk::ToolUseEnd { index: 1 },
+        ];
+        let provider = Scripted::new(vec![turn1, vec![text("ok")]]);
+        let h = harness(provider, 10);
+        let mut history = vec![Message::user("go")];
+
+        h.agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            results(&history[2]),
+            [("a", "first", false), ("b", "second", false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn unfinished_tool_block_is_finalized_at_stream_end() {
+        // No ToolUseEnd: complete JSON is still honored; truncated JSON becomes an error result.
+        let mut turn1 = vec![
+            StreamChunk::ToolUseStart {
+                index: 0,
+                id: "ok".into(),
+                name: "echo".into(),
+            },
+            StreamChunk::ToolUseDelta {
+                index: 0,
+                partial_json: r#"{"text":"x"}"#.into(),
+            },
+            StreamChunk::ToolUseStart {
+                index: 1,
+                id: "cut".into(),
+                name: "echo".into(),
+            },
+            StreamChunk::ToolUseDelta {
+                index: 1,
+                partial_json: r#"{"text":"y"#.into(),
+            },
+        ];
+        turn1.push(StreamChunk::StopReason(StopReason::MaxTokens));
+        let provider = Scripted::new(vec![turn1, vec![text("ok")]]);
+        let h = harness(provider, 10);
+        let mut history = vec![Message::user("go")];
+
+        h.agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let r = results(&history[2]);
+        assert_eq!(r[0], ("ok", "x", false));
+        assert_eq!(r[1].0, "cut");
+        assert!(r[1].2);
+        assert!(r[1].1.starts_with("invalid tool arguments"), "{}", r[1].1);
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_and_tool_failure_become_error_results() {
+        let mut turn1 = tool_use(0, "u", "does_not_exist", &["{}"]);
+        turn1.extend(tool_use(1, "f", "fail", &[]));
+        turn1.extend(tool_use(2, "e", "echo", &[r#"{"text":"still runs"}"#]));
+        let provider = Scripted::new(vec![turn1, vec![text("recovered")]]);
+        let mut h = harness(provider, 10);
+        let mut history = vec![Message::user("go")];
+
+        let summary = h
+            .agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(summary.turns, 2);
+        assert_eq!(
+            results(&history[2]),
+            [
+                ("u", "unknown tool: does_not_exist", true),
+                ("f", "boom", true),
+                ("e", "still runs", false),
+            ]
+        );
+        // Failures surface as finished events with is_error, not as run errors.
+        let finished: Vec<bool> = drain(&mut h.rx)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolCallFinished { is_error, .. } => Some(is_error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finished, [true, true, false]);
+    }
+
+    #[tokio::test]
+    async fn max_turns_cuts_off_runaway_tool_loop() {
+        let provider = Scripted::looping(tool_use(0, "c", "echo", &[r#"{"text":"again"}"#]));
+        let mut h = harness(provider.clone(), 3);
+        let mut history = vec![Message::user("go")];
+
+        let err = h
+            .agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AgentError::MaxTurns(3)), "{err:?}");
+        assert_eq!(provider.seen.lock().unwrap().len(), 3);
+        // user + 3 * (assistant, tool): ends on a tool result, so it is replayable.
+        assert_eq!(history.len(), 7);
+        assert_eq!(history.last().unwrap().role, Role::Tool);
+        let events = drain(&mut h.rx);
+        assert!(matches!(events.last(), Some(AgentEvent::Error(m)) if m.contains("3 turns")));
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_tools_leaves_history_replayable() {
+        let mut turn1 = tool_use(0, "h1", "hang", &[]);
+        turn1.extend(tool_use(1, "h2", "hang", &[]));
+        let provider = Scripted::new(vec![turn1]);
+        let mut h = harness(provider, 10);
+        let mut history = vec![Message::user("go")];
+        let cancel = CancellationToken::new();
+
+        let canceller = async {
+            while let Some(e) = h.rx.recv().await {
+                if matches!(e, AgentEvent::ToolCallStarted { .. }) {
+                    cancel.cancel();
+                    break;
+                }
+            }
+        };
+        let (res, _) = tokio::join!(h.agent.run(&mut history, &cancel), canceller);
+
+        assert!(matches!(res, Err(AgentError::Cancelled)));
+        assert_eq!(history.len(), 3);
+        assert_eq!(
+            results(&history[2]),
+            [("h1", "cancelled", true), ("h2", "cancelled", true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_error_is_reported_and_history_untouched() {
+        let provider = Scripted::new(vec![]);
+        let mut h = harness(provider, 10);
+        let mut history = vec![Message::user("go")];
+
+        let err = h
+            .agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, AgentError::Provider(_)));
+        assert_eq!(history.len(), 1);
+        assert!(matches!(
+            drain(&mut h.rx).last(),
+            Some(AgentEvent::Error(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn approval_round_trip_and_denial_without_listener() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ctx = ToolContext {
+            call_id: "c1".into(),
+            cwd: PathBuf::from("."),
+            cancel: CancellationToken::new(),
+            events: tx,
+            registry: Arc::new(RwLock::new(ToolRegistry::new())),
+        };
+
+        let responder = async {
+            match rx.recv().await {
+                Some(AgentEvent::ApprovalRequired {
+                    id,
+                    action,
+                    responder,
+                }) => {
+                    assert_eq!((id.as_str(), action.as_str()), ("c1", "rm -rf /"));
+                    responder.send(true).unwrap();
+                }
+                e => panic!("unexpected {e:?}"),
+            }
+        };
+        let (approved, _) = tokio::join!(ctx.request_approval("rm -rf /"), responder);
+        assert!(approved);
+
+        // Receiver gone => denied rather than hanging.
+        drop(rx);
+        assert!(!ctx.request_approval("anything").await);
+    }
+}
