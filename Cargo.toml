@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/providers",
+    "crates/tools-coding",
+    "crates/tools-mcp",
+    "crates/skills",
+    "crates/tui",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/GuillemCastro/mot"
+rust-version = "1.85"
+
+[workspace.dependencies]
+# Internal crates
+mot-core = { path = "crates/core" }
+mot-providers = { path = "crates/providers", default-features = false }
+mot-tools-coding = { path = "crates/tools-coding" }
+mot-tools-mcp = { path = "crates/tools-mcp" }
+mot-skills = { path = "crates/skills" }
+mot-tui = { path = "crates/tui" }
+
+# Shared external crates
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+thiserror = "2"
+anyhow = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

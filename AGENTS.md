@@ -1,0 +1,40 @@
+# AGENTS.md
+
+`mot` is a fast, lightweight, extensible AI agent harness in Rust.
+Goals: sub-millisecond startup, minimal time-to-first-token, clean module boundaries, zero bloat.
+
+## Workspace
+
+| Crate | Package | Role |
+|---|---|---|
+| `crates/core` | `mot-core` | Headless agent loop, `AgentEvent` stream (`tokio::sync::mpsc`), `Provider` + `Tool` traits, `ToolRegistry`, `ToolContext`, session persistence (JSONL/SQLite under `~/.local/share/mot/`) |
+| `crates/providers` | `mot-providers` | Streaming SSE clients (Anthropic, OpenAI-compatible, Gemini), one Cargo feature each |
+| `crates/tools-coding` | `mot-tools-coding` | `read`, `edit`, `write`, `bash`, `grep`, `glob` |
+| `crates/tools-mcp` | `mot-tools-mcp` | MCP client (stdio, then HTTP/SSE); tools named `mcp__<server>__<tool>` |
+| `crates/skills` | `mot-skills` | `SKILL.md` loader, skill index, `use_skill` tool, `SkillProfile` |
+| `crates/tui` | `mot-tui` | `ratatui` + `crossterm` UI, driven only by `AgentEvent`s |
+| `crates/cli` | `mot-cli` (bin `mot`) | Config (`~/.config/mot/config.toml`), `--prompt`, `--resume`, `--profile`, TUI startup |
+
+## Dependency rules
+
+- `mot-core` depends on no other `mot-*` crate. No concrete tools, provider clients, HTTP, or terminal/UI code in it.
+- `providers`, `tools-coding`, `tools-mcp`, `skills`, `tui` depend on `mot-core` only. They never depend on each other.
+- Only `mot-cli` wires crates together.
+- Shared external dependencies are declared in root `[workspace.dependencies]` and referenced with `.workspace = true`. Add new ones deliberately; justify any heavy crate.
+
+## Design rules
+
+- Core is headless: everything observable flows out as `AgentEvent`; the TUI is a pure function of those events plus input state.
+- Tools implement `mot_core::Tool` and are registered in `ToolRegistry` (`HashMap<String, Arc<dyn Tool>>`). Subagent tool sets come from `registry.subset(&allowed_tools)`.
+- `read` prefixes lines `<line_num>:<4_char_xxhash> | <content>`. `edit` targets `start_anchor`/`end_anchor` (`line:hash`), verifies against disk before mutating, and on mismatch returns fresh hashes without writing.
+- Startup budget: no work before first paint/first request that can be lazy. No eager network, no scanning at boot beyond config and skill index frontmatter. Providers behind feature flags; avoid large transitive deps.
+- Never block the async runtime; use `tokio::process`/`tokio::fs` or `spawn_blocking`.
+- Library crates use `thiserror`; only `mot-cli` uses `anyhow`. No `unwrap`/`expect` on fallible runtime paths.
+- Cancellation via the token in `ToolContext`; tools must honor it.
+
+## Workflow
+
+- Build milestone by milestone; each ends with `cargo check --workspace` (and `cargo test --workspace` once tests exist) green.
+- `cargo fmt --all` and `cargo clippy --workspace --all-targets` clean before commit.
+- Tests: deterministic, isolated, no network. Test behavior, not wiring.
+- Secrets live in env vars or `.env` (git-ignored); never commit them.

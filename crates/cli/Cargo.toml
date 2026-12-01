@@ -1,0 +1,24 @@
+[package]
+name = "mot-cli"
+description = "mot: fast, lightweight, extensible AI agent harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "mot"
+path = "src/main.rs"
+
+[dependencies]
+mot-core.workspace = true
+mot-providers = { workspace = true, features = ["anthropic", "openai"] }
+mot-tools-coding.workspace = true
+mot-tools-mcp.workspace = true
+mot-skills.workspace = true
+mot-tui.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true

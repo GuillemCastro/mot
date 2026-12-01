@@ -1,0 +1,22 @@
+[package]
+name = "mot-providers"
+description = "Streaming LLM provider clients (Anthropic, OpenAI-compatible, Gemini) for mot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["anthropic", "openai"]
+anthropic = []
+openai = []
+gemini = []
+
+[dependencies]
+mot-core.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true

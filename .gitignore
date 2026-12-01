@@ -1,0 +1,17 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Secrets
+.env
+.env.*
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db

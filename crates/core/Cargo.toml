@@ -1,0 +1,15 @@
+[package]
+name = "mot-core"
+description = "Headless agent loop, Provider/Tool traits, registry and session persistence for mot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
