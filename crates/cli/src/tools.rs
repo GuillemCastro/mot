@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use mot_core::{Provider, ToolRegistry};
+use mot_providers::CredentialStore;
 use mot_providers::anthropic::{AnthropicProvider, Credentials};
 use mot_tools_coding::register_coding_tools;
 use mot_tools_web::{WebProvider, register_web_tools};
@@ -39,19 +40,19 @@ fn web_providers(
         let n = i + 1;
         let provider: Arc<dyn Provider> = match entry.kind.as_str() {
             "anthropic" => {
-                let credentials = match &entry.api_key_env {
+                let mut p = match &entry.api_key_env {
                     Some(var) => match env(var)
                         .map(|v| v.trim().to_string())
                         .filter(|v| !v.is_empty())
                     {
-                        Some(token) => Credentials::from_token(token),
+                        Some(token) => AnthropicProvider::new(Credentials::from_token(token)),
                         None => bail!(
                             "web.providers #{n}: environment variable {var} is not set or empty"
                         ),
                     },
-                    None => Credentials::resolve()?,
+                    // Same lookup as the active provider: env, keyring, Claude Code's file.
+                    None => AnthropicProvider::from_store(CredentialStore::os()),
                 };
-                let mut p = AnthropicProvider::new(credentials);
                 if let Some(url) = &entry.base_url {
                     p = p.with_base_url(url);
                 }

@@ -1,0 +1,455 @@
+//! Sign-in flows shared by every front end.
+//!
+//! [`AuthFlow`] has no I/O of its own beyond the keyring and the token
+//! endpoint: callers (the `mot login` command, the TUI's `/login` modal) do
+//! the prompting and open the browser, then drive these methods.
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use crate::anthropic::auth::{self, AuthError};
+use crate::anthropic::oauth::{self, OAuthError};
+use crate::credentials::{
+    AuthStatus, CredentialStore, ProviderAuth, StoreError, StoredCredential, normalize_provider,
+    resolve_secret,
+};
+
+/// Providers shown in `auth status` even when nothing is configured.
+const KNOWN_PROVIDERS: [&str; 3] = ["anthropic", "openai", "openrouter"];
+
+#[derive(Debug, thiserror::Error)]
+pub enum AuthFlowError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    OAuth(#[from] OAuthError),
+    #[error("the API key is empty")]
+    EmptyKey,
+}
+
+/// First half of the OAuth login: open `auth_url` in a browser, keep
+/// `verifier` and `state` until the user pastes the code back.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuthStart {
+    pub auth_url: String,
+    pub verifier: String,
+    pub state: String,
+}
+
+impl std::fmt::Debug for OAuthStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthStart")
+            .field("auth_url", &self.auth_url)
+            .field("verifier", &"<redacted>")
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+pub struct AuthFlow {
+    store: CredentialStore,
+    authorize_url: String,
+    token_url: String,
+    /// Built on first use so startup never pays for TLS initialization.
+    client: OnceLock<reqwest::Client>,
+}
+
+impl AuthFlow {
+    pub fn new(store: CredentialStore) -> Self {
+        Self {
+            store,
+            authorize_url: oauth::AUTHORIZE_URL.to_string(),
+            token_url: oauth::TOKEN_URL.to_string(),
+            client: OnceLock::new(),
+        }
+    }
+
+    pub fn store(&self) -> &CredentialStore {
+        &self.store
+    }
+
+    /// Point the OAuth flow at other endpoints (tests, staging).
+    pub fn with_endpoints(
+        mut self,
+        authorize_url: impl Into<String>,
+        token_url: impl Into<String>,
+    ) -> Self {
+        self.authorize_url = authorize_url.into();
+        self.token_url = token_url.into();
+        self
+    }
+
+    /// Store an API key for `provider_id` (any valid id; custom ones included).
+    pub fn save_api_key(&self, provider_id: &str, key: &str) -> Result<(), AuthFlowError> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(AuthFlowError::EmptyKey);
+        }
+        self.store.set(
+            provider_id,
+            &StoredCredential::ApiKey {
+                key: key.to_string(),
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Fresh PKCE verifier/state and the URL to authorize at.
+    pub fn begin_anthropic_oauth(&self) -> Result<OAuthStart, AuthFlowError> {
+        let pkce = oauth::new_pkce();
+        let state = oauth::new_state();
+        let auth_url = oauth::authorize_url(&self.authorize_url, &pkce.challenge, &state)?;
+        Ok(OAuthStart {
+            auth_url,
+            verifier: pkce.verifier,
+            state,
+        })
+    }
+
+    /// Finish the login with the `CODE#STATE` the callback page showed:
+    /// checks `state`, exchanges the code and stores the tokens.
+    pub async fn complete_anthropic_oauth(
+        &self,
+        verifier: &str,
+        expected_state: &str,
+        pasted_code_and_state: &str,
+    ) -> Result<(), AuthFlowError> {
+        let (code, state) = oauth::parse_pasted(pasted_code_and_state)?;
+        if state != expected_state {
+            return Err(OAuthError::StateMismatch.into());
+        }
+        let client = self.client()?;
+        let tokens = oauth::exchange_code(client, &self.token_url, &code, &state, verifier).await?;
+        let credential = tokens.into_stored(auth::now_secs(), None);
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.set(crate::anthropic::PROVIDER_ID, &credential))
+            .await
+            .map_err(|e| StoreError::Backend(format!("keyring task failed: {e}")))??;
+        Ok(())
+    }
+
+    /// `Ok(false)` when the provider had no stored credential.
+    pub fn logout(&self, provider_id: &str) -> Result<bool, AuthFlowError> {
+        Ok(self.store.delete(provider_id)?)
+    }
+
+    /// Remove every stored credential; returns the providers that had one.
+    pub fn logout_all(&self) -> Result<Vec<String>, AuthFlowError> {
+        let mut ids: Vec<String> = KNOWN_PROVIDERS.iter().map(|s| s.to_string()).collect();
+        ids.extend(self.store.providers());
+        ids.sort();
+        ids.dedup();
+        let mut removed = Vec::new();
+        for id in ids {
+            if self.store.delete(&id)? {
+                removed.push(id);
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Source of each provider's credentials, from the real environment.
+    pub fn auth_status(&self) -> Vec<ProviderAuth> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        self.auth_status_with(&|k| std::env::var(k).ok(), home.as_deref(), now_ms())
+    }
+
+    pub fn auth_status_with(
+        &self,
+        env: &dyn Fn(&str) -> Option<String>,
+        home: Option<&Path>,
+        now_ms: u64,
+    ) -> Vec<ProviderAuth> {
+        let mut ids: Vec<String> = KNOWN_PROVIDERS.iter().map(|s| s.to_string()).collect();
+        ids.extend(self.store.providers());
+        ids.sort();
+        ids.dedup();
+        ids.into_iter()
+            .map(|provider| {
+                let (status, expires_at, note) = if provider == crate::anthropic::PROVIDER_ID {
+                    match auth::resolve(env, Some(&self.store), home, now_ms) {
+                        Ok(r) => (r.status, r.oauth.and_then(|m| m.expires_at), None),
+                        Err(AuthError::NotFound) => (AuthStatus::Unauthenticated, None, None),
+                        Err(e) => (AuthStatus::Unauthenticated, None, Some(e.to_string())),
+                    }
+                } else {
+                    match resolve_secret(&provider, env, &self.store) {
+                        Ok(Some(r)) => (r.status, r.expires_at, None),
+                        Ok(None) => (AuthStatus::Unauthenticated, None, None),
+                        Err(e) => (AuthStatus::Unauthenticated, None, Some(e.to_string())),
+                    }
+                };
+                ProviderAuth {
+                    provider,
+                    status,
+                    expires_at,
+                    note,
+                }
+            })
+            .collect()
+    }
+
+    /// Normalised form of a user-typed provider id.
+    pub fn normalize_provider_id(id: &str) -> Result<String, AuthFlowError> {
+        Ok(normalize_provider(id)?)
+    }
+
+    fn client(&self) -> Result<&reqwest::Client, OAuthError> {
+        if let Some(c) = self.client.get() {
+            return Ok(c);
+        }
+        let client = reqwest::Client::builder()
+            .user_agent(concat!("mot/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| OAuthError::Request(e.to_string()))?;
+        Ok(self.client.get_or_init(|| client))
+    }
+}
+
+fn now_ms() -> u64 {
+    auth::now_secs().max(0) as u64 * 1000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::credentials::{CredentialKind, MemoryBackend};
+    use crate::test_http::serve;
+    use std::sync::Arc;
+
+    fn flow() -> AuthFlow {
+        AuthFlow::new(CredentialStore::with_backend(Arc::new(
+            MemoryBackend::default(),
+        )))
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    #[test]
+    fn api_keys_are_trimmed_validated_and_stored_under_the_provider() {
+        let flow = flow();
+        flow.save_api_key(" OpenRouter ", "  sk-or-1 \n").unwrap();
+        assert_eq!(
+            flow.store().get("openrouter").unwrap(),
+            Some(StoredCredential::ApiKey {
+                key: "sk-or-1".into()
+            })
+        );
+        assert!(matches!(
+            flow.save_api_key("openai", "  "),
+            Err(AuthFlowError::EmptyKey)
+        ));
+        assert!(matches!(
+            flow.save_api_key("bad id", "k"),
+            Err(AuthFlowError::Store(StoreError::InvalidProvider(_)))
+        ));
+        assert_eq!(flow.store().get("openai").unwrap(), None);
+    }
+
+    #[test]
+    fn begin_returns_a_pkce_url_bound_to_the_verifier_and_state() {
+        let flow = flow();
+        let a = flow.begin_anthropic_oauth().unwrap();
+        let b = flow.begin_anthropic_oauth().unwrap();
+        assert_ne!(a.verifier, b.verifier);
+        assert_ne!(a.state, b.state);
+
+        let url = reqwest::Url::parse(&a.auth_url).unwrap();
+        let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(url.host_str(), Some("claude.ai"));
+        assert_eq!(q["code_challenge"], oauth::challenge_for(&a.verifier));
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert_eq!(q["state"], a.state);
+        assert!(
+            !a.auth_url.contains(&a.verifier),
+            "the verifier must not be in the URL"
+        );
+        assert!(!format!("{a:?}").contains(&a.verifier));
+    }
+
+    #[tokio::test]
+    async fn completing_exchanges_the_code_and_stores_an_oauth_login() {
+        let (base, server) = serve(vec![(
+            "200 OK",
+            r#"{"access_token":"sk-ant-oat01-new","refresh_token":"r-new","expires_in":3600}"#
+                .into(),
+        )])
+        .await;
+        let flow = flow().with_endpoints(
+            "https://claude.ai/oauth/authorize",
+            format!("{base}/v1/oauth/token"),
+        );
+        let start = flow.begin_anthropic_oauth().unwrap();
+
+        let before = auth::now_secs();
+        flow.complete_anthropic_oauth(
+            &start.verifier,
+            &start.state,
+            &format!(" thecode#{} \n", start.state),
+        )
+        .await
+        .unwrap();
+        let after = auth::now_secs();
+
+        let Some(StoredCredential::OAuth {
+            access_token,
+            refresh_token,
+            expires_at,
+        }) = flow.store().get("anthropic").unwrap()
+        else {
+            panic!("no oauth login stored");
+        };
+        assert_eq!(access_token, "sk-ant-oat01-new");
+        assert_eq!(refresh_token.as_deref(), Some("r-new"));
+        let expires_at = expires_at.unwrap();
+        assert!(
+            (before + 3600..=after + 3600).contains(&expires_at),
+            "{expires_at}"
+        );
+
+        let req = &server.await.unwrap()[0];
+        assert_eq!(req.form_value("code").as_deref(), Some("thecode"));
+        assert_eq!(
+            req.form_value("code_verifier").as_deref(),
+            Some(start.verifier.as_str())
+        );
+        assert_eq!(
+            req.form_value("state").as_deref(),
+            Some(start.state.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrong_state_or_malformed_paste_never_reaches_the_token_endpoint() {
+        // Nothing listens here: any request would fail with a transport error instead.
+        let flow = flow().with_endpoints(
+            "https://claude.ai/oauth/authorize",
+            "http://127.0.0.1:9/token",
+        );
+        let start = flow.begin_anthropic_oauth().unwrap();
+
+        let err = flow
+            .complete_anthropic_oauth(&start.verifier, &start.state, "code#someone-elses-state")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AuthFlowError::OAuth(OAuthError::StateMismatch)),
+            "{err}"
+        );
+
+        let err = flow
+            .complete_anthropic_oauth(&start.verifier, &start.state, "just-a-code")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AuthFlowError::OAuth(OAuthError::Malformed)),
+            "{err}"
+        );
+        assert_eq!(flow.store().get("anthropic").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_code_stores_nothing_and_reports_the_server_message() {
+        let (base, _server) = serve(vec![(
+            "400 Bad Request",
+            r#"{"error":"invalid_grant","error_description":"Invalid authorization code"}"#.into(),
+        )])
+        .await;
+        let flow = flow().with_endpoints("https://claude.ai/oauth/authorize", format!("{base}/t"));
+        let start = flow.begin_anthropic_oauth().unwrap();
+        let err = flow
+            .complete_anthropic_oauth(
+                &start.verifier,
+                &start.state,
+                &format!("bad#{}", start.state),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("invalid_grant: Invalid authorization code"),
+            "{err}"
+        );
+        assert_eq!(flow.store().get("anthropic").unwrap(), None);
+    }
+
+    #[test]
+    fn logout_removes_one_provider_or_all_of_them() {
+        let flow = flow();
+        flow.save_api_key("anthropic", "a").unwrap();
+        flow.save_api_key("my-gateway", "g").unwrap();
+        flow.save_api_key("openai", "o").unwrap();
+
+        assert!(flow.logout("openai").unwrap());
+        assert!(
+            !flow.logout("openai").unwrap(),
+            "second logout finds nothing"
+        );
+
+        // `--all` also reaches custom provider ids.
+        assert_eq!(flow.logout_all().unwrap(), ["anthropic", "my-gateway"]);
+        assert!(flow.store().providers().is_empty());
+        assert!(flow.logout_all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn status_reports_each_source_without_exposing_secrets() {
+        let flow = flow();
+        flow.store()
+            .set(
+                "anthropic",
+                &StoredCredential::OAuth {
+                    access_token: "SECRET-ACCESS".into(),
+                    refresh_token: Some("SECRET-REFRESH".into()),
+                    expires_at: Some(4242),
+                },
+            )
+            .unwrap();
+        flow.save_api_key("my-gateway", "SECRET-KEY").unwrap();
+        let env = |k: &str| (k == "OPENAI_API_KEY").then(|| "SECRET-ENV".to_string());
+
+        let rows = flow.auth_status_with(&env, None, 0);
+        let by = |p: &str| rows.iter().find(|r| r.provider == p).unwrap();
+        assert_eq!(
+            by("anthropic").status,
+            AuthStatus::Keyring(CredentialKind::OAuth)
+        );
+        assert_eq!(by("anthropic").expires_at, Some(4242));
+        assert_eq!(
+            by("openai").status,
+            AuthStatus::Env {
+                var: "OPENAI_API_KEY".into()
+            }
+        );
+        assert_eq!(by("openrouter").status, AuthStatus::Unauthenticated);
+        assert_eq!(
+            by("my-gateway").status,
+            AuthStatus::Keyring(CredentialKind::ApiKey)
+        );
+        assert!(!format!("{rows:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn status_prefers_env_over_the_keyring_and_never_errors_on_a_bare_machine() {
+        let flow = flow();
+        flow.save_api_key("anthropic", "k").unwrap();
+        let rows = flow.auth_status_with(
+            &|k: &str| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant-api03-e".to_string()),
+            None,
+            0,
+        );
+        assert_eq!(rows[0].provider, "anthropic");
+        assert_eq!(rows[0].status.label(), "env");
+
+        let bare = self::flow().auth_status_with(&no_env, None, 0);
+        assert!(bare.iter().all(|r| r.status == AuthStatus::Unauthenticated));
+        assert_eq!(
+            bare.iter().map(|r| r.provider.as_str()).collect::<Vec<_>>(),
+            ["anthropic", "openai", "openrouter"]
+        );
+    }
+}

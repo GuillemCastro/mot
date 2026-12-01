@@ -1,5 +1,23 @@
-//! `mot-providers`: streaming SSE clients implementing `mot_core::Provider`.
+//! `mot-providers`: streaming SSE clients implementing `mot_core::Provider`,
+//! plus the credential store and sign-in flows they share.
 //! Each backend is gated behind a Cargo feature (`anthropic`, `openai`, `gemini`).
+
+#[cfg(feature = "auth")]
+pub mod credentials;
 
 #[cfg(feature = "anthropic")]
 pub mod anthropic;
+#[cfg(feature = "anthropic")]
+mod auth_flow;
+
+#[cfg(all(test, feature = "anthropic"))]
+mod test_http;
+
+#[cfg(feature = "auth")]
+pub use credentials::{
+    AuthStatus, CredentialKind, CredentialStore, MemoryBackend, OsKeyring, ProviderAuth,
+    SecretBackend, StoreError, StoredCredential,
+};
+
+#[cfg(feature = "anthropic")]
+pub use auth_flow::{AuthFlow, AuthFlowError, OAuthStart};

@@ -12,14 +12,17 @@ use mot_core::{AgentEvent, ContentBlock, Message, ModelInfo, Role, ToolSpec, Usa
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use crate::TuiConfig;
 use crate::commands::{self, Command, CommandSpec, Input};
 use crate::editor::Composer;
 use crate::fuzzy::{self, Match};
+use crate::login::{AuthDone, AuthReply, LoginModal, LogoutModal, ModalKey, ReqIds};
 use crate::status;
+use crate::{AuthEntry, OAuthStart, Secret, TuiConfig};
 
 /// A second Ctrl+C within this window quits.
 const QUIT_WINDOW: Duration = Duration::from_secs(2);
+/// Shown on startup when the active provider has no credential.
+const NOT_SIGNED_IN: &str = "Not signed in. Type /login to authenticate.";
 const HINT_TTL: Duration = Duration::from_secs(3);
 const WHEEL_LINES: isize = 3;
 
@@ -117,6 +120,8 @@ pub enum Overlay {
         scroll: usize,
     },
     Approval(Approval),
+    Login(LoginModal),
+    Logout(LogoutModal),
 }
 
 /// Something the backend must do. The event loop turns these into `UiCommand`s.
@@ -128,6 +133,29 @@ pub enum Effect {
     Clear,
     RequestModels,
     RequestTools,
+    /// Ask the backend for the credential status (`req` identifies the reply).
+    AuthStatus {
+        req: u64,
+    },
+    SaveApiKey {
+        req: u64,
+        provider: String,
+        key: Secret,
+    },
+    BeginOAuth {
+        req: u64,
+        provider: String,
+    },
+    CompleteOAuth {
+        req: u64,
+        provider: String,
+        start: OAuthStart,
+        pasted: Secret,
+    },
+    Logout {
+        req: u64,
+        provider: String,
+    },
     Quit,
 }
 
@@ -168,6 +196,11 @@ pub struct AppState {
     /// After `/clear` mid-run, drop the old run's events until it ends.
     discard_until_finished: bool,
     approvals: VecDeque<Approval>,
+    /// Credential status of every known provider.
+    pub auth: Vec<AuthEntry>,
+    /// Provider serving this session; drives the status-bar badge.
+    pub auth_provider: String,
+    auth_ids: ReqIds,
 }
 
 impl AppState {
@@ -195,8 +228,14 @@ impl AppState {
             thinking_open: false,
             discard_until_finished: false,
             approvals: VecDeque::new(),
+            auth: config.auth.clone(),
+            auth_provider: config.auth_provider.clone(),
+            auth_ids: ReqIds::default(),
         };
         state.load_history(&config.history);
+        if state.auth_badge() == "no-auth" {
+            state.push_notice(NOT_SIGNED_IN, false);
+        }
         state
     }
 
@@ -565,6 +604,30 @@ impl AppState {
         self.session_id = session_id;
     }
 
+    /// Badge of the active provider's credential: `oauth`, `api-key`, `env`
+    /// or `no-auth` (also when the provider has no entry).
+    pub fn auth_badge(&self) -> &'static str {
+        self.auth
+            .iter()
+            .find(|e| e.provider == self.auth_provider)
+            .map_or("no-auth", AuthEntry::badge)
+    }
+
+    /// Feed a backend reply to the open `/login` or `/logout` modal. Replies
+    /// for requests that are no longer awaited are dropped.
+    pub fn auth_reply(&mut self, req: u64, reply: AuthReply) {
+        let done = match &mut self.overlay {
+            Overlay::Login(modal) => modal.reply(req, reply),
+            Overlay::Logout(modal) => modal.reply(req, reply, &self.auth),
+            _ => None,
+        };
+        if let Some(AuthDone { entries, notice }) = done {
+            self.auth = entries;
+            self.overlay = Overlay::None;
+            self.push_notice(notice, false);
+        }
+    }
+
     // ---- input ------------------------------------------------------------
 
     /// Command names being typed, when the composer holds only `/word`.
@@ -585,6 +648,8 @@ impl AppState {
         } else if let Overlay::Models(p) = &mut self.overlay {
             p.query.push_str(&text.replace(['\r', '\n'], " "));
             p.selected = 0;
+        } else if let Overlay::Login(m) = &mut self.overlay {
+            m.paste(text);
         }
     }
 
@@ -687,6 +752,8 @@ impl AppState {
                         },
                         "clear" => Command::Clear,
                         "tools" => Command::Tools,
+                        "login" => Command::Login,
+                        "logout" => Command::Logout,
                         "help" => Command::Help,
                         _ => Command::Quit,
                     });
@@ -864,6 +931,15 @@ impl AppState {
                 };
                 vec![Effect::RequestTools]
             }
+            Command::Login => {
+                self.overlay = Overlay::Login(LoginModal::new());
+                Vec::new()
+            }
+            Command::Logout => {
+                let (modal, effect) = LogoutModal::open(&mut self.auth_ids);
+                self.overlay = Overlay::Logout(modal);
+                vec![effect]
+            }
             Command::Help => {
                 self.overlay = Overlay::Help { scroll: 0 };
                 Vec::new()
@@ -977,6 +1053,22 @@ impl AppState {
                 }
                 _ => Vec::new(),
             },
+            Overlay::Login(modal) => match modal.key(key, &mut self.auth_ids) {
+                ModalKey::Stay => Vec::new(),
+                ModalKey::Close => {
+                    self.overlay = Overlay::None;
+                    Vec::new()
+                }
+                ModalKey::Send(effect) => vec![effect],
+            },
+            Overlay::Logout(modal) => match modal.key(key, &mut self.auth_ids) {
+                ModalKey::Stay => Vec::new(),
+                ModalKey::Close => {
+                    self.overlay = Overlay::None;
+                    Vec::new()
+                }
+                ModalKey::Send(effect) => vec![effect],
+            },
         }
     }
 }
@@ -984,6 +1076,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{AuthSource, CredentialKind};
     use std::path::PathBuf;
 
     fn state() -> AppState {
@@ -992,6 +1085,11 @@ mod tests {
             session_id: "sess-1".into(),
             cwd: PathBuf::from("/work/mot"),
             history: Vec::new(),
+            auth: vec![AuthEntry {
+                provider: "anthropic".into(),
+                source: AuthSource::Keyring(CredentialKind::OAuth),
+            }],
+            auth_provider: "anthropic".into(),
         })
     }
 
@@ -1208,6 +1306,11 @@ mod tests {
             session_id: "s".into(),
             cwd: PathBuf::from("/x"),
             history,
+            auth: vec![AuthEntry {
+                provider: "anthropic".into(),
+                source: AuthSource::Keyring(CredentialKind::OAuth),
+            }],
+            auth_provider: "anthropic".into(),
         });
         let kinds: Vec<&str> = s
             .entries
@@ -1400,7 +1503,7 @@ mod tests {
         let mut s = state();
         assert!(s.popup().is_none());
         type_str(&mut s, "/");
-        assert_eq!(s.popup().unwrap().len(), 5);
+        assert_eq!(s.popup().unwrap().len(), 7);
         type_str(&mut s, "mo");
         let names: Vec<_> = s.popup().unwrap().iter().map(|(c, _)| c.name).collect();
         assert_eq!(names, ["model"]);
@@ -1511,6 +1614,182 @@ mod tests {
             "quitting mid-run cancels it first"
         );
         assert!(s.should_quit);
+    }
+
+    // ---- /login and /logout -------------------------------------------------
+
+    fn auth_entry(provider: &str, source: AuthSource) -> AuthEntry {
+        AuthEntry {
+            provider: provider.into(),
+            source,
+        }
+    }
+
+    fn state_with_auth(auth: Vec<AuthEntry>) -> AppState {
+        AppState::new(&TuiConfig {
+            model: "claude-sonnet-5-5".into(),
+            session_id: "sess-1".into(),
+            cwd: PathBuf::from("/work/mot"),
+            history: Vec::new(),
+            auth,
+            auth_provider: "anthropic".into(),
+        })
+    }
+
+    fn last_notice(s: &AppState) -> (&str, bool) {
+        match &s.entries.last().expect("an entry").kind {
+            Kind::Notice { text, error } => (text.as_str(), *error),
+            _ => panic!("last entry is not a notice"),
+        }
+    }
+
+    #[test]
+    fn startup_notice_only_when_the_active_provider_has_no_credential() {
+        let s = state_with_auth(Vec::new());
+        assert_eq!(s.auth_badge(), "no-auth");
+        assert_eq!(
+            last_notice(&s),
+            ("Not signed in. Type /login to authenticate.", false)
+        );
+
+        let s = state_with_auth(vec![auth_entry("anthropic", AuthSource::None)]);
+        assert_eq!(s.auth_badge(), "no-auth");
+        assert_eq!(s.entries.len(), 1);
+
+        // Another provider being signed in does not count.
+        let s = state_with_auth(vec![auth_entry("openai", AuthSource::Env)]);
+        assert_eq!(s.auth_badge(), "no-auth");
+        assert_eq!(s.entries.len(), 1);
+
+        let s = state();
+        assert_eq!(s.auth_badge(), "oauth");
+        assert!(s.entries.is_empty());
+    }
+
+    #[test]
+    fn login_command_walks_to_saving_an_api_key_and_updates_the_badge() {
+        let mut s = state_with_auth(Vec::new());
+        type_str(&mut s, "/login ");
+        assert!(s.handle_key(key(KeyCode::Enter)).is_empty());
+        assert!(matches!(s.overlay, Overlay::Login(_)));
+
+        s.handle_key(key(KeyCode::Enter)); // anthropic
+        s.handle_key(key(KeyCode::Down)); // API Key
+        s.handle_key(key(KeyCode::Enter));
+        s.handle_paste("sk-live-123\n");
+        let effects = s.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            effects,
+            [Effect::SaveApiKey {
+                req: 1,
+                provider: "anthropic".into(),
+                key: Secret::new("sk-live-123"),
+            }]
+        );
+        assert_eq!(s.auth_badge(), "no-auth", "not signed in until the reply");
+        assert!(matches!(s.overlay, Overlay::Login(_)));
+
+        let entries = vec![auth_entry(
+            "anthropic",
+            AuthSource::Keyring(CredentialKind::ApiKey),
+        )];
+        s.auth_reply(1, AuthReply::Entries(Ok(entries)));
+        assert!(matches!(s.overlay, Overlay::None));
+        assert_eq!(s.auth_badge(), "api-key");
+        let (text, error) = last_notice(&s);
+        assert_eq!(text, "Saved API key for anthropic (api-key).");
+        assert!(!error);
+        assert!(!text.contains("sk-live"));
+    }
+
+    #[test]
+    fn login_errors_keep_the_modal_open_and_stale_replies_are_ignored() {
+        let mut s = state_with_auth(Vec::new());
+        type_str(&mut s, "/login ");
+        s.handle_key(key(KeyCode::Enter));
+        s.handle_key(key(KeyCode::Down)); // openai
+        s.handle_key(key(KeyCode::Enter)); // API key step
+        type_str(&mut s, "k");
+        s.handle_key(key(KeyCode::Enter)); // req 1
+        s.auth_reply(1, AuthReply::Entries(Err("keyring locked".into())));
+        let Overlay::Login(m) = &s.overlay else {
+            panic!("modal stays open on error");
+        };
+        assert_eq!(m.error.as_deref(), Some("keyring locked"));
+        assert_eq!(s.auth_badge(), "no-auth");
+
+        // Abandon mid-request, then open a new flow: the old reply is ignored.
+        type_str(&mut s, "k");
+        s.handle_key(key(KeyCode::Enter)); // req 2
+        s.handle_key(key(KeyCode::Esc));
+        assert!(matches!(s.overlay, Overlay::None));
+        s.auth_reply(2, AuthReply::Entries(Ok(Vec::new())));
+        assert!(matches!(s.overlay, Overlay::None));
+        assert!(
+            s.entries.iter().all(
+                |e| !matches!(&e.kind, Kind::Notice { text, .. } if text.starts_with("Saved"))
+            )
+        );
+
+        type_str(&mut s, "/login ");
+        s.handle_key(key(KeyCode::Enter));
+        s.handle_key(key(KeyCode::Enter));
+        s.handle_key(key(KeyCode::Enter)); // BeginOAuth, req 3
+        s.auth_reply(
+            2,
+            AuthReply::Oauth(Ok(OAuthStart {
+                auth_url: "u".into(),
+                verifier: "v".into(),
+                state: "s".into(),
+            })),
+        );
+        let Overlay::Login(m) = &s.overlay else {
+            panic!("still open");
+        };
+        assert!(matches!(m.step, crate::login::LoginStep::Starting));
+    }
+
+    #[test]
+    fn logout_command_lists_requests_status_and_removes_the_credential() {
+        let anthropic = auth_entry("anthropic", AuthSource::Keyring(CredentialKind::OAuth));
+        let mut s = state_with_auth(vec![anthropic.clone()]);
+        assert_eq!(s.auth_badge(), "oauth");
+        type_str(&mut s, "/logout ");
+        assert_eq!(
+            s.handle_key(key(KeyCode::Enter)),
+            [Effect::AuthStatus { req: 1 }]
+        );
+        assert!(matches!(s.overlay, Overlay::Logout(_)));
+        s.auth_reply(1, AuthReply::Status(vec![anthropic]));
+        let effects = s.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            effects,
+            [Effect::Logout {
+                req: 2,
+                provider: "anthropic".into()
+            }]
+        );
+        s.auth_reply(
+            2,
+            AuthReply::Entries(Ok(vec![auth_entry("anthropic", AuthSource::None)])),
+        );
+        assert!(matches!(s.overlay, Overlay::None));
+        assert_eq!(s.auth_badge(), "no-auth");
+        assert_eq!(last_notice(&s), ("Signed out of anthropic.", false));
+    }
+
+    #[test]
+    fn logout_with_only_external_credentials_does_nothing() {
+        let env = auth_entry("anthropic", AuthSource::Env);
+        let mut s = state_with_auth(vec![env.clone()]);
+        type_str(&mut s, "/logout ");
+        s.handle_key(key(KeyCode::Enter));
+        s.auth_reply(1, AuthReply::Status(vec![env]));
+        assert!(s.handle_key(key(KeyCode::Enter)).is_empty());
+        assert!(matches!(s.overlay, Overlay::Logout(_)));
+        assert_eq!(s.auth_badge(), "env");
+        s.handle_key(key(KeyCode::Esc));
+        assert!(matches!(s.overlay, Overlay::None));
     }
 
     // ---- Ctrl+C / Esc -----------------------------------------------------

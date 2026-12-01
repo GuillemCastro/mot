@@ -16,6 +16,7 @@ mot-core.workspace = true
 mot-providers = { workspace = true, features = ["anthropic"] }
 mot-tools-coding.workspace = true
 mot-tools-web.workspace = true
+rpassword.workspace = true
 mot-tui.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 serde.workspace = true

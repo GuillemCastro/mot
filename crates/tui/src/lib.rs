@@ -8,6 +8,7 @@ mod app;
 mod commands;
 mod editor;
 mod fuzzy;
+mod login;
 mod markdown;
 mod render;
 mod state;
@@ -30,6 +31,11 @@ pub struct TuiConfig {
     pub cwd: PathBuf,
     /// Conversation to show on startup (`--resume`).
     pub history: Vec<Message>,
+    /// Current credential status of every known provider.
+    pub auth: Vec<AuthEntry>,
+    /// Id of the provider serving this session (e.g. `anthropic`); its entry
+    /// in `auth` drives the status-bar badge.
+    pub auth_provider: String,
 }
 
 /// Requests from the UI to the backend that owns the agent loop.
@@ -51,4 +57,163 @@ pub enum UiCommand {
     ListTools {
         reply: oneshot::Sender<Vec<ToolSpec>>,
     },
+    /// Current credential status of every known provider (backs `/logout`).
+    AuthStatus {
+        reply: oneshot::Sender<Vec<AuthEntry>>,
+    },
+    /// Store an API key. Replies with the refreshed status of all providers.
+    SaveApiKey {
+        provider: String,
+        key: Secret,
+        reply: oneshot::Sender<Result<Vec<AuthEntry>, String>>,
+    },
+    /// Start a browser OAuth flow; the backend also opens the browser.
+    BeginOAuth {
+        provider: String,
+        reply: oneshot::Sender<Result<OAuthStart, String>>,
+    },
+    /// Finish an OAuth flow with the pasted `CODE#STATE`.
+    CompleteOAuth {
+        provider: String,
+        start: OAuthStart,
+        pasted: Secret,
+        reply: oneshot::Sender<Result<Vec<AuthEntry>, String>>,
+    },
+    /// Remove the stored credential of a provider.
+    Logout {
+        provider: String,
+        reply: oneshot::Sender<Result<Vec<AuthEntry>, String>>,
+    },
+}
+
+/// Secret text. Its `Debug` output never contains the content.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn push(&mut self, c: char) {
+        self.0.push(c);
+    }
+
+    pub(crate) fn pop(&mut self) {
+        self.0.pop();
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn char_count(&self) -> usize {
+        self.0.chars().count()
+    }
+
+    /// Move the content out, leaving this secret empty.
+    pub(crate) fn take(&mut self) -> Secret {
+        Secret(std::mem::take(&mut self.0))
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialKind {
+    OAuth,
+    ApiKey,
+}
+
+/// Where a provider's credential comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthSource {
+    Keyring(CredentialKind),
+    Env,
+    Legacy,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthEntry {
+    pub provider: String,
+    pub source: AuthSource,
+}
+
+impl AuthEntry {
+    /// Short status-bar label.
+    pub fn badge(&self) -> &'static str {
+        match self.source {
+            AuthSource::Keyring(CredentialKind::ApiKey) => "api-key",
+            AuthSource::Keyring(CredentialKind::OAuth) | AuthSource::Legacy => "oauth",
+            AuthSource::Env => "env",
+            AuthSource::None => "no-auth",
+        }
+    }
+}
+
+/// A started OAuth flow: what to show the user and what completing it needs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuthStart {
+    pub auth_url: String,
+    pub verifier: String,
+    pub state: String,
+}
+
+impl std::fmt::Debug for OAuthStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthStart")
+            .field("auth_url", &self.auth_url)
+            .field("verifier", &"<redacted>")
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn badges_follow_the_credential_source() {
+        let badge = |source| {
+            AuthEntry {
+                provider: "p".into(),
+                source,
+            }
+            .badge()
+        };
+        assert_eq!(badge(AuthSource::Keyring(CredentialKind::OAuth)), "oauth");
+        assert_eq!(
+            badge(AuthSource::Keyring(CredentialKind::ApiKey)),
+            "api-key"
+        );
+        assert_eq!(badge(AuthSource::Legacy), "oauth");
+        assert_eq!(badge(AuthSource::Env), "env");
+        assert_eq!(badge(AuthSource::None), "no-auth");
+    }
+
+    #[test]
+    fn debug_output_never_contains_secrets() {
+        let secret = Secret::new("sk-ant-very-secret");
+        assert_eq!(format!("{secret:?}"), "<redacted>");
+        let start = OAuthStart {
+            auth_url: "https://example.test/auth".into(),
+            verifier: "the-verifier".into(),
+            state: "st".into(),
+        };
+        assert!(!format!("{start:?}").contains("the-verifier"));
+    }
 }

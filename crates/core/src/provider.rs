@@ -79,6 +79,9 @@ pub enum ProviderError {
     Protocol(String),
     #[error("not supported: {0}")]
     Unsupported(String),
+    /// No usable credentials; the message says how to sign in.
+    #[error("not authenticated: {0}")]
+    Auth(String),
 }
 
 /// Borrowed view of everything a provider needs for one request. Providers must

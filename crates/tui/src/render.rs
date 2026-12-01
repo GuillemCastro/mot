@@ -10,10 +10,12 @@ use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::AuthSource;
 use crate::commands::COMMANDS;
-use crate::markdown::{self, dim, wrap};
+use crate::login::{self, CUSTOM_ROW, LoginModal, LoginStep, LogoutModal, PROVIDERS};
+use crate::markdown::{self, dim, hard_wrap, wrap};
 use crate::state::{AppState, Entry, EntryId, Kind, ModelPicker, Overlay, ToolEntry, ToolStatus};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -572,6 +574,11 @@ fn usage_label(u: &Usage) -> String {
     )
 }
 
+/// Whether the auth badge fits beside everything that was already there.
+fn badge_fits(existing: usize, badge: usize, usage: usize, width: usize) -> bool {
+    existing + 1 + badge + usage <= width
+}
+
 fn draw_status(f: &mut Frame, state: &AppState, area: Rect) {
     let bar = Style::new().bg(Color::Indexed(236)).fg(Color::Gray);
     let sep = Span::styled(" │ ", bar.fg(Color::DarkGray));
@@ -594,13 +601,21 @@ fn draw_status(f: &mut Frame, state: &AppState, area: Rect) {
         left.push(sep);
         left.push(Span::styled(hint.clone(), bar.fg(Color::Yellow)));
     }
+    let usage = format!("{} ", usage_label(&state.usage));
+    let badge = state.auth_badge();
+    let existing: usize = left.iter().map(|s| s.content.width()).sum();
+    if badge_fits(existing, badge.width(), usage.width(), area.width as usize) {
+        let style = if badge == "no-auth" {
+            bar.fg(Color::Red)
+        } else {
+            bar.fg(Color::DarkGray)
+        };
+        left.insert(2, Span::styled(badge, style));
+        left.insert(2, Span::styled(" ", bar));
+    }
     f.render_widget(Paragraph::new(Line::from(left)).style(bar), area);
     f.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!("{} ", usage_label(&state.usage)),
-            bar,
-        )))
-        .alignment(Alignment::Right),
+        Paragraph::new(Line::from(Span::styled(usage, bar))).alignment(Alignment::Right),
         area,
     );
 }
@@ -786,6 +801,8 @@ fn draw_overlay(f: &mut Frame, state: &mut AppState, screen: Rect) {
             ]));
             f.render_widget(Paragraph::new(lines), inner);
         }
+        Overlay::Login(m) => draw_modal(f, screen, " Login ", |w| login_body(m, w)),
+        Overlay::Logout(m) => draw_modal(f, screen, " Logout ", |w| logout_body(m, w)),
     }
 }
 
@@ -944,10 +961,260 @@ fn draw_model_picker(f: &mut Frame, picker: &ModelPicker, screen: Rect) {
     f.render_widget(Paragraph::new(lines), list);
 }
 
+// ---- login / logout modals -------------------------------------------------
+
+fn red() -> Style {
+    Style::new().fg(Color::Red)
+}
+
+/// The last `max` display columns of `s`.
+fn tail_fit(s: &str, max: usize) -> String {
+    let mut width = 0;
+    let mut start = s.len();
+    for (i, c) in s.char_indices().rev() {
+        let w = c.width().unwrap_or(0);
+        if width + w > max {
+            break;
+        }
+        width += w;
+        start = i;
+    }
+    s[start..].to_string()
+}
+
+fn list_row(label: &str, selected: bool) -> Line<'static> {
+    let line = Line::from(vec![
+        Span::styled(
+            if selected { "› " } else { "  " },
+            Style::new().fg(Color::Cyan),
+        ),
+        Span::raw(label.to_string()),
+    ]);
+    if selected {
+        line.style(Style::new().bg(SELECTED_BG))
+    } else {
+        line
+    }
+}
+
+fn error_lines(error: &Option<String>, width: usize) -> Vec<Line<'static>> {
+    let Some(e) = error else { return Vec::new() };
+    let mut lines = vec![Line::default()];
+    lines.extend(wrap(vec![Span::styled(e.clone(), red())], width, &[], &[]));
+    lines
+}
+
+/// A `> ` prompt followed by the tail of `text`; returns the line and the
+/// cursor column.
+fn input_row(text: &str, width: usize) -> (Line<'static>, usize) {
+    let prompt = "> ";
+    let shown = tail_fit(text, width.saturating_sub(prompt.width() + 1));
+    let col = prompt.width() + shown.width();
+    (
+        Line::from(vec![
+            Span::styled(prompt, Style::new().fg(Color::Cyan)),
+            Span::raw(shown),
+        ]),
+        col,
+    )
+}
+
+/// What a modal shows: body rows, the cursor `(col, row)` within them, and
+/// the key hint for the bottom border.
+struct ModalBody {
+    lines: Vec<Line<'static>>,
+    cursor: Option<(usize, usize)>,
+    hint: &'static str,
+}
+
+fn login_body(m: &LoginModal, width: usize) -> ModalBody {
+    let label = PROVIDERS
+        .iter()
+        .find(|(id, _)| *id == m.provider)
+        .map_or(m.provider.as_str(), |(_, l)| *l);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut cursor = None;
+    let hint = match &m.step {
+        LoginStep::Provider { selected } => {
+            lines.push(Line::from(Span::styled("Choose a provider", dim())));
+            lines.push(Line::default());
+            for (i, (_, name)) in PROVIDERS.iter().enumerate() {
+                lines.push(list_row(name, *selected == i));
+            }
+            lines.push(list_row("Custom provider…", *selected == CUSTOM_ROW));
+            " ↑↓ move · Enter select · Esc cancel "
+        }
+        LoginStep::Custom { input } => {
+            lines.push(Line::from(Span::styled(
+                "Provider id (letters, digits, '.', '_', '-')",
+                dim(),
+            )));
+            lines.push(Line::default());
+            let (row, col) = input_row(input, width);
+            cursor = Some((col, lines.len()));
+            lines.push(row);
+            " Enter continue · Esc back "
+        }
+        LoginStep::Method { selected } => {
+            lines.push(Line::from(Span::styled(
+                format!("Sign in to {label} with"),
+                dim(),
+            )));
+            lines.push(Line::default());
+            lines.push(list_row("Claude Pro/Max OAuth (Browser)", *selected == 0));
+            lines.push(list_row("API Key", *selected == 1));
+            " ↑↓ move · Enter select · Esc back "
+        }
+        LoginStep::ApiKey { key } => {
+            lines.push(Line::from(Span::styled(
+                format!("API key for {label}"),
+                dim(),
+            )));
+            lines.push(Line::default());
+            let (row, col) = input_row(&login::masked(key), width);
+            cursor = Some((col, lines.len()));
+            lines.push(row);
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                "Type or paste the key; it is never shown.",
+                dim(),
+            )));
+            " Enter save · Ctrl+U clear · Esc back "
+        }
+        LoginStep::Starting => {
+            lines.push(Line::from(Span::styled("Starting…", dim())));
+            " Esc cancel "
+        }
+        LoginStep::Code { start, input } => {
+            lines.extend(wrap(
+                vec![Span::raw(
+                    "Your browser was opened. If it was not, copy this URL and open it:",
+                )],
+                width,
+                &[],
+                &[],
+            ));
+            lines.push(Line::default());
+            for part in hard_wrap(&start.auth_url, width) {
+                lines.push(Line::from(Span::styled(part, Style::new().fg(Color::Cyan))));
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                "After authorizing, paste the code (CODE#STATE):",
+                dim(),
+            )));
+            let (row, col) = input_row(input, width);
+            cursor = Some((col, lines.len()));
+            lines.push(row);
+            " Enter sign in · Ctrl+U clear · Esc back "
+        }
+        LoginStep::Saving => {
+            lines.push(Line::from(Span::styled("Saving…", dim())));
+            " Esc cancel "
+        }
+        LoginStep::SigningIn { .. } => {
+            lines.push(Line::from(Span::styled("Signing in…", dim())));
+            " Esc cancel "
+        }
+    };
+    lines.extend(error_lines(&m.error, width));
+    ModalBody {
+        lines,
+        cursor,
+        hint,
+    }
+}
+
+fn logout_body(m: &LogoutModal, width: usize) -> ModalBody {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut hint = " Esc close ";
+    if let Some(provider) = &m.removing {
+        lines.push(Line::from(Span::styled(
+            format!("Removing {provider}…"),
+            dim(),
+        )));
+        hint = " Esc cancel ";
+    } else if m.entries.is_none() {
+        lines.push(Line::from(Span::styled("Loading…", dim())));
+    } else {
+        let removable = m.removable();
+        if removable.is_empty() {
+            lines.push(Line::from(Span::styled("No stored credentials.", dim())));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "Select a credential to remove",
+                dim(),
+            )));
+            lines.push(Line::default());
+            for (i, e) in removable.iter().enumerate() {
+                lines.push(list_row(
+                    &format!("{} — {}", e.provider, e.badge()),
+                    m.selected == i,
+                ));
+            }
+            hint = " ↑↓ move · Enter remove · Esc close ";
+        }
+        let external = m.external();
+        if !external.is_empty() {
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled("Not removable here:", dim())));
+            for e in external {
+                let note = match e.source {
+                    AuthSource::Env => "env (unset the variable)",
+                    _ => "legacy (remove the old credential file)",
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("  {} — {note}", e.provider),
+                    dim(),
+                )));
+            }
+        }
+    }
+    lines.extend(error_lines(&m.error, width));
+    ModalBody {
+        lines,
+        cursor: None,
+        hint,
+    }
+}
+
+fn draw_modal(
+    f: &mut Frame,
+    screen: Rect,
+    title: &'static str,
+    body: impl FnOnce(usize) -> ModalBody,
+) {
+    let w = 74
+        .min(screen.width.saturating_sub(4))
+        .max(30)
+        .min(screen.width);
+    let body = body(w.saturating_sub(2) as usize);
+    let h = (body.lines.len() as u16 + 2).clamp(5, screen.height.max(1));
+    let area = centered(screen, w, h);
+    f.render_widget(Clear, area);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(Color::Cyan))
+        .title(title)
+        .title_bottom(Line::from(Span::styled(body.hint, dim())).right_aligned());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    f.render_widget(Paragraph::new(body.lines), inner);
+    if let Some((col, row)) = body.cursor
+        && (row as u16) < inner.height
+    {
+        f.set_cursor_position((
+            inner.x + (col as u16).min(inner.width.saturating_sub(1)),
+            inner.y + row as u16,
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::TuiConfig;
+    use crate::{AuthEntry, CredentialKind};
     use mot_core::AgentEvent;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -960,6 +1227,11 @@ mod tests {
             session_id: "sess-1".into(),
             cwd: PathBuf::from("/work/mot"),
             history: Vec::new(),
+            auth: vec![AuthEntry {
+                provider: "anthropic".into(),
+                source: AuthSource::Keyring(CredentialKind::OAuth),
+            }],
+            auth_provider: "anthropic".into(),
         })
     }
 
@@ -1272,5 +1544,213 @@ mod tests {
             "view is pinned at the header, not the tail"
         );
         assert_eq!(s.selected, Some(id));
+    }
+
+    fn row_text(row: &str) -> String {
+        row.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    fn state_with_auth(auth: Vec<AuthEntry>) -> AppState {
+        AppState::new(&TuiConfig {
+            model: "claude-sonnet-5-5".into(),
+            session_id: "sess-1".into(),
+            cwd: PathBuf::from("/work/mot"),
+            history: Vec::new(),
+            auth,
+            auth_provider: "anthropic".into(),
+        })
+    }
+
+    fn auth_entry(provider: &str, source: AuthSource) -> AuthEntry {
+        AuthEntry {
+            provider: provider.into(),
+            source,
+        }
+    }
+
+    fn press(s: &mut AppState, code: crossterm::event::KeyCode) {
+        s.handle_key(crossterm::event::KeyEvent::new(
+            code,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+    }
+
+    #[test]
+    fn status_bar_shows_the_auth_badge_next_to_the_model() {
+        let cases = [
+            (AuthSource::Keyring(CredentialKind::OAuth), "oauth"),
+            (AuthSource::Keyring(CredentialKind::ApiKey), "api-key"),
+            (AuthSource::Legacy, "oauth"),
+            (AuthSource::Env, "env"),
+            (AuthSource::None, "no-auth"),
+        ];
+        for (source, badge) in cases {
+            let mut s = state_with_auth(vec![auth_entry("anthropic", source)]);
+            let out = screen(&mut s, 100, 10);
+            let bar = out.last().unwrap();
+            assert!(
+                bar.contains(&format!("claude-sonnet-5-5 {badge} │")),
+                "{bar}"
+            );
+        }
+        // No entry for the active provider.
+        let mut s = state_with_auth(vec![auth_entry("openai", AuthSource::Env)]);
+        let out = screen(&mut s, 100, 10);
+        assert!(out.last().unwrap().contains("claude-sonnet-5-5 no-auth │"));
+    }
+
+    #[test]
+    fn no_auth_badge_is_red_and_others_are_dim() {
+        let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
+        let mut cache = ViewCache::default();
+        let fg_of = |s: &mut AppState, term: &mut Terminal<TestBackend>, cache: &mut ViewCache| {
+            term.draw(|f| draw(f, s, cache, Instant::now())).unwrap();
+            let buf = term.backend().buffer();
+            let row = rows(buf).pop().unwrap();
+            let col = row.find("oauth").or_else(|| row.find("no-auth")).unwrap();
+            let x = row[..col].chars().count() as u16;
+            buf[(x, buf.area.height - 1)].fg
+        };
+        let mut signed_in = state_with_auth(vec![auth_entry(
+            "anthropic",
+            AuthSource::Keyring(CredentialKind::OAuth),
+        )]);
+        assert_eq!(
+            fg_of(&mut signed_in, &mut term, &mut cache),
+            Color::DarkGray
+        );
+        let mut anon = state_with_auth(Vec::new());
+        assert_eq!(fg_of(&mut anon, &mut term, &mut cache), Color::Red);
+    }
+
+    #[test]
+    fn narrow_status_bar_drops_the_badge_before_anything_else() {
+        let mut s = state();
+        s.branch = Some("main".into());
+        let wide = screen(&mut s, 100, 10);
+        assert!(wide.last().unwrap().contains("claude-sonnet-5-5 oauth"));
+
+        let narrow = screen(&mut s, 44, 10);
+        let bar = narrow.last().unwrap();
+        assert!(bar.contains("claude-sonnet-5-5"), "{bar}");
+        assert!(!bar.contains("oauth"), "{bar}");
+        assert!(bar.contains("mot (main)"), "{bar}");
+    }
+
+    #[test]
+    fn login_modal_draws_its_title_and_never_the_key() {
+        let mut s = state_with_auth(Vec::new());
+        s.composer.insert_str("/login ");
+        press(&mut s, crossterm::event::KeyCode::Enter);
+        let list = screen(&mut s, 90, 30);
+        assert!(list.iter().any(|l| l.contains("Login")), "{list:?}");
+        assert!(list.iter().any(|l| l.contains("Anthropic")));
+        assert!(list.iter().any(|l| l.contains("Custom provider…")));
+
+        press(&mut s, crossterm::event::KeyCode::Down); // OpenAI: straight to the key
+        press(&mut s, crossterm::event::KeyCode::Enter);
+        for c in "sk-hunter2".chars() {
+            press(&mut s, crossterm::event::KeyCode::Char(c));
+        }
+        let out = screen(&mut s, 90, 30);
+        assert!(out.iter().any(|l| l.contains("Login")), "{out:?}");
+        assert!(out.iter().any(|l| l.contains("> ••••••••••")), "{out:?}");
+        let all = out.join("\n");
+        assert!(!all.contains("hunter2") && !all.contains("sk-h"), "{all}");
+    }
+
+    #[test]
+    fn oauth_code_step_wraps_the_url_and_truncates_the_pasted_code_to_its_tail() {
+        let mut s = state_with_auth(Vec::new());
+        s.composer.insert_str("/login ");
+        press(&mut s, crossterm::event::KeyCode::Enter);
+        press(&mut s, crossterm::event::KeyCode::Enter); // anthropic
+        press(&mut s, crossterm::event::KeyCode::Enter); // OAuth
+        let starting = screen(&mut s, 60, 30);
+        assert!(starting.iter().any(|l| l.contains("Starting…")));
+
+        let url = format!("https://claude.example/authorize?{}", "a".repeat(100));
+        s.auth_reply(
+            1,
+            crate::login::AuthReply::Oauth(Ok(crate::OAuthStart {
+                auth_url: url.clone(),
+                verifier: "v".into(),
+                state: "s".into(),
+            })),
+        );
+        s.handle_paste(&format!("{}TAIL#state", "c".repeat(100)));
+        let out = screen(&mut s, 60, 30);
+        // The URL is reconstructed from its wrapped rows, none wider than the modal.
+        let joined: String = out
+            .iter()
+            .filter(|l| l.contains("https://") || l.contains("aaaa"))
+            .map(|l| row_text(l.trim_matches(|c| c == '│' || c == ' ')))
+            .collect();
+        assert!(joined.contains(&url.replace(' ', "")), "{out:?}");
+        assert!(out.iter().all(|l| l.chars().count() <= 60));
+        assert!(
+            out.iter().any(|l| l.contains("browser was opened")),
+            "{out:?}"
+        );
+        let code = out
+            .iter()
+            .find(|l| l.contains("TAIL#state"))
+            .expect("code row");
+        assert!(
+            code.contains("> ") && !code.contains(&"c".repeat(100)),
+            "{code}"
+        );
+    }
+
+    #[test]
+    fn login_errors_render_inline() {
+        let mut s = state_with_auth(Vec::new());
+        s.composer.insert_str("/login ");
+        press(&mut s, crossterm::event::KeyCode::Enter);
+        press(&mut s, crossterm::event::KeyCode::Up); // Custom provider…
+        press(&mut s, crossterm::event::KeyCode::Enter);
+        press(&mut s, crossterm::event::KeyCode::Enter); // empty id
+        let out = screen(&mut s, 90, 30);
+        assert!(
+            out.iter().any(|l| l.contains("Enter a provider id.")),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn logout_modal_lists_stored_credentials_and_notes_external_ones() {
+        let anthropic = auth_entry("anthropic", AuthSource::Keyring(CredentialKind::OAuth));
+        let env = auth_entry("openai", AuthSource::Env);
+        let mut s = state_with_auth(vec![anthropic.clone()]);
+        s.composer.insert_str("/logout ");
+        press(&mut s, crossterm::event::KeyCode::Enter);
+        let loading = screen(&mut s, 90, 30);
+        assert!(loading.iter().any(|l| l.contains("Logout")));
+        assert!(loading.iter().any(|l| l.contains("Loading…")));
+
+        s.auth_reply(
+            1,
+            crate::login::AuthReply::Status(vec![anthropic, env.clone()]),
+        );
+        let out = screen(&mut s, 90, 30);
+        assert!(
+            out.iter().any(|l| l.contains("anthropic — oauth")),
+            "{out:?}"
+        );
+        assert!(
+            out.iter()
+                .any(|l| l.contains("openai — env (unset the variable)")),
+            "{out:?}"
+        );
+
+        let mut s = state_with_auth(vec![env.clone()]);
+        s.composer.insert_str("/logout ");
+        press(&mut s, crossterm::event::KeyCode::Enter);
+        s.auth_reply(1, crate::login::AuthReply::Status(vec![env]));
+        let out = screen(&mut s, 90, 30);
+        assert!(
+            out.iter().any(|l| l.contains("No stored credentials.")),
+            "{out:?}"
+        );
     }
 }

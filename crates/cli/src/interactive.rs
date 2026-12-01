@@ -12,8 +12,10 @@ use mot_core::{
     SessionWriter, ToolRegistry,
 };
 use mot_tui::{TuiConfig, UiCommand};
-use tokio::sync::RwLock;
+
+use crate::auth_service::AuthService;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::{RwLock, oneshot};
 use tokio::task::{JoinError, JoinHandle};
 
 pub struct Options {
@@ -25,7 +27,12 @@ pub struct Options {
     /// Session to continue instead of starting a new one.
     pub resume: Option<String>,
     pub cwd: PathBuf,
+    /// Serves `/login` and `/logout`; `None` when credentials are not managed here.
+    pub auth: Option<Arc<AuthService>>,
 }
+
+/// Provider id whose credentials the status-bar badge reflects.
+const ACTIVE_PROVIDER: &str = "anthropic";
 
 /// What is left of the session when the UI closes.
 pub struct Outcome {
@@ -53,14 +60,21 @@ pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> 
 
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let (command_tx, command_rx) = mpsc::unbounded_channel();
+    let auth_entries = match &opts.auth {
+        Some(auth) => auth.entries().await,
+        None => Vec::new(),
+    };
     let tui_config = TuiConfig {
         model: opts.model.clone(),
         session_id: writer.id().to_string(),
         cwd: opts.cwd.clone(),
         history: history.clone(),
+        auth: auth_entries,
+        auth_provider: ACTIVE_PROVIDER.to_string(),
     };
     let backend = Backend {
         provider,
+        auth: opts.auth,
         registry: Arc::new(RwLock::new(opts.registry)),
         store: opts.store,
         saved: history.len(),
@@ -86,6 +100,7 @@ pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> 
 
 struct Backend {
     provider: Arc<dyn Provider>,
+    auth: Option<Arc<AuthService>>,
     registry: Arc<RwLock<ToolRegistry>>,
     store: SessionStore,
     writer: SessionWriter,
@@ -177,7 +192,59 @@ impl Backend {
             UiCommand::ListTools { reply } => {
                 let _ = reply.send(self.registry.read().await.specs());
             }
+            UiCommand::AuthStatus { reply } => {
+                let auth = self.auth.clone();
+                tokio::spawn(async move {
+                    let entries = match auth {
+                        Some(auth) => auth.entries().await,
+                        None => Vec::new(),
+                    };
+                    let _ = reply.send(entries);
+                });
+            }
+            UiCommand::SaveApiKey {
+                provider,
+                key,
+                reply,
+            } => self.spawn_auth(reply, move |auth| async move {
+                auth.save_api_key(&provider, key.expose()).await
+            }),
+            UiCommand::BeginOAuth { provider, reply } => self
+                .spawn_auth(reply, move |auth| async move {
+                    auth.begin_oauth(&provider).await
+                }),
+            UiCommand::CompleteOAuth {
+                provider,
+                start,
+                pasted,
+                reply,
+            } => self.spawn_auth(reply, move |auth| async move {
+                auth.complete_oauth(&provider, &start, pasted.expose())
+                    .await
+            }),
+            UiCommand::Logout { provider, reply } => self.spawn_auth(
+                reply,
+                move |auth| async move { auth.logout(&provider).await },
+            ),
         }
+    }
+
+    /// Run an auth operation off the command loop (keyring and network IO)
+    /// and send its result back.
+    fn spawn_auth<T, F, Fut>(&self, reply: oneshot::Sender<Result<T, String>>, op: F)
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<AuthService>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, String>> + Send + 'static,
+    {
+        let auth = self.auth.clone();
+        tokio::spawn(async move {
+            let result = match auth {
+                Some(auth) => op(auth).await,
+                None => Err("signing in is not available in this session".to_string()),
+            };
+            let _ = reply.send(result);
+        });
     }
 
     /// Run the agent over the current history on its own task.
@@ -333,6 +400,14 @@ mod tests {
     }
 
     fn harness(provider: Arc<dyn Provider>, resume_messages: Option<&[Message]>) -> Harness {
+        harness_with_auth(provider, resume_messages, None)
+    }
+
+    fn harness_with_auth(
+        provider: Arc<dyn Provider>,
+        resume_messages: Option<&[Message]>,
+        auth: Option<Arc<AuthService>>,
+    ) -> Harness {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path().join("sessions"));
         let mut writer = store.create(dir.path()).unwrap();
@@ -346,6 +421,7 @@ mod tests {
         let session_id = writer.id().to_string();
         let backend = Backend {
             provider,
+            auth,
             registry: Arc::new(RwLock::new(ToolRegistry::new())),
             store: SessionStore::new(dir.path().join("sessions")),
             saved: history.len(),
@@ -565,6 +641,105 @@ mod tests {
             rx.await.unwrap().is_empty(),
             "registry is empty in this harness"
         );
+        h.finish().await;
+    }
+
+    // ---- credential management ----------------------------------------------------
+
+    use mot_providers::{AuthFlow, CredentialStore, MemoryBackend};
+    use mot_tui::{AuthEntry, AuthSource, CredentialKind, Secret};
+
+    struct NoReload;
+
+    #[async_trait]
+    impl crate::auth_service::Reload for NoReload {
+        async fn reload(&self) {}
+    }
+
+    fn auth_service() -> Arc<AuthService> {
+        let store = CredentialStore::with_backend(Arc::new(MemoryBackend::default()));
+        Arc::new(
+            AuthService::new(Arc::new(AuthFlow::new(store)), Arc::new(NoReload))
+                .with_env(|_| None)
+                .with_home(None)
+                .with_browser(|_| true),
+        )
+    }
+
+    fn anthropic(entries: &[AuthEntry]) -> AuthSource {
+        entries
+            .iter()
+            .find(|e| e.provider == "anthropic")
+            .unwrap()
+            .source
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn login_commands_are_served_through_reply_channels_and_logout_undoes_them() {
+        let h = harness_with_auth(Fake::new(&[]), None, Some(auth_service()));
+
+        let (tx, rx) = oneshot::channel();
+        h.send(UiCommand::AuthStatus { reply: tx });
+        assert_eq!(anthropic(&rx.await.unwrap()), AuthSource::None);
+
+        let (tx, rx) = oneshot::channel();
+        h.send(UiCommand::SaveApiKey {
+            provider: "anthropic".into(),
+            key: Secret::new("sk-ant-api03-k"),
+            reply: tx,
+        });
+        let entries = rx.await.unwrap().unwrap();
+        assert_eq!(
+            anthropic(&entries),
+            AuthSource::Keyring(CredentialKind::ApiKey)
+        );
+
+        let (tx, rx) = oneshot::channel();
+        h.send(UiCommand::Logout {
+            provider: "anthropic".into(),
+            reply: tx,
+        });
+        assert_eq!(anthropic(&rx.await.unwrap().unwrap()), AuthSource::None);
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn oauth_commands_start_a_pkce_login_and_reject_a_forged_state() {
+        let h = harness_with_auth(Fake::new(&[]), None, Some(auth_service()));
+        let (tx, rx) = oneshot::channel();
+        h.send(UiCommand::BeginOAuth {
+            provider: "anthropic".into(),
+            reply: tx,
+        });
+        let start = rx.await.unwrap().unwrap();
+        assert!(start.auth_url.contains("code_challenge_method=S256"));
+
+        let (tx, rx) = oneshot::channel();
+        h.send(UiCommand::CompleteOAuth {
+            provider: "anthropic".into(),
+            start,
+            pasted: Secret::new("code#not-the-state"),
+            reply: tx,
+        });
+        let err = rx.await.unwrap().unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn without_an_auth_service_mutations_fail_cleanly_and_status_is_empty() {
+        let h = harness(Fake::new(&[]), None);
+        let (tx, rx) = oneshot::channel();
+        h.send(UiCommand::SaveApiKey {
+            provider: "anthropic".into(),
+            key: Secret::new("k"),
+            reply: tx,
+        });
+        assert!(rx.await.unwrap().is_err());
+        let (tx, rx) = oneshot::channel();
+        h.send(UiCommand::AuthStatus { reply: tx });
+        assert!(rx.await.unwrap().is_empty());
         h.finish().await;
     }
 }

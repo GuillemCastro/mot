@@ -1,5 +1,8 @@
 //! `mot` binary entrypoint: config, interactive TUI (default) and `--prompt` headless mode.
 
+mod auth;
+mod auth_service;
+mod browser;
 mod config;
 mod headless;
 mod interactive;
@@ -16,7 +19,9 @@ use clap::builder::NonEmptyStringValueParser;
 use clap::{Parser, Subcommand};
 use mot_core::{CancellationToken, SessionStore};
 use mot_providers::anthropic::AnthropicProvider;
+use mot_providers::{AuthFlow, CredentialStore};
 
+use auth_service::AuthService;
 use config::Config;
 use headless::{Options, Status};
 
@@ -58,6 +63,32 @@ struct Cli {
 enum Command {
     /// List the models available from configured providers
     Models,
+    /// Sign in to a provider; credentials go to the OS keyring
+    Login {
+        /// Provider id (anthropic, openai, openrouter, or a custom id) [default: anthropic]
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        provider: Option<String>,
+    },
+    /// Remove stored credentials from the OS keyring
+    Logout {
+        /// Provider id [default: anthropic]
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        provider: Option<String>,
+        /// Remove the credentials of every provider
+        #[arg(long, conflicts_with = "provider")]
+        all: bool,
+    },
+    /// Inspect credentials
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthCommand {
+    /// Show where each provider's credentials come from (never prints secrets)
+    Status,
 }
 
 fn main() -> ExitCode {
@@ -80,13 +111,49 @@ fn real_main() -> Result<ExitCode> {
     } = Cli::parse();
     match (command, prompt) {
         (Some(Command::Models), _) => {
-            let provider = AnthropicProvider::from_env()?;
+            let provider = AnthropicProvider::from_env();
             let status = runtime()?.block_on(models::run(
                 &provider,
                 &mut std::io::stdout(),
                 &mut std::io::stderr(),
             ));
             Ok(exit_code(status))
+        }
+        (Some(Command::Login { provider }), _) => {
+            let flow = AuthFlow::new(CredentialStore::os());
+            runtime()?.block_on(auth::login(
+                &flow,
+                provider.as_deref(),
+                &mut auth::Terminal,
+                &|k| std::env::var(k).ok(),
+                &mut std::io::stdout(),
+            ))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        (Some(Command::Logout { provider, all }), _) => {
+            let flow = AuthFlow::new(CredentialStore::os());
+            auth::logout(
+                &flow,
+                provider.as_deref(),
+                all,
+                &|k| std::env::var(k).ok(),
+                &mut std::io::stdout(),
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        (
+            Some(Command::Auth {
+                command: AuthCommand::Status,
+            }),
+            _,
+        ) => {
+            let flow = AuthFlow::new(CredentialStore::os());
+            auth::status(
+                &flow.auth_status(),
+                auth::now_secs(),
+                &mut std::io::stdout(),
+            )?;
+            Ok(ExitCode::SUCCESS)
         }
         (None, Some(prompt)) => headless_mode(prompt, model, max_turns),
         (None, None) => interactive_mode(model, max_turns, resume),
@@ -102,7 +169,7 @@ fn headless_mode(
     let mut config = Config::load()?;
     let web = std::mem::take(&mut config.web);
     let (model, max_turns) = resolve(model, max_turns, config)?;
-    let provider = Arc::new(AnthropicProvider::from_env()?);
+    let provider = Arc::new(AnthropicProvider::from_env());
     let registry = tools::build_registry(provider.clone(), &model, &web)?;
     let cwd = std::env::current_dir().context("cannot determine working directory")?;
     let status = runtime()?.block_on(async {
@@ -141,8 +208,12 @@ fn interactive_mode(
     let mut config = Config::load()?;
     let web = std::mem::take(&mut config.web);
     let (model, max_turns) = resolve(model, max_turns, config)?;
-    let provider = Arc::new(AnthropicProvider::from_env()?);
+    let provider = Arc::new(AnthropicProvider::from_env());
     let registry = tools::build_registry(provider.clone(), &model, &web)?;
+    let auth = Arc::new(AuthService::new(
+        Arc::new(AuthFlow::new(CredentialStore::os())),
+        provider.clone(),
+    ));
     let cwd = std::env::current_dir().context("cannot determine working directory")?;
     let store = SessionStore::default_location().context("cannot locate the session directory")?;
 
@@ -162,6 +233,7 @@ fn interactive_mode(
             store,
             resume,
             cwd,
+            auth: Some(auth),
         },
     ));
     // Don't let a stray background task keep the process alive.

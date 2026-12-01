@@ -9,10 +9,11 @@ use futures_util::StreamExt;
 use mot_core::{AgentEvent, ModelInfo, ToolSpec};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::time::{MissedTickBehavior, interval};
 
+use crate::login::AuthReply;
 use crate::render::{ViewCache, draw};
 use crate::state::{AppState, Effect};
 use crate::terminal::TerminalGuard;
@@ -33,6 +34,21 @@ async fn reply<T>(rx: &mut Reply<T>) -> Result<T, oneshot::error::RecvError> {
     }
 }
 
+/// Await a backend reply off the main loop and hand it back, tagged with the
+/// request it answers. A dropped channel becomes [`AuthReply::Dropped`].
+fn forward<T: Send + 'static>(
+    rx: oneshot::Receiver<T>,
+    req: u64,
+    tx: &UnboundedSender<(u64, AuthReply)>,
+    map: fn(T) -> AuthReply,
+) {
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let reply = rx.await.map_or(AuthReply::Dropped, map);
+        let _ = tx.send((req, reply));
+    });
+}
+
 /// Run the interface until the user quits. Returns when the terminal has
 /// been restored.
 pub async fn run(
@@ -51,6 +67,7 @@ pub async fn run(
 
     let mut models_rx: Reply<Result<Vec<ModelInfo>, String>> = None;
     let mut tools_rx: Reply<Vec<ToolSpec>> = None;
+    let (auth_tx, mut auth_rx) = unbounded_channel::<(u64, AuthReply)>();
     let mut clear_rx: Reply<String> = None;
 
     let mut dirty = true;
@@ -117,6 +134,10 @@ pub async fn run(
                     dirty = true;
                 }
             }
+            Some((req, r)) = auth_rx.recv() => {
+                state.auth_reply(req, r);
+                dirty = true;
+            }
             _ = tick.tick() => {
                 let now = Instant::now();
                 dirty |= state.tick(now);
@@ -149,6 +170,51 @@ pub async fn run(
                     let (tx, rx) = oneshot::channel();
                     tools_rx = Some(rx);
                     commands.send(UiCommand::ListTools { reply: tx })
+                }
+                Effect::AuthStatus { req } => {
+                    let (tx, rx) = oneshot::channel();
+                    forward(rx, req, &auth_tx, AuthReply::Status);
+                    commands.send(UiCommand::AuthStatus { reply: tx })
+                }
+                Effect::SaveApiKey { req, provider, key } => {
+                    let (tx, rx) = oneshot::channel();
+                    forward(rx, req, &auth_tx, AuthReply::Entries);
+                    commands.send(UiCommand::SaveApiKey {
+                        provider,
+                        key,
+                        reply: tx,
+                    })
+                }
+                Effect::BeginOAuth { req, provider } => {
+                    let (tx, rx) = oneshot::channel();
+                    forward(rx, req, &auth_tx, AuthReply::Oauth);
+                    commands.send(UiCommand::BeginOAuth {
+                        provider,
+                        reply: tx,
+                    })
+                }
+                Effect::CompleteOAuth {
+                    req,
+                    provider,
+                    start,
+                    pasted,
+                } => {
+                    let (tx, rx) = oneshot::channel();
+                    forward(rx, req, &auth_tx, AuthReply::Entries);
+                    commands.send(UiCommand::CompleteOAuth {
+                        provider,
+                        start,
+                        pasted,
+                        reply: tx,
+                    })
+                }
+                Effect::Logout { req, provider } => {
+                    let (tx, rx) = oneshot::channel();
+                    forward(rx, req, &auth_tx, AuthReply::Entries);
+                    commands.send(UiCommand::Logout {
+                        provider,
+                        reply: tx,
+                    })
                 }
                 Effect::Quit => Ok(()), // `should_quit` ends the loop
             };

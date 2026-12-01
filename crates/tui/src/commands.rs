@@ -7,7 +7,7 @@ pub struct CommandSpec {
     pub description: &'static str,
 }
 
-pub const COMMANDS: [CommandSpec; 5] = [
+pub const COMMANDS: [CommandSpec; 7] = [
     CommandSpec {
         name: "model",
         description: "Switch the active model",
@@ -19,6 +19,14 @@ pub const COMMANDS: [CommandSpec; 5] = [
     CommandSpec {
         name: "tools",
         description: "List the registered tools",
+    },
+    CommandSpec {
+        name: "login",
+        description: "Sign in to a provider (OAuth or API key)",
+    },
+    CommandSpec {
+        name: "logout",
+        description: "Remove a stored credential",
     },
     CommandSpec {
         name: "help",
@@ -38,6 +46,8 @@ pub enum Command {
     },
     Clear,
     Tools,
+    Login,
+    Logout,
     Help,
     Quit,
 }
@@ -71,6 +81,8 @@ pub fn parse(line: &str) -> Input {
         }),
         "clear" => Input::Command(Command::Clear),
         "tools" => Input::Command(Command::Tools),
+        "login" => Input::Command(Command::Login),
+        "logout" => Input::Command(Command::Logout),
         "help" | "?" => Input::Command(Command::Help),
         "quit" | "exit" => Input::Command(Command::Quit),
         other => Input::Unknown(other.to_string()),
@@ -120,6 +132,12 @@ mod tests {
     }
 
     #[test]
+    fn login_and_logout_parse() {
+        assert_eq!(parse("/login"), Input::Command(Command::Login));
+        assert_eq!(parse(" /logout "), Input::Command(Command::Logout));
+    }
+
+    #[test]
     fn unknown_commands_are_reported_not_sent_to_the_model() {
         assert_eq!(parse("/nope arg"), Input::Unknown("nope".into()));
         assert_eq!(parse("/"), Input::Unknown("".into()));
@@ -136,12 +154,20 @@ mod tests {
     #[test]
     fn suggestions_fuzzy_filter_and_rank() {
         let names = |q: &str| -> Vec<&str> { suggestions(q).iter().map(|(c, _)| c.name).collect() };
-        assert_eq!(names(""), ["model", "clear", "tools", "help", "quit"]);
+        assert_eq!(
+            names(""),
+            ["model", "clear", "tools", "login", "logout", "help", "quit"]
+        );
         assert_eq!(names("mo"), ["model"]);
         assert_eq!(names("cl"), ["clear"]);
         assert_eq!(names("hp"), ["help"]);
-        // "t" is a prefix of tools; it also occurs inside quit, but ranks lower.
-        assert_eq!(names("t"), ["tools", "quit"]);
+        assert_eq!(names("lo"), ["login", "logout"], "both match, prefix order");
+        assert_eq!(names("logo"), ["logout"]);
+        // "t" is a prefix of tools; it also occurs inside logout and quit, but ranks lower.
+        let t = names("t");
+        assert_eq!(t[0], "tools");
+        assert_eq!(t.len(), 3);
+        assert!(t.contains(&"quit") && t.contains(&"logout"));
         assert!(names("zzz").is_empty());
     }
 }

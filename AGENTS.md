@@ -8,13 +8,13 @@ Goals: sub-millisecond startup, minimal time-to-first-token, clean module bounda
 | Crate | Package | Role |
 |---|---|---|
 | `crates/core` | `mot-core` | Headless agent loop, `AgentEvent` stream (`tokio::sync::mpsc`), `Provider` + `Tool` traits, `ToolRegistry`, `ToolContext`, session persistence (JSONL/SQLite under `~/.local/share/mot/`) |
-| `crates/providers` | `mot-providers` | Streaming SSE clients (Anthropic, OpenAI-compatible, Gemini), one Cargo feature each |
+| `crates/providers` | `mot-providers` | Streaming SSE clients (Anthropic, OpenAI-compatible, Gemini), one Cargo feature each; `CredentialStore` (OS keyring, service `mot`) and the UI-agnostic `AuthFlow` (API key, OAuth PKCE, logout, status) |
 | `crates/tools-coding` | `mot-tools-coding` | `read`, `edit`, `write`, `bash`, `grep`, `glob` |
 | `crates/tools-web` | `mot-tools-web` | `web_search`, `web_fetch`: thin tools that delegate to the first configured `Provider` with native web support (no third-party search APIs, no HTML scraping) |
 | `crates/tools-mcp` | `mot-tools-mcp` | MCP client (stdio, then HTTP/SSE); tools named `mcp__<server>__<tool>` |
 | `crates/skills` | `mot-skills` | `SKILL.md` loader, skill index, `use_skill` tool, `SkillProfile` |
 | `crates/tui` | `mot-tui` | `ratatui` + `crossterm` UI, driven only by `AgentEvent`s |
-| `crates/cli` | `mot` (bin `mot`) | Config (`~/.config/mot/config.toml`), `--prompt`, `--resume`, `--profile`, TUI startup |
+| `crates/cli` | `mot` (bin `mot`) | Config (`~/.config/mot/config.toml`), `--prompt`, `--resume`, `--profile`, `login`/`logout`/`auth status`, TUI startup |
 
 ## Dependency rules
 
@@ -32,6 +32,7 @@ Goals: sub-millisecond startup, minimal time-to-first-token, clean module bounda
 - Never block the async runtime; use `tokio::process`/`tokio::fs` or `spawn_blocking`.
 - Library crates use `thiserror`; only the `mot` crate uses `anyhow`. No `unwrap`/`expect` on fallible runtime paths.
 - Cancellation via the token in `ToolContext`; tools must honor it.
+- Credentials resolve env var, then OS keyring, then (Anthropic only) Claude Code's `~/.claude/.credentials.json`; only keyring OAuth logins are auto-refreshed. Secrets never appear in `Debug` output, logs or rendered text. `mot login` and the TUI's `/login` drive the same `AuthFlow`; the TUI reaches it only through `UiCommand`s answered by the `mot` crate.
 - Web access is a provider capability (`Provider::supports_web_search`/`web_fetch`), exposed to the model only through tools in `ToolRegistry`; `AgentLoop` knows nothing about it.
 
 ## Workflow

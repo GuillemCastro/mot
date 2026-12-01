@@ -1,7 +1,8 @@
 //! Anthropic Messages API (`/v1/messages`, SSE streaming).
 
-mod auth;
+pub(crate) mod auth;
 mod models;
+pub(crate) mod oauth;
 mod request;
 mod sse;
 mod tool_names;
@@ -15,6 +16,11 @@ use mot_core::{ChatRequest, ChunkStream, ModelInfo, Provider, ProviderError};
 use serde::Deserialize;
 
 pub use auth::{AuthError, Credentials};
+
+use crate::credentials::{CredentialStore, StoredCredential};
+
+/// Account name of the Anthropic login in the credential store.
+pub(crate) const PROVIDER_ID: &str = models::PROVIDER;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const API_VERSION: &str = "2023-06-01";
@@ -30,8 +36,36 @@ const MAX_MODEL_PAGES: usize = 10;
 /// Web searches and fetches run server-side and can take a while.
 const WEB_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// What requests authenticate with right now.
+enum AuthState {
+    Ready {
+        credentials: Credentials,
+        /// Only for keyring OAuth logins: what is needed to renew the token.
+        oauth: Option<auth::OAuthMeta>,
+    },
+    /// Nothing usable was found; the text says how to sign in.
+    Missing(String),
+}
+
+impl AuthState {
+    fn from_resolved(resolved: Result<auth::Resolved, AuthError>) -> Self {
+        match resolved {
+            Ok(r) => Self::Ready {
+                credentials: r.credentials,
+                oauth: r.oauth,
+            },
+            Err(e) => Self::Missing(e.to_string()),
+        }
+    }
+}
+
 pub struct AnthropicProvider {
-    credentials: Credentials,
+    /// Behind an async lock so concurrent requests share one token refresh
+    /// (refresh tokens are single-use).
+    auth: tokio::sync::Mutex<AuthState>,
+    /// Where keyring logins are persisted and reloaded from; `None` for fixed credentials.
+    store: Option<CredentialStore>,
+    token_url: String,
     base_url: String,
     default_max_tokens: u32,
     /// Built on first request so startup never pays for TLS initialization.
@@ -39,23 +73,74 @@ pub struct AnthropicProvider {
 }
 
 impl AnthropicProvider {
-    pub fn new(credentials: Credentials) -> Self {
+    fn with_state(state: AuthState, store: Option<CredentialStore>) -> Self {
         Self {
-            credentials,
+            auth: tokio::sync::Mutex::new(state),
+            store,
+            token_url: oauth::TOKEN_URL.to_string(),
             base_url: DEFAULT_BASE_URL.to_string(),
             default_max_tokens: DEFAULT_MAX_TOKENS,
             client: OnceLock::new(),
         }
     }
 
-    /// Resolve credentials from env vars / Claude Code's credentials file, and
-    /// the API origin from `ANTHROPIC_BASE_URL` when set.
-    pub fn from_env() -> Result<Self, AuthError> {
-        let provider = Self::new(Credentials::resolve()?);
-        Ok(match std::env::var("ANTHROPIC_BASE_URL") {
+    /// Fixed credentials: never refreshed, never reloaded.
+    pub fn new(credentials: Credentials) -> Self {
+        Self::with_state(
+            AuthState::Ready {
+                credentials,
+                oauth: None,
+            },
+            None,
+        )
+    }
+
+    /// Credentials from the environment, then `store`, then Claude Code's file
+    /// (see `auth`), and the API origin from `ANTHROPIC_BASE_URL` when set.
+    ///
+    /// Never fails: with nothing to authenticate with, requests fail with
+    /// [`ProviderError::Auth`] telling the user to sign in, so a UI can start
+    /// and offer to. Keyring logins are renewed transparently shortly before
+    /// they expire; [`reload_credentials`](Self::reload_credentials) picks up a
+    /// login made while running.
+    pub fn from_store(store: CredentialStore) -> Self {
+        let state = AuthState::from_resolved(auth::resolve_system(Some(&store)));
+        let provider = Self::with_state(state, Some(store));
+        match std::env::var("ANTHROPIC_BASE_URL") {
             Ok(url) if !url.trim().is_empty() => provider.with_base_url(url.trim()),
             _ => provider,
-        })
+        }
+    }
+
+    /// [`from_store`](Self::from_store) with the platform keyring.
+    pub fn from_env() -> Self {
+        Self::from_store(CredentialStore::os())
+    }
+
+    /// Re-resolve credentials, e.g. after `login` or `logout` while running.
+    /// No effect on providers built with [`new`](Self::new).
+    pub async fn reload_credentials(&self) {
+        self.reload_using(|store| auth::resolve_system(Some(store)))
+            .await;
+    }
+
+    async fn reload_using(
+        &self,
+        resolve: impl FnOnce(&CredentialStore) -> Result<auth::Resolved, AuthError> + Send + 'static,
+    ) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        if let Some(resolved) = blocking(move || resolve(&store)).await {
+            *self.auth.lock().await = AuthState::from_resolved(resolved);
+        }
+    }
+
+    /// Override the OAuth token endpoint (tests).
+    #[cfg(test)]
+    fn with_token_url(mut self, url: impl Into<String>) -> Self {
+        self.token_url = url.into();
+        self
     }
 
     /// Override the API origin (proxies, tests). A trailing `/` is ignored.
@@ -83,19 +168,93 @@ impl AnthropicProvider {
         Ok(self.client.get_or_init(|| client))
     }
 
-    /// Subscription OAuth tokens are only accepted from Claude Code, so those
-    /// requests carry its fingerprint (see `authorize` and `request::build_body`).
-    fn uses_claude_code_fingerprint(&self) -> bool {
-        matches!(self.credentials, Credentials::OAuth(_))
+    /// Credentials for a request now, renewing an expiring keyring login first.
+    async fn credentials(&self) -> Result<Credentials, ProviderError> {
+        self.credentials_at(auth::now_secs()).await
     }
 
-    /// `extra_beta` is appended to the beta flags the credentials already imply.
-    fn authorize(
+    async fn credentials_at(&self, now: i64) -> Result<Credentials, ProviderError> {
+        let mut state = self.auth.lock().await;
+        let (credentials, oauth) = match &mut *state {
+            AuthState::Missing(reason) => return Err(ProviderError::Auth(reason.clone())),
+            AuthState::Ready { credentials, oauth } => (credentials, oauth),
+        };
+        if let Some(meta) = oauth {
+            if meta.is_due(now) {
+                self.renew(credentials, meta, now).await?;
+            } else if meta.is_expired(now) {
+                return Err(expired_login(None));
+            }
+        }
+        Ok(credentials.clone())
+    }
+
+    /// Exchange the refresh token for a new access token and persist the pair.
+    /// Only called when `meta` has a refresh token and expires within the skew.
+    async fn renew(
         &self,
+        credentials: &mut Credentials,
+        meta: &mut auth::OAuthMeta,
+        now: i64,
+    ) -> Result<(), ProviderError> {
+        let Some(refresh_token) = meta.refresh_token.clone() else {
+            return Ok(());
+        };
+        // Another mot process may have rotated the pair already; the refresh
+        // token we hold would then be spent, so adopt the stored login instead.
+        if let Some(store) = self.store.clone()
+            && let Some(Ok(Some(StoredCredential::OAuth {
+                access_token,
+                refresh_token,
+                expires_at,
+            }))) = blocking(move || store.get(PROVIDER_ID)).await
+            && !matches!(&*credentials, Credentials::OAuth(t) if *t == access_token)
+            && expires_at.is_some_and(|e| e.saturating_sub(now) > auth::REFRESH_SKEW_SECS)
+        {
+            *credentials = Credentials::OAuth(access_token);
+            *meta = auth::OAuthMeta {
+                refresh_token,
+                expires_at,
+            };
+            return Ok(());
+        }
+
+        match oauth::refresh(self.client()?, &self.token_url, &refresh_token).await {
+            Ok(tokens) => {
+                let stored = tokens.into_stored(now, Some(&refresh_token));
+                if let StoredCredential::OAuth {
+                    access_token,
+                    refresh_token,
+                    expires_at,
+                } = &stored
+                {
+                    *credentials = Credentials::OAuth(access_token.clone());
+                    *meta = auth::OAuthMeta {
+                        refresh_token: refresh_token.clone(),
+                        expires_at: *expires_at,
+                    };
+                }
+                // The session keeps working from memory if the keyring write
+                // fails; the next start would then need a fresh login.
+                if let Some(store) = self.store.clone() {
+                    blocking(move || store.set(PROVIDER_ID, &stored)).await;
+                }
+                Ok(())
+            }
+            // Within the skew window the old token still works.
+            Err(_) if !meta.is_expired(now) => Ok(()),
+            Err(e) => Err(expired_login(Some(&e))),
+        }
+    }
+
+    /// Subscription OAuth tokens are only accepted from Claude Code, so those
+    /// requests carry its fingerprint (see `authorize` and `request::build_body`).
+    fn authorize(
+        credentials: &Credentials,
         rb: reqwest::RequestBuilder,
         extra_beta: Option<&str>,
     ) -> reqwest::RequestBuilder {
-        match &self.credentials {
+        match credentials {
             Credentials::ApiKey(key) => {
                 let rb = rb.header("x-api-key", key);
                 match extra_beta {
@@ -125,14 +284,16 @@ impl AnthropicProvider {
     /// and the web tools all go through here.
     fn request(
         &self,
+        credentials: &Credentials,
         method: reqwest::Method,
         path: &str,
     ) -> Result<reqwest::RequestBuilder, ProviderError> {
-        self.request_with_beta(method, path, None)
+        self.request_with_beta(credentials, method, path, None)
     }
 
     fn request_with_beta(
         &self,
+        credentials: &Credentials,
         method: reqwest::Method,
         path: &str,
         extra_beta: Option<&str>,
@@ -141,17 +302,23 @@ impl AnthropicProvider {
             .client()?
             .request(method, format!("{}{}", self.base_url, path))
             .header("anthropic-version", API_VERSION);
-        Ok(self.authorize(rb, extra_beta))
+        Ok(Self::authorize(credentials, rb, extra_beta))
     }
 
     /// One non-streaming Messages request; the whole response as JSON.
     async fn messages_json(
         &self,
+        credentials: &Credentials,
         body: &serde_json::Value,
         extra_beta: Option<&str>,
     ) -> Result<serde_json::Value, ProviderError> {
         let rb = self
-            .request_with_beta(reqwest::Method::POST, "/v1/messages", extra_beta)?
+            .request_with_beta(
+                credentials,
+                reqwest::Method::POST,
+                "/v1/messages",
+                extra_beta,
+            )?
             .header("content-type", "application/json")
             .timeout(WEB_TOOL_TIMEOUT)
             .body(body.to_string());
@@ -166,6 +333,7 @@ impl AnthropicProvider {
 
     /// Live `GET /v1/models`: all pages, retired models dropped, newest first.
     pub async fn fetch_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        let credentials = self.credentials().await?;
         let mut models = Vec::new();
         let mut after: Option<String> = None;
         for _ in 0..MAX_MODEL_PAGES {
@@ -174,7 +342,7 @@ impl AnthropicProvider {
                 None => "/v1/models?limit=1000".to_string(),
             };
             let rb = self
-                .request(reqwest::Method::GET, &path)?
+                .request(&credentials, reqwest::Method::GET, &path)?
                 .timeout(Duration::from_secs(10));
             let text = send(rb)
                 .await?
@@ -204,11 +372,12 @@ impl Provider for AnthropicProvider {
     }
 
     async fn stream(&self, request: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
-        let claude_code = self.uses_claude_code_fingerprint();
+        let credentials = self.credentials().await?;
+        let claude_code = credentials.is_oauth();
         let body = request::build_body(&request, self.default_max_tokens, claude_code)
             .map_err(|e| ProviderError::Request(format!("cannot encode request: {e}")))?;
         let rb = self
-            .request(reqwest::Method::POST, "/v1/messages")?
+            .request(&credentials, reqwest::Method::POST, "/v1/messages")?
             .header("content-type", "application/json")
             .header("accept", "text/event-stream")
             .body(body);
@@ -235,14 +404,35 @@ impl Provider for AnthropicProvider {
     }
 
     async fn web_search(&self, model: &str, query: &str) -> Result<String, ProviderError> {
-        let body = web::search_body(model, query, self.uses_claude_code_fingerprint());
-        web::format_search(&self.messages_json(&body, None).await?)
+        let credentials = self.credentials().await?;
+        let body = web::search_body(model, query, credentials.is_oauth());
+        web::format_search(&self.messages_json(&credentials, &body, None).await?)
     }
 
     async fn web_fetch(&self, model: &str, url: &str) -> Result<String, ProviderError> {
-        let body = web::fetch_body(model, url, self.uses_claude_code_fingerprint());
-        web::format_fetch(&self.messages_json(&body, Some(web::WEB_FETCH_BETA)).await?)
+        let credentials = self.credentials().await?;
+        let body = web::fetch_body(model, url, credentials.is_oauth());
+        web::format_fetch(
+            &self
+                .messages_json(&credentials, &body, Some(web::WEB_FETCH_BETA))
+                .await?,
+        )
     }
+}
+
+/// Run blocking keyring IO off the async workers. `None` if the task died.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(f).await.ok()
+}
+
+fn expired_login(cause: Option<&oauth::OAuthError>) -> ProviderError {
+    let why = match cause {
+        Some(e) => format!("could not be renewed ({e})"),
+        None => "has expired".to_string(),
+    };
+    ProviderError::Auth(format!(
+        "your Anthropic login {why}; run `mot login` (or /login in the TUI) to sign in again"
+    ))
 }
 
 /// Send an already-authorized request; non-2xx becomes `ProviderError::Api`.
@@ -360,7 +550,10 @@ mod tests {
         let req_body = if content_len == 0 {
             Value::Null
         } else {
-            serde_json::from_slice(&buf[head_end..head_end + content_len]).unwrap()
+            // Form-encoded (token endpoint) bodies are kept as a string.
+            let raw = &buf[head_end..head_end + content_len];
+            serde_json::from_slice(raw)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(raw).into_owned()))
         };
 
         let resp = format!(
@@ -842,5 +1035,286 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    // ---- managed credentials: refresh, reload ------------------------------------
+
+    use crate::credentials::MemoryBackend;
+    use std::sync::Arc;
+
+    const NOW: i64 = 10_000;
+
+    fn login_store(access: &str, refresh: Option<&str>, expires_at: i64) -> CredentialStore {
+        let store = CredentialStore::with_backend(Arc::new(MemoryBackend::default()));
+        store
+            .set(
+                "anthropic",
+                &StoredCredential::OAuth {
+                    access_token: access.into(),
+                    refresh_token: refresh.map(str::to_string),
+                    expires_at: Some(expires_at),
+                },
+            )
+            .unwrap();
+        store
+    }
+
+    /// Provider over `store` that ignores the real environment.
+    fn managed(store: &CredentialStore, base: &str) -> AnthropicProvider {
+        let state = AuthState::from_resolved(auth::resolve(&|_| None, Some(store), None, 0));
+        AnthropicProvider::with_state(state, Some(store.clone()))
+            .with_base_url(base)
+            .with_token_url(format!("{base}/v1/oauth/token"))
+    }
+
+    const DEAD: &str = "http://127.0.0.1:9";
+
+    fn token_reply() -> Reply {
+        (
+            "200 OK",
+            "application/json",
+            r#"{"access_token":"sk-ant-oat01-new","refresh_token":"r2","expires_in":3600}"#.into(),
+        )
+    }
+
+    fn stored_oauth(store: &CredentialStore) -> (String, Option<String>, Option<i64>) {
+        match store.get("anthropic").unwrap() {
+            Some(StoredCredential::OAuth {
+                access_token,
+                refresh_token,
+                expires_at,
+            }) => (access_token, refresh_token, expires_at),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_login_is_refreshed_and_the_rotated_pair_is_persisted() {
+        let store = login_store("sk-ant-oat01-old", Some("r1"), NOW - 10);
+        let (base, server) = serve_seq(vec![token_reply()]).await;
+        let provider = managed(&store, &base);
+
+        let creds = provider.credentials_at(NOW).await.unwrap();
+        assert_eq!(creds, Credentials::OAuth("sk-ant-oat01-new".into()));
+
+        let sent = &server.await.unwrap()[0];
+        assert_eq!(
+            (sent.method.as_str(), sent.path.as_str()),
+            ("POST", "/v1/oauth/token")
+        );
+        assert_eq!(
+            sent.header("content-type"),
+            Some("application/x-www-form-urlencoded")
+        );
+        let form = sent.body.as_str().unwrap_or_default().to_string();
+        assert!(form.contains("grant_type=refresh_token"), "{form}");
+        assert!(form.contains("refresh_token=r1"), "{form}");
+
+        assert_eq!(
+            stored_oauth(&store),
+            (
+                "sk-ant-oat01-new".into(),
+                Some("r2".into()),
+                Some(NOW + 3600)
+            )
+        );
+        // Fresh now: the server is gone, so any further refresh attempt would fail.
+        assert_eq!(
+            provider.credentials_at(NOW + 1).await.unwrap(),
+            Credentials::OAuth("sk-ant-oat01-new".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_triggers_within_sixty_seconds_of_expiry_and_not_before() {
+        // 61s left: untouched (the token endpoint is unreachable, so a refresh would be noticed).
+        let store = login_store("sk-ant-oat01-old", Some("r1"), NOW + 61);
+        let provider = managed(&store, DEAD);
+        assert_eq!(
+            provider.credentials_at(NOW).await.unwrap(),
+            Credentials::OAuth("sk-ant-oat01-old".into())
+        );
+
+        // 60s left: due.
+        let store = login_store("sk-ant-oat01-old", Some("r1"), NOW + 60);
+        let (base, server) = serve_seq(vec![token_reply()]).await;
+        let provider = managed(&store, &base);
+        assert_eq!(
+            provider.credentials_at(NOW).await.unwrap(),
+            Credentials::OAuth("sk-ant-oat01-new".into())
+        );
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_keeps_a_still_valid_token_but_fails_once_it_expired() {
+        let reject = || {
+            (
+                "400 Bad Request",
+                "application/json",
+                r#"{"error":"invalid_grant","error_description":"Refresh token not found or invalid"}"#
+                    .to_string(),
+            )
+        };
+
+        let store = login_store("sk-ant-oat01-old", Some("r1"), NOW + 30);
+        let (base, _s) = serve_seq(vec![reject()]).await;
+        assert_eq!(
+            managed(&store, &base).credentials_at(NOW).await.unwrap(),
+            Credentials::OAuth("sk-ant-oat01-old".into())
+        );
+
+        let store = login_store("sk-ant-oat01-old", Some("r1"), NOW - 1);
+        let (base, _s) = serve_seq(vec![reject()]).await;
+        let err = managed(&store, &base)
+            .credentials_at(NOW)
+            .await
+            .unwrap_err();
+        let ProviderError::Auth(msg) = &err else {
+            panic!("unexpected {err:?}")
+        };
+        assert!(
+            msg.contains("invalid_grant") && msg.contains("mot login"),
+            "{msg}"
+        );
+        // The stored login is untouched so the user can still see what failed.
+        assert_eq!(stored_oauth(&store).0, "sk-ant-oat01-old");
+    }
+
+    #[tokio::test]
+    async fn an_expired_login_without_a_refresh_token_asks_the_user_to_sign_in() {
+        let store = login_store("sk-ant-oat01-old", None, NOW - 1);
+        let err = managed(&store, DEAD).credentials_at(NOW).await.unwrap_err();
+        assert!(
+            matches!(&err, ProviderError::Auth(m) if m.contains("has expired") && m.contains("mot login")),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_login_rotated_by_another_process_is_adopted_instead_of_replaying_a_spent_refresh_token()
+     {
+        let store = login_store("sk-ant-oat01-old", Some("r1"), NOW - 5);
+        let provider = managed(&store, DEAD);
+        // Another mot instance refreshed and stored a new pair meanwhile.
+        store
+            .set(
+                "anthropic",
+                &StoredCredential::OAuth {
+                    access_token: "sk-ant-oat01-theirs".into(),
+                    refresh_token: Some("r9".into()),
+                    expires_at: Some(NOW + 3600),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            provider.credentials_at(NOW).await.unwrap(),
+            Credentials::OAuth("sk-ant-oat01-theirs".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn requests_use_the_refreshed_token() {
+        let store = login_store("sk-ant-oat01-old", Some("r1"), 1);
+        let (base, server) = serve_seq(vec![
+            token_reply(),
+            ("200 OK", "text/event-stream", OK_SSE.into()),
+        ])
+        .await;
+        let provider = managed(&store, &base);
+        let msgs = [Message::user("ping")];
+        let stream = provider
+            .stream(ChatRequest {
+                model: "m",
+                system: None,
+                messages: &msgs,
+                tools: &[],
+                max_tokens: None,
+            })
+            .await
+            .unwrap();
+        let _: Vec<_> = stream.collect().await;
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen[0].path, "/v1/oauth/token");
+        assert_eq!(seen[1].path, "/v1/messages");
+        assert_eq!(
+            seen[1].header("authorization"),
+            Some("Bearer sk-ant-oat01-new")
+        );
+    }
+
+    #[tokio::test]
+    async fn without_credentials_requests_fail_with_a_sign_in_hint_instead_of_hitting_the_network()
+    {
+        let store = CredentialStore::with_backend(Arc::new(MemoryBackend::default()));
+        let provider = managed(&store, DEAD);
+        let msgs = [Message::user("hi")];
+        let err = provider
+            .stream(ChatRequest {
+                model: "m",
+                system: None,
+                messages: &msgs,
+                tools: &[],
+                max_tokens: None,
+            })
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&err, ProviderError::Auth(m) if m.contains("mot login")),
+            "{err:?}"
+        );
+        assert!(matches!(
+            provider.web_search("m", "q").await,
+            Err(ProviderError::Auth(_))
+        ));
+        // Model listing degrades to the built-in list as before.
+        assert_eq!(
+            provider.list_models().await.unwrap(),
+            AnthropicProvider::fallback_models()
+        );
+    }
+
+    #[tokio::test]
+    async fn reloading_picks_up_a_login_made_while_running_and_a_logout() {
+        let store = CredentialStore::with_backend(Arc::new(MemoryBackend::default()));
+        let provider = managed(&store, DEAD);
+        assert!(provider.credentials_at(NOW).await.is_err());
+
+        store
+            .set(
+                "anthropic",
+                &StoredCredential::ApiKey {
+                    key: "sk-ant-api03-new".into(),
+                },
+            )
+            .unwrap();
+        provider
+            .reload_using(|s| auth::resolve(&|_| None, Some(s), None, 0))
+            .await;
+        assert_eq!(
+            provider.credentials_at(NOW).await.unwrap(),
+            Credentials::ApiKey("sk-ant-api03-new".into())
+        );
+
+        store.delete("anthropic").unwrap();
+        provider
+            .reload_using(|s| auth::resolve(&|_| None, Some(s), None, 0))
+            .await;
+        assert!(matches!(
+            provider.credentials_at(NOW).await,
+            Err(ProviderError::Auth(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fixed_credentials_are_unaffected_by_reload() {
+        let provider = AnthropicProvider::new(Credentials::ApiKey("k".into()));
+        provider.reload_credentials().await;
+        assert_eq!(
+            provider.credentials_at(NOW).await.unwrap(),
+            Credentials::ApiKey("k".into())
+        );
     }
 }
