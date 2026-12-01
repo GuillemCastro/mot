@@ -15,7 +15,7 @@ use mot_providers::anthropic::AnthropicProvider;
 use config::Config;
 use headless::{Options, Status};
 
-const DEFAULT_MODEL: &str = "claude-sonnet-4-6";
+const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 const DEFAULT_MAX_TURNS: u32 = 50;
 
 /// mot: a fast, lightweight AI agent harness.
@@ -26,7 +26,7 @@ struct Cli {
     #[arg(short, long, required = true, value_parser = NonEmptyStringValueParser::new())]
     prompt: String,
 
-    /// Model to use [default: claude-sonnet-4-6]
+    /// Model to use [default: claude-sonnet-5-5]
     #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
     model: Option<String>,
 
@@ -152,7 +152,7 @@ mod tests {
         );
         assert_eq!(
             resolve(None, None, Config::default()).unwrap(),
-            ("claude-sonnet-4-6".into(), 50)
+            ("claude-sonnet-5-5".into(), 50)
         );
     }
 
