@@ -13,13 +13,13 @@ Goals: sub-millisecond startup, minimal time-to-first-token, clean module bounda
 | `crates/tools-mcp` | `mot-tools-mcp` | MCP client (stdio, then HTTP/SSE); tools named `mcp__<server>__<tool>` |
 | `crates/skills` | `mot-skills` | `SKILL.md` loader, skill index, `use_skill` tool, `SkillProfile` |
 | `crates/tui` | `mot-tui` | `ratatui` + `crossterm` UI, driven only by `AgentEvent`s |
-| `crates/cli` | `mot-cli` (bin `mot`) | Config (`~/.config/mot/config.toml`), `--prompt`, `--resume`, `--profile`, TUI startup |
+| `crates/cli` | `mot` (bin `mot`) | Config (`~/.config/mot/config.toml`), `--prompt`, `--resume`, `--profile`, TUI startup |
 
 ## Dependency rules
 
 - `mot-core` depends on no other `mot-*` crate. No concrete tools, provider clients, HTTP, or terminal/UI code in it.
 - `providers`, `tools-coding`, `tools-mcp`, `skills`, `tui` depend on `mot-core` only. They never depend on each other.
-- Only `mot-cli` wires crates together.
+- Only the `mot` crate wires crates together.
 - Shared external dependencies are declared in root `[workspace.dependencies]` and referenced with `.workspace = true`. Add new ones deliberately; justify any heavy crate.
 
 ## Design rules
@@ -29,7 +29,7 @@ Goals: sub-millisecond startup, minimal time-to-first-token, clean module bounda
 - `read` prefixes lines `<line_num>:<4_char_xxhash> | <content>`. `edit` targets `start_anchor`/`end_anchor` (`line:hash`), verifies against disk before mutating, and on mismatch returns fresh hashes without writing.
 - Startup budget: no work before first paint/first request that can be lazy. No eager network, no scanning at boot beyond config and skill index frontmatter. Providers behind feature flags; avoid large transitive deps.
 - Never block the async runtime; use `tokio::process`/`tokio::fs` or `spawn_blocking`.
-- Library crates use `thiserror`; only `mot-cli` uses `anyhow`. No `unwrap`/`expect` on fallible runtime paths.
+- Library crates use `thiserror`; only the `mot` crate uses `anyhow`. No `unwrap`/`expect` on fallible runtime paths.
 - Cancellation via the token in `ToolContext`; tools must honor it.
 
 ## Workflow

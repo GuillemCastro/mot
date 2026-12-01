@@ -38,6 +38,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tempfile = "3"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream"] }
 eventsource-stream = "0.2"
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 
 [profile.release]
 opt-level = 3

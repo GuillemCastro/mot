@@ -37,9 +37,14 @@ impl AnthropicProvider {
         }
     }
 
-    /// Resolve credentials from env vars / Claude Code's credentials file.
+    /// Resolve credentials from env vars / Claude Code's credentials file, and
+    /// the API origin from `ANTHROPIC_BASE_URL` when set.
     pub fn from_env() -> Result<Self, AuthError> {
-        Ok(Self::new(Credentials::resolve()?))
+        let provider = Self::new(Credentials::resolve()?);
+        Ok(match std::env::var("ANTHROPIC_BASE_URL") {
+            Ok(url) if !url.trim().is_empty() => provider.with_base_url(url.trim()),
+            _ => provider,
+        })
     }
 
     /// Override the API origin (proxies, tests). A trailing `/` is ignored.
