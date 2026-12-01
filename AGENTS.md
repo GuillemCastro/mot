@@ -10,6 +10,7 @@ Goals: sub-millisecond startup, minimal time-to-first-token, clean module bounda
 | `crates/core` | `mot-core` | Headless agent loop, `AgentEvent` stream (`tokio::sync::mpsc`), `Provider` + `Tool` traits, `ToolRegistry`, `ToolContext`, session persistence (JSONL/SQLite under `~/.local/share/mot/`) |
 | `crates/providers` | `mot-providers` | Streaming SSE clients (Anthropic, OpenAI-compatible, Gemini), one Cargo feature each |
 | `crates/tools-coding` | `mot-tools-coding` | `read`, `edit`, `write`, `bash`, `grep`, `glob` |
+| `crates/tools-web` | `mot-tools-web` | `web_search`, `web_fetch`: thin tools that delegate to the first configured `Provider` with native web support (no third-party search APIs, no HTML scraping) |
 | `crates/tools-mcp` | `mot-tools-mcp` | MCP client (stdio, then HTTP/SSE); tools named `mcp__<server>__<tool>` |
 | `crates/skills` | `mot-skills` | `SKILL.md` loader, skill index, `use_skill` tool, `SkillProfile` |
 | `crates/tui` | `mot-tui` | `ratatui` + `crossterm` UI, driven only by `AgentEvent`s |
@@ -18,7 +19,7 @@ Goals: sub-millisecond startup, minimal time-to-first-token, clean module bounda
 ## Dependency rules
 
 - `mot-core` depends on no other `mot-*` crate. No concrete tools, provider clients, HTTP, or terminal/UI code in it.
-- `providers`, `tools-coding`, `tools-mcp`, `skills`, `tui` depend on `mot-core` only. They never depend on each other.
+- `providers`, `tools-coding`, `tools-web`, `tools-mcp`, `skills`, `tui` depend on `mot-core` only. They never depend on each other.
 - Only the `mot` crate wires crates together.
 - Shared external dependencies are declared in root `[workspace.dependencies]` and referenced with `.workspace = true`. Add new ones deliberately; justify any heavy crate.
 
@@ -31,6 +32,7 @@ Goals: sub-millisecond startup, minimal time-to-first-token, clean module bounda
 - Never block the async runtime; use `tokio::process`/`tokio::fs` or `spawn_blocking`.
 - Library crates use `thiserror`; only the `mot` crate uses `anyhow`. No `unwrap`/`expect` on fallible runtime paths.
 - Cancellation via the token in `ToolContext`; tools must honor it.
+- Web access is a provider capability (`Provider::supports_web_search`/`web_fetch`), exposed to the model only through tools in `ToolRegistry`; `AgentLoop` knows nothing about it.
 
 ## Workflow
 

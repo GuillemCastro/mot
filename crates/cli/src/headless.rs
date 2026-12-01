@@ -167,6 +167,8 @@ fn describe_call(name: &str, input: &serde_json::Value) -> String {
             s
         }),
         "bash" => text("command").map(|c| c.lines().next().unwrap_or("").to_string()),
+        "web_search" => text("query").map(str::to_string),
+        "web_fetch" => text("url").map(str::to_string),
         _ => None,
     };
     truncate(&summary.unwrap_or_else(|| input.to_string()), 100)
@@ -458,6 +460,14 @@ mod tests {
         assert_eq!(
             d("bash", json!({"command": "cargo test\nsecond"})),
             "cargo test"
+        );
+        assert_eq!(
+            d("web_search", json!({"query": "latest rust version"})),
+            "latest rust version"
+        );
+        assert_eq!(
+            d("web_fetch", json!({"url": "https://blog.rust-lang.org/"})),
+            "https://blog.rust-lang.org/"
         );
         assert_eq!(
             d("bash", json!({"command": "x".repeat(300)}))

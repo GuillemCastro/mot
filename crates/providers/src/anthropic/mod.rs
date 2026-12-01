@@ -5,6 +5,7 @@ mod models;
 mod request;
 mod sse;
 mod tool_names;
+mod web;
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -26,6 +27,8 @@ pub const CLAUDE_CODE_VERSION: &str = "2.1.2";
 const DEFAULT_MAX_TOKENS: u32 = 16_384;
 /// Safety cap on `/v1/models` pagination.
 const MAX_MODEL_PAGES: usize = 10;
+/// Web searches and fetches run server-side and can take a while.
+const WEB_TOOL_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub struct AnthropicProvider {
     credentials: Credentials,
@@ -86,34 +89,79 @@ impl AnthropicProvider {
         matches!(self.credentials, Credentials::OAuth(_))
     }
 
-    fn authorize(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    /// `extra_beta` is appended to the beta flags the credentials already imply.
+    fn authorize(
+        &self,
+        rb: reqwest::RequestBuilder,
+        extra_beta: Option<&str>,
+    ) -> reqwest::RequestBuilder {
         match &self.credentials {
-            Credentials::ApiKey(key) => rb.header("x-api-key", key),
-            Credentials::OAuth(token) => rb
-                .bearer_auth(token)
-                .header("anthropic-beta", OAUTH_BETA)
-                // Overrides the client's default user agent.
-                .header(
-                    "user-agent",
-                    format!("claude-cli/{CLAUDE_CODE_VERSION} (external, cli)"),
-                )
-                .header("x-app", "cli"),
+            Credentials::ApiKey(key) => {
+                let rb = rb.header("x-api-key", key);
+                match extra_beta {
+                    Some(beta) => rb.header("anthropic-beta", beta),
+                    None => rb,
+                }
+            }
+            Credentials::OAuth(token) => {
+                let beta = match extra_beta {
+                    Some(extra) => format!("{OAUTH_BETA},{extra}"),
+                    None => OAUTH_BETA.to_string(),
+                };
+                rb.bearer_auth(token)
+                    .header("anthropic-beta", beta)
+                    // Overrides the client's default user agent.
+                    .header(
+                        "user-agent",
+                        format!("claude-cli/{CLAUDE_CODE_VERSION} (external, cli)"),
+                    )
+                    .header("x-app", "cli")
+            }
         }
     }
 
     /// Request to `path` with the headers every call shares: API version and
-    /// credentials (including the OAuth fingerprint). `stream` and
-    /// `fetch_models` both go through here.
+    /// credentials (including the OAuth fingerprint). `stream`, `fetch_models`
+    /// and the web tools all go through here.
     fn request(
         &self,
         method: reqwest::Method,
         path: &str,
     ) -> Result<reqwest::RequestBuilder, ProviderError> {
+        self.request_with_beta(method, path, None)
+    }
+
+    fn request_with_beta(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        extra_beta: Option<&str>,
+    ) -> Result<reqwest::RequestBuilder, ProviderError> {
         let rb = self
             .client()?
             .request(method, format!("{}{}", self.base_url, path))
             .header("anthropic-version", API_VERSION);
-        Ok(self.authorize(rb))
+        Ok(self.authorize(rb, extra_beta))
+    }
+
+    /// One non-streaming Messages request; the whole response as JSON.
+    async fn messages_json(
+        &self,
+        body: &serde_json::Value,
+        extra_beta: Option<&str>,
+    ) -> Result<serde_json::Value, ProviderError> {
+        let rb = self
+            .request_with_beta(reqwest::Method::POST, "/v1/messages", extra_beta)?
+            .header("content-type", "application/json")
+            .timeout(WEB_TOOL_TIMEOUT)
+            .body(body.to_string());
+        let text = send(rb)
+            .await?
+            .text()
+            .await
+            .map_err(|e| ProviderError::Request(error_chain(&e)))?;
+        serde_json::from_str(&text)
+            .map_err(|e| ProviderError::Protocol(format!("invalid response body: {e}")))
     }
 
     /// Live `GET /v1/models`: all pages, retired models dropped, newest first.
@@ -176,6 +224,24 @@ impl Provider for AnthropicProvider {
             Ok(models) if !models.is_empty() => Ok(models),
             _ => Ok(Self::fallback_models()),
         }
+    }
+
+    fn supports_web_search(&self) -> bool {
+        true
+    }
+
+    fn supports_web_fetch(&self) -> bool {
+        true
+    }
+
+    async fn web_search(&self, model: &str, query: &str) -> Result<String, ProviderError> {
+        let body = web::search_body(model, query, self.uses_claude_code_fingerprint());
+        web::format_search(&self.messages_json(&body, None).await?)
+    }
+
+    async fn web_fetch(&self, model: &str, url: &str) -> Result<String, ProviderError> {
+        let body = web::fetch_body(model, url, self.uses_claude_code_fingerprint());
+        web::format_fetch(&self.messages_json(&body, Some(web::WEB_FETCH_BETA)).await?)
     }
 }
 
@@ -617,5 +683,164 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(models, AnthropicProvider::fallback_models());
+    }
+
+    // ---- web tools -----------------------------------------------------------
+
+    fn search_reply() -> String {
+        json!({
+            "type": "message", "role": "assistant", "stop_reason": "end_turn",
+            "content": [
+                {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {"query": "q"}},
+                {"type": "web_search_tool_result", "tool_use_id": "s1", "content": [
+                    {"type": "web_search_result", "url": "https://blog.rust-lang.org/a",
+                     "title": "Announcing Rust 1.95.0", "encrypted_content": "x"}]},
+                {"type": "text", "text": "Rust 1.95.0 is the latest stable release."}
+            ]
+        })
+        .to_string()
+    }
+
+    fn fetch_reply() -> String {
+        json!({
+            "type": "message", "role": "assistant", "stop_reason": "end_turn",
+            "content": [
+                {"type": "server_tool_use", "id": "f1", "name": "web_fetch",
+                 "input": {"url": "https://blog.rust-lang.org/a"}},
+                {"type": "web_fetch_tool_result", "tool_use_id": "f1", "content": {
+                    "type": "web_fetch_result", "url": "https://blog.rust-lang.org/a",
+                    "content": {"type": "document", "title": "Announcing Rust 1.95.0",
+                        "source": {"type": "text", "media_type": "text/plain", "data": "Release notes body"}}}},
+                {"type": "text", "text": "done"}
+            ]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn anthropic_advertises_both_web_capabilities() {
+        let p = AnthropicProvider::new(Credentials::ApiKey("k".into()));
+        assert!(p.supports_web_search() && p.supports_web_fetch());
+    }
+
+    #[tokio::test]
+    async fn web_search_is_one_request_with_the_server_tool_and_returns_markdown() {
+        let (base, server) = serve_once("200 OK", "application/json", search_reply()).await;
+        let out = provider(Credentials::ApiKey("sk-ant-api03-k".into()), &base)
+            .web_search("claude-test", "latest stable rust")
+            .await
+            .unwrap();
+
+        let got = server.await.unwrap();
+        assert_eq!(
+            (got.method.as_str(), got.path.as_str()),
+            ("POST", "/v1/messages")
+        );
+        assert_eq!(got.header("x-api-key"), Some("sk-ant-api03-k"));
+        assert_eq!(
+            got.header("anthropic-beta"),
+            None,
+            "web search needs no beta flag"
+        );
+        assert_eq!(got.body["model"], "claude-test");
+        assert_eq!(
+            got.body["tools"],
+            json!([{"type": "web_search_20250305", "name": "web_search", "max_uses": 5}])
+        );
+        assert_eq!(
+            got.body["messages"],
+            json!([{"role": "user", "content": "latest stable rust"}])
+        );
+        assert!(got.body.get("stream").is_none());
+        assert_eq!(
+            out,
+            "Rust 1.95.0 is the latest stable release.\n\n## Sources\n\
+             1. [Announcing Rust 1.95.0](https://blog.rust-lang.org/a)"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_search_with_oauth_reuses_the_claude_code_fingerprint() {
+        let (base, server) = serve_once("200 OK", "application/json", search_reply()).await;
+        provider(Credentials::OAuth("sk-ant-oat01-tok".into()), &base)
+            .web_search("m", "q")
+            .await
+            .unwrap();
+
+        let got = server.await.unwrap();
+        assert_eq!(got.header("authorization"), Some("Bearer sk-ant-oat01-tok"));
+        assert_eq!(
+            got.header("anthropic-beta"),
+            Some("claude-code-20250219,oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14")
+        );
+        assert_eq!(got.header("x-app"), Some("cli"));
+        assert_eq!(got.header("x-api-key"), None);
+        assert_eq!(got.body["system"][0]["text"], request::CLAUDE_CODE_IDENTITY);
+        // The server tool name is fixed by the API, never PascalCased.
+        assert_eq!(got.body["tools"][0]["name"], "web_search");
+    }
+
+    #[tokio::test]
+    async fn web_fetch_sends_the_beta_header_and_returns_title_url_and_content() {
+        let (base, server) = serve_once("200 OK", "application/json", fetch_reply()).await;
+        let out = provider(Credentials::ApiKey("k".into()), &base)
+            .web_fetch("claude-test", "https://blog.rust-lang.org/a")
+            .await
+            .unwrap();
+
+        let got = server.await.unwrap();
+        assert_eq!(got.header("x-api-key"), Some("k"));
+        assert_eq!(got.header("anthropic-beta"), Some("web-fetch-2025-09-10"));
+        assert_eq!(
+            got.body["tools"],
+            json!([{"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 3}])
+        );
+        assert_eq!(
+            got.body["messages"],
+            json!([{"role": "user", "content": "https://blog.rust-lang.org/a"}])
+        );
+        assert_eq!(
+            out,
+            "# Announcing Rust 1.95.0\nURL: https://blog.rust-lang.org/a\n\nRelease notes body"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_fetch_with_oauth_appends_the_beta_to_the_fingerprint_list() {
+        let (base, server) = serve_once("200 OK", "application/json", fetch_reply()).await;
+        provider(Credentials::OAuth("sk-ant-oat01-tok".into()), &base)
+            .web_fetch("m", "https://x.dev")
+            .await
+            .unwrap();
+
+        let got = server.await.unwrap();
+        assert_eq!(
+            got.header("anthropic-beta"),
+            Some(
+                "claude-code-20250219,oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14,\
+                 web-fetch-2025-09-10"
+            )
+        );
+        assert_eq!(got.header("authorization"), Some("Bearer sk-ant-oat01-tok"));
+        assert_eq!(got.body["tools"][0]["name"], "web_fetch");
+        assert_eq!(got.body["system"][0]["text"], request::CLAUDE_CODE_IDENTITY);
+    }
+
+    #[tokio::test]
+    async fn web_tool_http_errors_surface_as_api_errors() {
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"web search is not enabled"}}"#;
+        let (base, _s) = serve_once("400 Bad Request", "application/json", body.into()).await;
+        match provider(Credentials::ApiKey("k".into()), &base)
+            .web_search("m", "q")
+            .await
+        {
+            Err(ProviderError::Api {
+                status: 400,
+                message,
+            }) => {
+                assert_eq!(message, "invalid_request_error: web search is not enabled");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

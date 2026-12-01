@@ -1,0 +1,15 @@
+[package]
+name = "mot-tools-web"
+description = "web_search and web_fetch tools that delegate to providers with native web capabilities"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mot-core.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true

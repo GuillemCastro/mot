@@ -6,11 +6,44 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+/// Settings for `web_search` / `web_fetch`.
+///
+/// ```toml
+/// [web]
+/// model = "claude-haiku-5-5"        # model for the active provider (default: the session model)
+///
+/// [[web.providers]]                 # extra providers, tried after the active one
+/// kind = "anthropic"
+/// model = "claude-sonnet-5-5"
+/// api_key_env = "MY_ANTHROPIC_KEY"  # optional; default: usual credential lookup
+/// base_url = "https://..."          # optional
+/// ```
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    pub model: Option<String>,
+    #[serde(default)]
+    pub providers: Vec<WebProviderConfig>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebProviderConfig {
+    /// Provider implementation; only `anthropic` exists today.
+    pub kind: String,
+    pub model: String,
+    /// Environment variable holding this provider's API key or OAuth token.
+    pub api_key_env: Option<String>,
+    pub base_url: Option<String>,
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub model: Option<String>,
     pub max_turns: Option<u32>,
+    #[serde(default)]
+    pub web: WebConfig,
 }
 
 impl Config {
@@ -55,9 +88,66 @@ mod tests {
             c,
             Config {
                 model: Some("claude-opus-4-1".into()),
-                max_turns: Some(7)
+                max_turns: Some(7),
+                ..Config::default()
             }
         );
+    }
+
+    #[test]
+    fn web_section_parses_model_override_and_extra_providers() {
+        let c: Config = toml::from_str(
+            r#"
+            [web]
+            model = "claude-haiku-5-5"
+
+            [[web.providers]]
+            kind = "anthropic"
+            model = "claude-sonnet-5-5"
+            api_key_env = "ANTHROPIC_API_KEY_WORK"
+            base_url = "https://proxy.example.com"
+
+            [[web.providers]]
+            kind = "anthropic"
+            model = "claude-opus-5-5"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.web.model.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(
+            c.web.providers,
+            [
+                WebProviderConfig {
+                    kind: "anthropic".into(),
+                    model: "claude-sonnet-5-5".into(),
+                    api_key_env: Some("ANTHROPIC_API_KEY_WORK".into()),
+                    base_url: Some("https://proxy.example.com".into()),
+                },
+                WebProviderConfig {
+                    kind: "anthropic".into(),
+                    model: "claude-opus-5-5".into(),
+                    api_key_env: None,
+                    base_url: None,
+                },
+            ]
+        );
+        // No [web] section at all is fine.
+        assert_eq!(
+            toml::from_str::<Config>("").unwrap().web,
+            WebConfig::default()
+        );
+    }
+
+    #[test]
+    fn web_provider_entries_need_kind_and_model_and_reject_typos() {
+        for bad in [
+            "[[web.providers]]\nmodel = \"m\"",
+            "[[web.providers]]\nkind = \"anthropic\"",
+            "[web]\nmodle = \"m\"",
+            "[[web.providers]]\nkind = \"anthropic\"\nmodel = \"m\"\nkey = \"x\"",
+        ] {
+            assert!(toml::from_str::<Config>(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -4,6 +4,7 @@ mod config;
 mod headless;
 mod interactive;
 mod models;
+mod tools;
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -13,9 +14,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Parser, Subcommand};
-use mot_core::{CancellationToken, SessionStore, ToolRegistry};
+use mot_core::{CancellationToken, SessionStore};
 use mot_providers::anthropic::AnthropicProvider;
-use mot_tools_coding::register_coding_tools;
 
 use config::Config;
 use headless::{Options, Status};
@@ -99,17 +99,17 @@ fn headless_mode(
     model: Option<String>,
     max_turns: Option<u32>,
 ) -> Result<ExitCode> {
-    let config = Config::load()?;
+    let mut config = Config::load()?;
+    let web = std::mem::take(&mut config.web);
     let (model, max_turns) = resolve(model, max_turns, config)?;
-    let provider = AnthropicProvider::from_env()?;
-    let mut registry = ToolRegistry::new();
-    register_coding_tools(&mut registry);
+    let provider = Arc::new(AnthropicProvider::from_env()?);
+    let registry = tools::build_registry(provider.clone(), &model, &web)?;
     let cwd = std::env::current_dir().context("cannot determine working directory")?;
     let status = runtime()?.block_on(async {
         let cancel = CancellationToken::new();
         spawn_ctrl_c_handler(cancel.clone());
         headless::run(
-            Arc::new(provider),
+            provider,
             Options {
                 prompt,
                 model,
@@ -138,11 +138,11 @@ fn interactive_mode(
              use `mot --prompt \"...\"` for non-interactive runs"
         );
     }
-    let config = Config::load()?;
+    let mut config = Config::load()?;
+    let web = std::mem::take(&mut config.web);
     let (model, max_turns) = resolve(model, max_turns, config)?;
-    let provider = AnthropicProvider::from_env()?;
-    let mut registry = ToolRegistry::new();
-    register_coding_tools(&mut registry);
+    let provider = Arc::new(AnthropicProvider::from_env()?);
+    let registry = tools::build_registry(provider.clone(), &model, &web)?;
     let cwd = std::env::current_dir().context("cannot determine working directory")?;
     let store = SessionStore::default_location().context("cannot locate the session directory")?;
 
@@ -153,7 +153,7 @@ fn interactive_mode(
         .build()
         .context("cannot start async runtime")?;
     let outcome = runtime.block_on(interactive::run(
-        Arc::new(provider),
+        provider,
         interactive::Options {
             model,
             max_turns,
@@ -181,7 +181,8 @@ fn system_prompt(cwd: &std::path::Path) -> String {
     format!(
         "You are mot, a fast terminal coding agent. Working directory: {}.\n\
          Use the tools instead of guessing: grep and glob to find code, read to view files, \
-         edit and write to change them, bash to run commands. `read` and `grep` print \
+         edit and write to change them, bash to run commands, web_search and web_fetch for \
+         current information online. `read` and `grep` print \
          `line:hash` anchors; pass them to `edit` as start_anchor/end_anchor. Be concise.",
         cwd.display()
     )
@@ -298,6 +299,7 @@ mod tests {
         let cfg = || Config {
             model: Some("from-config".into()),
             max_turns: Some(9),
+            ..Config::default()
         };
         assert_eq!(
             resolve(Some("from-cli".into()), Some(2), cfg()).unwrap(),
@@ -316,8 +318,8 @@ mod tests {
     #[test]
     fn zero_max_turns_in_config_is_rejected() {
         let cfg = Config {
-            model: None,
             max_turns: Some(0),
+            ..Config::default()
         };
         assert!(resolve(None, None, cfg).is_err());
     }

@@ -47,12 +47,28 @@ mod tests {
 
     #[test]
     fn other_names_pass_through_unchanged() {
-        for n in ["mcp__fs__read", "use_skill", "Task", "READ", ""] {
+        for n in [
+            "mcp__fs__read",
+            "use_skill",
+            "Task",
+            "READ",
+            "web_search",
+            "web_fetch",
+            "",
+        ] {
             assert_eq!(to_wire(n), n);
         }
         // Only exact PascalCase built-ins are mapped back; a lowercase name
         // coming from the server is already ours.
         assert_eq!(from_wire("read"), "read");
         assert_eq!(from_wire("mcp__fs__Read"), "mcp__fs__Read");
+    }
+
+    #[test]
+    fn web_tool_names_are_never_remapped_in_either_direction() {
+        for n in ["web_search", "web_fetch"] {
+            assert_eq!(to_wire(n), n);
+            assert_eq!(from_wire(n), n);
+        }
     }
 }

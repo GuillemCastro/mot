@@ -5,6 +5,7 @@ members = [
     "crates/providers",
     "crates/tools-coding",
     "crates/tools-mcp",
+    "crates/tools-web",
     "crates/skills",
     "crates/tui",
     "crates/cli",
@@ -22,6 +23,7 @@ rust-version = "1.88"
 mot-core = { path = "crates/core" }
 mot-providers = { path = "crates/providers", default-features = false }
 mot-tools-coding = { path = "crates/tools-coding" }
+mot-tools-web = { path = "crates/tools-web" }
 mot-tui = { path = "crates/tui" }
 
 # Shared external crates

@@ -77,6 +77,8 @@ pub enum ProviderError {
     Stream(String),
     #[error("protocol violation: {0}")]
     Protocol(String),
+    #[error("not supported: {0}")]
+    Unsupported(String),
 }
 
 /// Borrowed view of everything a provider needs for one request. Providers must
@@ -118,5 +120,63 @@ pub trait Provider: Send + Sync {
     /// discover should fall back to a built-in list rather than error.
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         Ok(Vec::new())
+    }
+
+    /// Whether `web_search` works on this provider (server-side search).
+    fn supports_web_search(&self) -> bool {
+        false
+    }
+
+    /// Whether `web_fetch` works on this provider (server-side page fetch).
+    fn supports_web_fetch(&self) -> bool {
+        false
+    }
+
+    /// Answer `query` from a live web search using `model`, as Markdown with
+    /// a source list. Only meaningful when `supports_web_search()`.
+    async fn web_search(&self, _model: &str, _query: &str) -> Result<String, ProviderError> {
+        Err(ProviderError::Unsupported(format!(
+            "{} does not support web search",
+            self.name()
+        )))
+    }
+
+    /// Fetch `url` and return its extracted content with title/URL metadata.
+    /// Only meaningful when `supports_web_fetch()`.
+    async fn web_fetch(&self, _model: &str, _url: &str) -> Result<String, ProviderError> {
+        Err(ProviderError::Unsupported(format!(
+            "{} does not support web fetch",
+            self.name()
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Bare;
+
+    #[async_trait]
+    impl Provider for Bare {
+        fn name(&self) -> &str {
+            "bare"
+        }
+        async fn stream(&self, _: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
+            Err(ProviderError::Request("unused".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn providers_have_no_web_capability_unless_they_opt_in() {
+        let p = Bare;
+        assert!(!p.supports_web_search() && !p.supports_web_fetch());
+        for err in [
+            p.web_search("m", "q").await.unwrap_err(),
+            p.web_fetch("m", "https://x").await.unwrap_err(),
+        ] {
+            assert!(matches!(err, ProviderError::Unsupported(_)));
+            assert!(err.to_string().contains("bare"), "{err}");
+        }
     }
 }

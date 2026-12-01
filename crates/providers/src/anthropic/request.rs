@@ -497,4 +497,27 @@ mod tests {
         assert_eq!(b["tools"][1]["name"], "bash");
         assert_eq!(b["messages"][1]["content"][0]["name"], "read");
     }
+
+    #[test]
+    fn web_tools_keep_their_names_under_oauth_in_definitions_and_history() {
+        let tools = ["web_search", "web_fetch", "read"].map(spec);
+        let msgs = [
+            Message::user("go"),
+            Message::assistant(vec![ContentBlock::ToolUse {
+                id: "w".into(),
+                name: "web_search".into(),
+                input: json!({"query": "rust"}),
+            }]),
+        ];
+        let b = oauth_body(req(&msgs, &tools));
+        let names: Vec<&str> = b["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        // Only the coding tools are PascalCased; the web tools are untouched.
+        assert_eq!(names, ["web_search", "web_fetch", "Read"]);
+        assert_eq!(b["messages"][1]["content"][0]["name"], "web_search");
+    }
 }
