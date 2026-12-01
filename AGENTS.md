@@ -38,3 +38,8 @@ Goals: sub-millisecond startup, minimal time-to-first-token, clean module bounda
 - `cargo fmt --all` and `cargo clippy --workspace --all-targets` clean before commit.
 - Tests: deterministic, isolated, no network. Test behavior, not wiring.
 - Secrets live in env vars or `.env` (git-ignored); never commit them.
+
+## Commits & PRs
+
+- Commit messages and PR titles follow [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): summary`, e.g. `feat(providers): add Gemini streaming`. Types: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `build`, `ci`, `chore`. Scope is the crate (`core`, `providers`, `tools-coding`, `tools-mcp`, `skills`, `tui`, `cli`) and may be omitted for workspace-wide changes. Mark breaking changes with `!` and a `BREAKING CHANGE:` footer.
+- PRs are always squash-merged into `main`, so the PR title becomes the commit message on `main`: it must be a valid Conventional Commit, and the PR description becomes the commit body.
