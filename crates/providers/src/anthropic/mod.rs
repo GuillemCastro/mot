@@ -1,6 +1,7 @@
 //! Anthropic Messages API (`/v1/messages`, SSE streaming).
 
 mod auth;
+mod models;
 mod request;
 mod sse;
 mod tool_names;
@@ -9,7 +10,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mot_core::{ChatRequest, ChunkStream, Provider, ProviderError};
+use mot_core::{ChatRequest, ChunkStream, ModelInfo, Provider, ProviderError};
 use serde::Deserialize;
 
 pub use auth::{AuthError, Credentials};
@@ -23,6 +24,8 @@ const OAUTH_BETA: &str =
 pub const CLAUDE_CODE_VERSION: &str = "2.1.2";
 /// `max_tokens` is mandatory on this API; used when the request leaves it unset.
 const DEFAULT_MAX_TOKENS: u32 = 16_384;
+/// Safety cap on `/v1/models` pagination.
+const MAX_MODEL_PAGES: usize = 10;
 
 pub struct AnthropicProvider {
     credentials: Credentials,
@@ -97,12 +100,59 @@ impl AnthropicProvider {
                 .header("x-app", "cli"),
         }
     }
+
+    /// Request to `path` with the headers every call shares: API version and
+    /// credentials (including the OAuth fingerprint). `stream` and
+    /// `fetch_models` both go through here.
+    fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+    ) -> Result<reqwest::RequestBuilder, ProviderError> {
+        let rb = self
+            .client()?
+            .request(method, format!("{}{}", self.base_url, path))
+            .header("anthropic-version", API_VERSION);
+        Ok(self.authorize(rb))
+    }
+
+    /// Live `GET /v1/models`: all pages, retired models dropped, newest first.
+    pub async fn fetch_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        let mut models = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..MAX_MODEL_PAGES {
+            let path = match &after {
+                Some(id) => format!("/v1/models?limit=1000&after_id={id}"),
+                None => "/v1/models?limit=1000".to_string(),
+            };
+            let rb = self
+                .request(reqwest::Method::GET, &path)?
+                .timeout(Duration::from_secs(10));
+            let text = send(rb)
+                .await?
+                .text()
+                .await
+                .map_err(|e| ProviderError::Request(error_chain(&e)))?;
+            let page = models::parse_page(&text)?;
+            models.extend(page.models);
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        Ok(models)
+    }
+
+    /// Curated models used when live discovery is unavailable.
+    pub fn fallback_models() -> Vec<ModelInfo> {
+        models::fallback_models()
+    }
 }
 
 #[async_trait]
 impl Provider for AnthropicProvider {
     fn name(&self) -> &str {
-        "anthropic"
+        models::PROVIDER
     }
 
     async fn stream(&self, request: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
@@ -110,28 +160,40 @@ impl Provider for AnthropicProvider {
         let body = request::build_body(&request, self.default_max_tokens, claude_code)
             .map_err(|e| ProviderError::Request(format!("cannot encode request: {e}")))?;
         let rb = self
-            .client()?
-            .post(format!("{}/v1/messages", self.base_url))
-            .header("anthropic-version", API_VERSION)
+            .request(reqwest::Method::POST, "/v1/messages")?
             .header("content-type", "application/json")
             .header("accept", "text/event-stream")
             .body(body);
-        let response = self
-            .authorize(rb)
-            .send()
-            .await
-            .map_err(|e| ProviderError::Request(error_chain(&e)))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
-            return Err(ProviderError::Api {
-                status: status.as_u16(),
-                message: api_error_message(&text),
-            });
-        }
+        let response = send(rb).await?;
         Ok(sse::chunk_stream(response.bytes_stream(), claude_code))
     }
+
+    /// Live listing, or the built-in list if the endpoint is unreachable,
+    /// rejected (e.g. token scope) or returns nothing usable. Use
+    /// [`AnthropicProvider::fetch_models`] to see the failure instead.
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        match self.fetch_models().await {
+            Ok(models) if !models.is_empty() => Ok(models),
+            _ => Ok(Self::fallback_models()),
+        }
+    }
+}
+
+/// Send an already-authorized request; non-2xx becomes `ProviderError::Api`.
+async fn send(rb: reqwest::RequestBuilder) -> Result<reqwest::Response, ProviderError> {
+    let response = rb
+        .send()
+        .await
+        .map_err(|e| ProviderError::Request(error_chain(&e)))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let text = response.text().await.unwrap_or_default();
+    Err(ProviderError::Api {
+        status: status.as_u16(),
+        message: api_error_message(&text),
+    })
 }
 
 /// `reqwest` hides the root cause behind a generic message; walk the chain.
@@ -176,9 +238,11 @@ mod tests {
     use tokio::net::TcpListener;
 
     struct Captured {
+        method: String,
         /// Lower-cased header names.
         headers: Vec<(String, String)>,
         path: String,
+        /// `Null` for body-less requests.
         body: Value,
     }
 
@@ -191,65 +255,86 @@ mod tests {
         }
     }
 
-    /// One-shot HTTP/1.1 server: captures the request, replies with `status` and `body`.
+    type Reply = (&'static str, &'static str, String);
+
+    /// Accept one connection, capture the request, send `reply`.
+    async fn serve_conn(listener: &TcpListener, reply: Reply) -> Captured {
+        let (status, content_type, body) = reply;
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let (head_end, content_len) = loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "client closed early");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map(|v| v.trim().parse::<usize>().unwrap())
+                    .unwrap_or(0);
+                break (pos + 4, len);
+            }
+        };
+        while buf.len() < head_end + content_len {
+            let n = sock.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "client closed early");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let mut lines = head.lines();
+        let mut request_line = lines.next().unwrap().split_whitespace();
+        let method = request_line.next().unwrap().to_string();
+        let path = request_line.next().unwrap().to_string();
+        let headers = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+            .collect();
+        let req_body = if content_len == 0 {
+            Value::Null
+        } else {
+            serde_json::from_slice(&buf[head_end..head_end + content_len]).unwrap()
+        };
+
+        let resp = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+        sock.shutdown().await.ok();
+        Captured {
+            method,
+            headers,
+            path,
+            body: req_body,
+        }
+    }
+
+    /// Local HTTP/1.1 server answering one connection per entry of `replies`,
+    /// in order, and returning what it captured.
+    async fn serve_seq(replies: Vec<Reply>) -> (String, tokio::task::JoinHandle<Vec<Captured>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for reply in replies {
+                captured.push(serve_conn(&listener, reply).await);
+            }
+            captured
+        });
+        (base, handle)
+    }
+
+    /// One-shot variant of `serve_seq`.
     async fn serve_once(
         status: &'static str,
         content_type: &'static str,
         body: String,
     ) -> (String, tokio::task::JoinHandle<Captured>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let handle = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let (head_end, content_len) = loop {
-                let n = sock.read(&mut tmp).await.unwrap();
-                assert!(n > 0, "client closed early");
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
-                    let len = head
-                        .lines()
-                        .find_map(|l| l.strip_prefix("content-length:"))
-                        .map(|v| v.trim().parse::<usize>().unwrap())
-                        .unwrap_or(0);
-                    break (pos + 4, len);
-                }
-            };
-            while buf.len() < head_end + content_len {
-                let n = sock.read(&mut tmp).await.unwrap();
-                assert!(n > 0, "client closed early");
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
-            let mut lines = head.lines();
-            let path = lines
-                .next()
-                .unwrap()
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .to_string();
-            let headers = lines
-                .filter_map(|l| l.split_once(':'))
-                .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
-                .collect();
-            let req_body = serde_json::from_slice(&buf[head_end..head_end + content_len]).unwrap();
-
-            let resp = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-            sock.shutdown().await.ok();
-            Captured {
-                headers,
-                path,
-                body: req_body,
-            }
-        });
-        (base, handle)
+        let (base, all) = serve_seq(vec![(status, content_type, body)]).await;
+        let first = tokio::spawn(async move { all.await.unwrap().remove(0) });
+        (base, first)
     }
 
     const OK_SSE: &str = concat!(
@@ -396,5 +481,141 @@ mod tests {
             call(Credentials::ApiKey("k".into()), &base).await,
             Err(ProviderError::Request(_))
         ));
+    }
+
+    const MODELS_JSON: &str = r#"{"data":[
+        {"type":"model","id":"claude-new","display_name":"Claude New","max_input_tokens":1000000,"max_tokens":128000,"lifecycle":"active"},
+        {"type":"model","id":"claude-gone","display_name":"Claude Gone","max_input_tokens":100000,"max_tokens":4096,"lifecycle":"retired"}
+    ],"has_more":false,"last_id":"claude-gone"}"#;
+
+    fn provider(creds: Credentials, base: &str) -> AnthropicProvider {
+        AnthropicProvider::new(creds).with_base_url(base)
+    }
+
+    async fn dead_base() -> String {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    }
+
+    fn ids(models: &[ModelInfo]) -> Vec<&str> {
+        models.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn list_models_with_api_key_hits_v1_models_and_drops_retired() {
+        let (base, server) = serve_once("200 OK", "application/json", MODELS_JSON.into()).await;
+        let models = provider(Credentials::ApiKey("sk-ant-api03-k".into()), &base)
+            .list_models()
+            .await
+            .unwrap();
+
+        let got = server.await.unwrap();
+        assert_eq!(
+            (got.method.as_str(), got.path.as_str()),
+            ("GET", "/v1/models?limit=1000")
+        );
+        assert_eq!(got.header("x-api-key"), Some("sk-ant-api03-k"));
+        assert_eq!(got.header("anthropic-version"), Some("2023-06-01"));
+        assert_eq!(got.header("x-app"), None);
+
+        assert_eq!(ids(&models), ["claude-new"]);
+        assert_eq!(
+            models[0],
+            ModelInfo {
+                id: "claude-new".into(),
+                display_name: "Claude New".into(),
+                provider: "anthropic".into(),
+                context_window: Some(1_000_000),
+                max_output_tokens: Some(128_000),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn list_models_with_oauth_sends_the_same_fingerprint_as_stream() {
+        let (base, server) = serve_once("200 OK", "application/json", MODELS_JSON.into()).await;
+        provider(Credentials::OAuth("sk-ant-oat01-tok".into()), &base)
+            .fetch_models()
+            .await
+            .unwrap();
+
+        let got = server.await.unwrap();
+        assert_eq!(got.header("authorization"), Some("Bearer sk-ant-oat01-tok"));
+        assert_eq!(
+            got.header("anthropic-beta"),
+            Some("claude-code-20250219,oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14")
+        );
+        assert_eq!(
+            got.header("user-agent"),
+            Some(format!("claude-cli/{CLAUDE_CODE_VERSION} (external, cli)").as_str())
+        );
+        assert_eq!(got.header("x-app"), Some("cli"));
+        assert_eq!(got.header("anthropic-version"), Some("2023-06-01"));
+        assert_eq!(got.header("x-api-key"), None);
+    }
+
+    #[tokio::test]
+    async fn list_models_follows_pagination() {
+        let page1 = r#"{"data":[{"type":"model","id":"m1","display_name":"M1"}],"has_more":true,"last_id":"m1"}"#;
+        let page2 = r#"{"data":[{"type":"model","id":"m2","display_name":"M2"}],"has_more":false,"last_id":"m2"}"#;
+        let (base, server) = serve_seq(vec![
+            ("200 OK", "application/json", page1.into()),
+            ("200 OK", "application/json", page2.into()),
+        ])
+        .await;
+        let models = provider(Credentials::ApiKey("k".into()), &base)
+            .fetch_models()
+            .await
+            .unwrap();
+
+        assert_eq!(ids(&models), ["m1", "m2"]);
+        let reqs = server.await.unwrap();
+        assert_eq!(reqs[0].path, "/v1/models?limit=1000");
+        assert_eq!(reqs[1].path, "/v1/models?limit=1000&after_id=m1");
+    }
+
+    #[tokio::test]
+    async fn rejected_listing_falls_back_to_the_builtin_models() {
+        let denied = r#"{"type":"error","error":{"type":"permission_error","message":"scope"}}"#;
+        let (base, _s) = serve_once("403 Forbidden", "application/json", denied.into()).await;
+        let p = provider(Credentials::OAuth("sk-ant-oat01-tok".into()), &base);
+        match p.fetch_models().await {
+            Err(ProviderError::Api { status: 403, .. }) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let (base, _s) = serve_once("403 Forbidden", "application/json", denied.into()).await;
+        let models = provider(Credentials::OAuth("sk-ant-oat01-tok".into()), &base)
+            .list_models()
+            .await
+            .unwrap();
+        assert_eq!(models, AnthropicProvider::fallback_models());
+        assert!(!models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreachable_endpoint_falls_back_to_the_builtin_models() {
+        let base = dead_base().await;
+        let p = provider(Credentials::ApiKey("k".into()), &base);
+        assert!(matches!(
+            p.fetch_models().await,
+            Err(ProviderError::Request(_))
+        ));
+        assert_eq!(
+            p.list_models().await.unwrap(),
+            AnthropicProvider::fallback_models()
+        );
+    }
+
+    #[tokio::test]
+    async fn listing_with_only_retired_models_falls_back_too() {
+        let only_retired =
+            r#"{"data":[{"type":"model","id":"x","lifecycle":"retired"}],"has_more":false}"#;
+        let (base, _s) = serve_once("200 OK", "application/json", only_retired.into()).await;
+        let models = provider(Credentials::ApiKey("k".into()), &base)
+            .list_models()
+            .await
+            .unwrap();
+        assert_eq!(models, AnthropicProvider::fallback_models());
     }
 }

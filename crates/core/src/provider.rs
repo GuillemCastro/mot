@@ -92,10 +92,31 @@ pub struct ChatRequest<'a> {
 
 pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<StreamChunk, ProviderError>> + Send>>;
 
+/// A model a provider can serve.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    /// Identifier to pass as `ChatRequest::model`.
+    pub id: String,
+    pub display_name: String,
+    /// Name of the provider serving it (`Provider::name`).
+    pub provider: String,
+    /// Maximum input size in tokens, if known.
+    pub context_window: Option<u32>,
+    /// Maximum output size in tokens, if known.
+    pub max_output_tokens: Option<u32>,
+}
+
 #[async_trait]
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
 
     /// Start a streaming completion. Dropping the stream aborts the request.
     async fn stream(&self, request: ChatRequest<'_>) -> Result<ChunkStream, ProviderError>;
+
+    /// Models this provider can serve, preferred first. Providers without a
+    /// discovery mechanism return an empty list; providers that can fail to
+    /// discover should fall back to a built-in list rather than error.
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        Ok(Vec::new())
+    }
 }

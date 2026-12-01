@@ -15,7 +15,7 @@ pub use agent::{AgentConfig, AgentError, AgentLoop, RunSummary};
 pub use event::{AgentEvent, EventSender};
 pub use message::{ContentBlock, Message, Role};
 pub use provider::{
-    ChatRequest, ChunkStream, Provider, ProviderError, StopReason, StreamChunk, Usage,
+    ChatRequest, ChunkStream, ModelInfo, Provider, ProviderError, StopReason, StreamChunk, Usage,
 };
 pub use registry::ToolRegistry;
 pub use session::{Session, SessionError, SessionHeader, SessionStore, SessionWriter};

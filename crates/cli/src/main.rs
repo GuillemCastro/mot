@@ -2,13 +2,14 @@
 
 mod config;
 mod headless;
+mod models;
 
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
 use clap::builder::NonEmptyStringValueParser;
+use clap::{Parser, Subcommand};
 use mot_core::CancellationToken;
 use mot_providers::anthropic::AnthropicProvider;
 
@@ -20,11 +21,14 @@ const DEFAULT_MAX_TURNS: u32 = 50;
 
 /// mot: a fast, lightweight AI agent harness.
 #[derive(Parser)]
-#[command(name = "mot", version)]
+#[command(name = "mot", version, subcommand_negates_reqs = true)]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Run this prompt non-interactively and stream the reply to stdout
     #[arg(short, long, required = true, value_parser = NonEmptyStringValueParser::new())]
-    prompt: String,
+    prompt: Option<String>,
 
     /// Model to use [default: claude-sonnet-5-5]
     #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
@@ -33,6 +37,12 @@ struct Cli {
     /// Maximum model requests per run [default: 50]
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     max_turns: Option<u32>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List the models available from configured providers
+    Models,
 }
 
 fn main() -> ExitCode {
@@ -47,36 +57,58 @@ fn main() -> ExitCode {
 
 fn real_main() -> Result<ExitCode> {
     let cli = Cli::parse();
-    let config = Config::load()?;
-    let (model, max_turns) = resolve(cli.model, cli.max_turns, config)?;
-    let provider = AnthropicProvider::from_env()?;
+    match cli.command {
+        Some(Command::Models) => {
+            let provider = AnthropicProvider::from_env()?;
+            let status = runtime()?.block_on(models::run(
+                &provider,
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            ));
+            Ok(exit_code(status))
+        }
+        None => {
+            let Some(prompt) = cli.prompt else {
+                bail!("--prompt is required");
+            };
+            let config = Config::load()?;
+            let (model, max_turns) = resolve(cli.model, cli.max_turns, config)?;
+            let provider = AnthropicProvider::from_env()?;
+            let status = runtime()?.block_on(async {
+                let cancel = CancellationToken::new();
+                spawn_ctrl_c_handler(cancel.clone());
+                headless::run(
+                    Arc::new(provider),
+                    Options {
+                        prompt,
+                        model,
+                        max_turns,
+                    },
+                    cancel,
+                    std::io::stdout(),
+                    std::io::stderr(),
+                )
+                .await
+            });
+            Ok(exit_code(status))
+        }
+    }
+}
 
-    // Single-threaded runtime: no worker threads to spawn at startup.
-    let runtime = tokio::runtime::Builder::new_current_thread()
+/// Single-threaded runtime: no worker threads to spawn at startup.
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .context("cannot start async runtime")?;
-    let status = runtime.block_on(async {
-        let cancel = CancellationToken::new();
-        spawn_ctrl_c_handler(cancel.clone());
-        headless::run(
-            Arc::new(provider),
-            Options {
-                prompt: cli.prompt,
-                model,
-                max_turns,
-            },
-            cancel,
-            std::io::stdout(),
-            std::io::stderr(),
-        )
-        .await
-    });
-    Ok(match status {
+        .context("cannot start async runtime")
+}
+
+fn exit_code(status: Status) -> ExitCode {
+    match status {
         Status::Ok => ExitCode::SUCCESS,
         Status::Cancelled => ExitCode::from(130),
         Status::Failed => ExitCode::FAILURE,
-    })
+    }
 }
 
 /// First Ctrl+C cancels the run gracefully; a second one exits immediately.
@@ -124,7 +156,8 @@ mod tests {
     fn flags_parse() {
         let cli =
             Cli::try_parse_from(["mot", "-p", "hi", "--model", "m1", "--max-turns", "3"]).unwrap();
-        assert_eq!(cli.prompt, "hi");
+        assert_eq!(cli.prompt.as_deref(), Some("hi"));
+        assert!(cli.command.is_none());
         assert_eq!(cli.model.as_deref(), Some("m1"));
         assert_eq!(cli.max_turns, Some(3));
     }
@@ -132,8 +165,16 @@ mod tests {
     #[test]
     fn prompt_is_required_and_zero_turns_or_empty_prompt_rejected() {
         assert!(Cli::try_parse_from(["mot"]).is_err());
+        assert!(Cli::try_parse_from(["mot", "--model", "m"]).is_err());
         assert!(Cli::try_parse_from(["mot", "-p", ""]).is_err());
         assert!(Cli::try_parse_from(["mot", "-p", "x", "--max-turns", "0"]).is_err());
+    }
+
+    #[test]
+    fn models_subcommand_needs_no_prompt() {
+        let cli = Cli::try_parse_from(["mot", "models"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Models)));
+        assert!(cli.prompt.is_none());
     }
 
     #[test]
