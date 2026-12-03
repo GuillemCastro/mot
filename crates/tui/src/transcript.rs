@@ -234,7 +234,7 @@ fn entry_lines(entry: &Entry, width: usize, frame: usize, streaming: bool) -> Ve
         }
         Kind::Thinking(text) => {
             let words = text.split_whitespace().count();
-            let lead = if streaming { spinner(frame) } else { "▸" };
+            let lead = if streaming { spinner(frame) } else { "✻" };
             let style = dim().add_modifier(Modifier::ITALIC);
             vec![Line::from(Span::styled(
                 format!("{lead} thinking ({words} words)"),
@@ -323,49 +323,90 @@ fn output_meta(output: &str) -> String {
     }
 }
 
-/// Indented preview rows of `output`: at most `max` rows, then a dim
-/// `… +K more lines` for the source lines that did not fit.
-fn preview(
-    out: &mut Vec<Line<'static>>,
-    output: &str,
-    width: usize,
-    max: usize,
-    style_for: &dyn Fn(&str) -> Style,
-) {
+/// Tool output in a rounded box, indented under the tool header so it reads
+/// as part of the call rather than the conversation. At most `max` content
+/// rows, then a dim `… +K more lines` for the source lines that did not fit.
+fn boxed(out: &mut Vec<Line<'static>>, source: &[(String, Style)], width: usize, max: usize) {
+    if source.is_empty() {
+        return;
+    }
     let indent = "  ";
-    let avail = width.saturating_sub(indent.len()).max(1);
-    let total = output.lines().count();
-    let start = out.len();
+    let box_w = width.saturating_sub(indent.len()).max(6);
+    let inner = box_w - 4;
+
+    let mut rows: Vec<(String, Style)> = Vec::new();
     let mut shown = 0;
-    for line in output.lines() {
-        let pieces = markdown::hard_wrap(line, avail);
-        if out.len() - start + pieces.len().max(1) > max && shown > 0 {
+    for (text, style) in source {
+        let pieces = markdown::hard_wrap(text, inner);
+        if rows.len() + pieces.len().max(1) > max && shown > 0 {
             break;
         }
-        let style = style_for(line);
-        for piece in pieces.into_iter().take(max - (out.len() - start)) {
-            out.push(Line::from(vec![
-                Span::raw(indent),
-                Span::styled(piece, style),
-            ]));
-        }
+        let room = max - rows.len();
+        rows.extend(pieces.into_iter().take(room).map(|p| (p, *style)));
         shown += 1;
-        if out.len() - start >= max {
+        if rows.len() >= max {
             break;
         }
     }
-    if shown < total {
+    if shown < source.len() {
+        rows.push((format!("… +{} more lines", source.len() - shown), dim()));
+    }
+
+    let border = dim();
+    let rule = "─".repeat(box_w - 2);
+    out.push(Line::from(vec![
+        Span::raw(indent),
+        Span::styled(format!("╭{rule}╮"), border),
+    ]));
+    for (text, style) in rows {
+        let pad = inner.saturating_sub(text.width());
         out.push(Line::from(vec![
             Span::raw(indent),
-            Span::styled(format!("… +{} more lines", total - shown), dim()),
+            Span::styled("│ ", border),
+            Span::styled(text, style),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(" │", border),
         ]));
     }
+    out.push(Line::from(vec![
+        Span::raw(indent),
+        Span::styled(format!("╰{rule}╯"), border),
+    ]));
+}
+
+fn styled_lines(text: &str, style_for: &dyn Fn(&str) -> Style) -> Vec<(String, Style)> {
+    text.lines()
+        .map(|l| (l.to_string(), style_for(l)))
+        .collect()
+}
+
+/// The diff hunk of an `edit` result: from the first `@@` up to the
+/// model-only `New anchors:` block, without the status and file-header lines.
+fn edit_hunk(output: &str) -> Vec<(String, Style)> {
+    output
+        .lines()
+        .skip_while(|l| !l.starts_with("@@"))
+        .take_while(|l| *l != "New anchors:")
+        .map(|l| (l.to_string(), markdown::diff_style(l)))
+        .collect()
+}
+
+/// What `write` created, as added lines.
+fn written_content(input: &serde_json::Value) -> Vec<(String, Style)> {
+    written_text(input)
+        .lines()
+        .map(|l| (format!("+{l}"), Style::new().fg(Color::Green)))
+        .collect()
+}
+
+fn written_text(input: &serde_json::Value) -> &str {
+    input.get("content").and_then(|c| c.as_str()).unwrap_or("")
 }
 
 fn tool_lines(t: &ToolEntry, width: usize, frame: usize) -> Vec<Line<'static>> {
     let (lead, lead_style) = match t.status {
         ToolStatus::Running => (spinner(frame), Style::new().fg(Color::Yellow)),
-        ToolStatus::Ok => ("▸", dim()),
+        ToolStatus::Ok => ("●", dim()),
         ToolStatus::Error => ("✗", Style::new().fg(Color::Red)),
     };
     let name_style = Style::new()
@@ -385,7 +426,13 @@ fn tool_lines(t: &ToolEntry, width: usize, frame: usize) -> Vec<Line<'static>> {
             }
         }
         (_, Some(out)) if !out.is_empty() => {
-            meta = format!(" {}", output_meta(out));
+            meta = if t.name == "write" && t.status == ToolStatus::Ok {
+                // The result is a confirmation sentence; the size is in the call.
+                output_meta(written_text(&t.input))
+            } else {
+                output_meta(out)
+            };
+            meta.insert(0, ' ');
             if let Some(took) = t.took
                 && took >= Duration::from_secs(1)
             {
@@ -404,17 +451,25 @@ fn tool_lines(t: &ToolEntry, width: usize, frame: usize) -> Vec<Line<'static>> {
         Span::styled(meta, dim()),
     ])];
 
-    let Some(output) = t.output.as_deref().filter(|o| !o.is_empty()) else {
-        return out;
-    };
+    let output = t.output.as_deref().unwrap_or("");
     match t.status {
         ToolStatus::Running => {}
-        ToolStatus::Error => preview(&mut out, output, width, ERROR_PREVIEW, &|_| {
-            Style::new().fg(Color::Red)
-        }),
+        ToolStatus::Error if !output.is_empty() => boxed(
+            &mut out,
+            &styled_lines(output, &|_| Style::new().fg(Color::Red)),
+            width,
+            ERROR_PREVIEW,
+        ),
+        ToolStatus::Error => {}
         ToolStatus::Ok => match t.name.as_str() {
-            "edit" => preview(&mut out, output, width, DIFF_PREVIEW, &markdown::diff_style),
-            "bash" | "grep" => preview(&mut out, output, width, OUTPUT_PREVIEW, &|_| dim()),
+            "edit" => boxed(&mut out, &edit_hunk(output), width, DIFF_PREVIEW),
+            "write" => boxed(&mut out, &written_content(&t.input), width, DIFF_PREVIEW),
+            "bash" | "grep" if !output.is_empty() => boxed(
+                &mut out,
+                &styled_lines(output, &|_| dim()),
+                width,
+                OUTPUT_PREVIEW,
+            ),
             _ => {}
         },
     }
@@ -652,62 +707,152 @@ mod tests {
         let mut s = state();
         s.apply(AgentEvent::ThinkingDelta("one two three four five".into()));
         let lines = entry_lines(&s.entries[0], 40, 0, false);
-        assert_eq!(text(&lines), ["▸ thinking (5 words)"]);
+        assert_eq!(text(&lines), ["✻ thinking (5 words)"]);
+    }
+
+    /// Rows of a boxed preview, without the indent and border characters.
+    fn box_body(t: &[String]) -> Vec<String> {
+        t.iter()
+            .filter(|l| l.starts_with("  │ "))
+            .map(|l| {
+                l.trim_start_matches("  │ ")
+                    .trim_end_matches(" │")
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    fn assert_boxed(t: &[String], width: usize) {
+        let top = t
+            .iter()
+            .position(|l| l.starts_with("  ╭"))
+            .expect("top border");
+        let bottom = t
+            .iter()
+            .position(|l| l.starts_with("  ╰"))
+            .expect("bottom border");
+        assert_eq!(top, 1, "the box sits right under the header: {t:?}");
+        assert_eq!(bottom, t.len() - 1);
+        for row in &t[top..=bottom] {
+            assert_eq!(row.chars().count(), width, "uniform width: {row:?}");
+        }
     }
 
     #[test]
-    fn failed_tools_preview_up_to_six_red_lines() {
+    fn failed_tools_show_up_to_six_red_lines_in_a_box() {
         let mut s = state();
         let out: String = (1..=9).map(|i| format!("err {i}\n")).collect();
         tool_done(&mut s, "a", "read", json!({"path": "x"}), &out, true);
         let lines = entry_lines(&s.entries[0], 40, 0, false);
         let t = text(&lines);
         assert!(t[0].starts_with("✗ [read] x"));
-        assert_eq!(t.len(), 1 + 6 + 1, "{t:?}");
-        assert_eq!(t[1], "  err 1");
-        assert_eq!(t[7], "  … +3 more lines");
-        assert_eq!(lines[1].spans[1].style.fg, Some(Color::Red));
+        assert_boxed(&t, 40);
+        let body = box_body(&t);
+        assert_eq!(body.len(), 6 + 1, "{t:?}");
+        assert_eq!(body[0], "err 1");
+        assert_eq!(body[6], "… +3 more lines");
+        assert_eq!(lines[2].spans[2].style.fg, Some(Color::Red));
     }
 
     #[test]
-    fn edit_previews_show_the_colored_diff_up_to_twelve_lines() {
+    fn headers_carry_no_expand_arrow() {
         let mut s = state();
-        let mut out = String::from("Replaced lines\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c");
-        let lines = |s: &AppState| entry_lines(&s.entries[0], 60, 0, false);
-        tool_done(&mut s, "a", "edit", json!({"path": "f.txt"}), &out, false);
-        let l = lines(&s);
+        tool_done(&mut s, "a", "read", json!({"path": "f"}), "x\ny", false);
+        let t = text(&entry_lines(&s.entries[0], 40, 0, false));
+        assert_eq!(t, ["● [read] f (2 lines)"]);
+        assert!(!t.concat().contains('▸') && !t.concat().contains('▾'));
+    }
+
+    #[test]
+    fn edit_boxes_show_only_the_colored_hunk() {
+        let mut s = state();
+        let out = "Replaced lines 2-2 of f.txt with 1 line(s)\n--- a/f.txt\n+++ b/f.txt\n\
+                   @@ -1,3 +1,3 @@\n a\n-b\n+B\n c\nNew anchors:\n2:abcd | B";
+        tool_done(&mut s, "a", "edit", json!({"path": "f.txt"}), out, false);
+        let l = entry_lines(&s.entries[0], 60, 0, false);
         let t = text(&l);
-        assert_eq!(t[0], "▸ [edit] f.txt (+1 -1)");
-        assert_eq!(t.len(), 1 + 6);
+        assert_eq!(t[0], "● [edit] f.txt (+1 -1)");
+        assert_boxed(&t, 60);
+        assert_eq!(box_body(&t), ["@@ -1,3 +1,3 @@", " a", "-b", "+B", " c"]);
         let color = |needle: &str| {
             let i = t.iter().position(|x| x.contains(needle)).unwrap();
-            l[i].spans[1].style.fg
+            l[i].spans[2].style.fg
         };
         assert_eq!(color("-b"), Some(Color::Red));
         assert_eq!(color("+B"), Some(Color::Green));
         assert_eq!(color("@@ -1,3"), Some(Color::Cyan));
-
-        let mut s = state();
-        out.push_str(&"\n x".repeat(30));
-        tool_done(&mut s, "a", "edit", json!({"path": "f.txt"}), &out, false);
-        let t = text(&lines(&s));
-        assert_eq!(t.len(), 1 + 12 + 1);
-        assert!(t.last().unwrap().starts_with("  … +"));
+        let all = t.concat();
+        for noise in ["Replaced", "---", "New anchors", "abcd"] {
+            assert!(!all.contains(noise), "{noise}");
+        }
     }
 
     #[test]
-    fn bash_and_grep_preview_five_dim_lines_and_other_tools_none() {
-        for (name, expect) in [("bash", 5 + 1), ("grep", 5 + 1), ("read", 0), ("glob", 0)] {
+    fn long_edit_hunks_stop_at_twelve_rows() {
+        let mut s = state();
+        let out = format!("@@ -1,1 +1,1 @@\n{}", " x\n".repeat(30));
+        tool_done(&mut s, "a", "edit", json!({"path": "f"}), &out, false);
+        let body = box_body(&text(&entry_lines(&s.entries[0], 60, 0, false)));
+        assert_eq!(body.len(), 12 + 1);
+        assert!(body.last().unwrap().starts_with("… +"));
+    }
+
+    #[test]
+    fn write_boxes_show_the_new_content_as_added_lines() {
+        let mut s = state();
+        let content: String = (1..=20).map(|i| format!("line {i}\n")).collect();
+        tool_done(
+            &mut s,
+            "a",
+            "write",
+            json!({"path": "n.txt", "content": content}),
+            "Wrote 140 bytes to n.txt",
+            false,
+        );
+        let l = entry_lines(&s.entries[0], 50, 0, false);
+        let t = text(&l);
+        assert_eq!(
+            t[0], "● [write] n.txt (20 lines)",
+            "size comes from the call, not the result"
+        );
+        assert_boxed(&t, 50);
+        let body = box_body(&t);
+        assert_eq!(body.len(), 12 + 1);
+        assert_eq!(body[0], "+line 1");
+        assert_eq!(body[12], "… +8 more lines");
+        assert_eq!(l[2].spans[2].style.fg, Some(Color::Green));
+    }
+
+    #[test]
+    fn bash_and_grep_box_five_dim_lines_and_read_glob_show_none() {
+        for (name, boxed) in [
+            ("bash", true),
+            ("grep", true),
+            ("read", false),
+            ("glob", false),
+        ] {
             let mut s = state();
             let out: String = (1..=8).map(|i| format!("row {i}\n")).collect();
             tool_done(&mut s, "a", name, json!({"pattern": "p"}), &out, false);
             let t = text(&entry_lines(&s.entries[0], 40, 0, false));
-            assert_eq!(t.len(), 1 + expect, "{name}: {t:?}");
-            if expect > 0 {
-                assert_eq!(t[5], "  row 5");
-                assert_eq!(t[6], "  … +3 more lines");
+            if boxed {
+                assert_boxed(&t, 40);
+                let body = box_body(&t);
+                assert_eq!(body.len(), 5 + 1, "{name}: {t:?}");
+                assert_eq!(body[4], "row 5");
+                assert_eq!(body[5], "… +3 more lines");
+            } else {
+                assert_eq!(t.len(), 1, "{name}: {t:?}");
             }
         }
+    }
+
+    #[test]
+    fn empty_output_gets_no_box() {
+        let mut s = state();
+        tool_done(&mut s, "a", "bash", json!({"command": "true"}), "", false);
+        assert_eq!(entry_lines(&s.entries[0], 40, 0, false).len(), 1);
     }
 
     #[test]
@@ -727,8 +872,8 @@ mod tests {
         let out = "x".repeat(200);
         tool_done(&mut s, "a", "bash", json!({"command": "c"}), &out, false);
         let t = text(&entry_lines(&s.entries[0], 30, 0, false));
-        assert!(t.len() <= 1 + 5, "{t:?}");
-        assert!(t.iter().all(|l| l.chars().count() <= 30));
+        assert_boxed(&t, 30);
+        assert!(box_body(&t).len() <= 5 + 1, "{t:?}");
     }
 
     #[test]
