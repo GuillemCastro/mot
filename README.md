@@ -145,7 +145,8 @@ mot logout --all                     # remove every stored credential
 | `Alt+Enter` / `Shift+Enter` | newline |
 | `Up` / `Down` | input history (on first / last line) |
 | `Esc` | cancel the running turn |
-| `Ctrl+C` | cancel; twice quits |
+| `Ctrl+C` | cancel the running turn (never quits) |
+| `Ctrl+D` | quit when the input is empty, otherwise delete forward |
 | `Tab` / `Shift+Tab` | select a tool or thinking block (empty input) |
 | `Enter` / `Ctrl+O` / click | expand or collapse the selected block |
 | `PageUp` / `PageDown` / wheel | scroll the transcript |

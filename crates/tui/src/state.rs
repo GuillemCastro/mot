@@ -1,13 +1,13 @@
 //! UI state and its reducers. Everything here is synchronous and free of I/O,
 //! so behavior is testable without a terminal: `AgentEvent`s go through
 //! [`AppState::apply`], input through [`AppState::handle_key`] /
-//! [`AppState::handle_mouse`], and anything that must reach the backend comes
+//! [`AppState::handle_paste`], and anything that must reach the backend comes
 //! out as an [`Effect`].
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use mot_core::{AgentEvent, ContentBlock, Message, ModelInfo, Role, ToolSpec, Usage};
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -15,16 +15,14 @@ use tokio::sync::oneshot;
 use crate::commands::{self, Command, CommandSpec, Input};
 use crate::editor::Composer;
 use crate::fuzzy::{self, Match};
+use crate::keymap::{Action, Context, Keymap};
 use crate::login::{AuthDone, AuthReply, LoginModal, LogoutModal, ModalKey, ReqIds};
 use crate::status;
 use crate::{AuthEntry, OAuthStart, Secret, TuiConfig};
 
-/// A second Ctrl+C within this window quits.
-const QUIT_WINDOW: Duration = Duration::from_secs(2);
 /// Shown on startup when the active provider has no credential.
 const NOT_SIGNED_IN: &str = "Not signed in. Type /login to authenticate.";
 const HINT_TTL: Duration = Duration::from_secs(3);
-const WHEEL_LINES: isize = 3;
 
 pub type EntryId = u64;
 
@@ -165,8 +163,6 @@ pub struct ViewInfo {
     /// Wrapped transcript height in lines.
     pub total_lines: usize,
     pub viewport_h: usize,
-    /// Screen row of each visible collapsible header, for mouse clicks.
-    pub hits: Vec<(u16, EntryId)>,
 }
 
 pub struct AppState {
@@ -187,7 +183,7 @@ pub struct AppState {
     pub composer: Composer,
     pub overlay: Overlay,
     pub popup_selected: usize,
-    pub quit_armed: Option<Instant>,
+    pub keymap: Keymap,
     pub hint: Option<(String, Instant)>,
     pub should_quit: bool,
     pub view: ViewInfo,
@@ -220,7 +216,7 @@ impl AppState {
             composer: Composer::default(),
             overlay: Overlay::None,
             popup_selected: 0,
-            quit_armed: None,
+            keymap: Keymap::new(),
             hint: None,
             should_quit: false,
             view: ViewInfo::default(),
@@ -550,12 +546,6 @@ impl AppState {
     pub fn tick(&mut self, now: Instant) -> bool {
         let mut changed = false;
         if self
-            .quit_armed
-            .is_some_and(|t| now.duration_since(t) >= QUIT_WINDOW)
-        {
-            self.quit_armed = None;
-        }
-        if self
             .hint
             .as_ref()
             .is_some_and(|(_, t)| now.duration_since(*t) >= HINT_TTL)
@@ -653,64 +643,62 @@ impl AppState {
         }
     }
 
-    pub fn handle_mouse(&mut self, ev: MouseEvent) -> Vec<Effect> {
-        if !matches!(self.overlay, Overlay::None) {
-            return Vec::new();
-        }
-        match ev.kind {
-            MouseEventKind::ScrollUp => self.scroll_by(-WHEEL_LINES),
-            MouseEventKind::ScrollDown => self.scroll_by(WHEEL_LINES),
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(&(_, id)) = self.view.hits.iter().find(|(row, _)| *row == ev.row) {
-                    self.selected = Some(id);
-                    self.toggle(id);
-                }
-            }
-            _ => {}
-        }
-        Vec::new()
-    }
-
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<Effect> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('c') {
-            return self.ctrl_c();
+        let ctx = Context {
+            // Overlays have no composer to protect.
+            input_empty: !matches!(self.overlay, Overlay::None) || self.composer.is_empty(),
+        };
+        if let Some(action) = self.keymap.resolve(&key, ctx) {
+            return self.run_action(action);
         }
-        // Any other key cancels a pending "press Ctrl+C again".
-        self.quit_armed = None;
-
         if !matches!(self.overlay, Overlay::None) {
             return self.overlay_key(key);
         }
         self.main_key(key)
     }
 
-    fn ctrl_c(&mut self) -> Vec<Effect> {
-        let now = Instant::now();
-        if let Overlay::Approval(_) = self.overlay {
-            self.answer_approval(false);
-        }
-        let armed = self
-            .quit_armed
-            .is_some_and(|t| now.duration_since(t) < QUIT_WINDOW);
-        if armed {
-            self.should_quit = true;
-            let mut effects = Vec::new();
-            if self.busy {
-                effects.push(Effect::Cancel);
+    fn run_action(&mut self, action: Action) -> Vec<Effect> {
+        let in_overlay = !matches!(self.overlay, Overlay::None);
+        match action {
+            Action::Interrupt => {
+                if let Overlay::Approval(_) = self.overlay {
+                    self.answer_approval(false);
+                }
+                self.overlay = Overlay::None;
+                if self.busy {
+                    self.set_hint("Cancelling…");
+                    vec![Effect::Cancel]
+                } else {
+                    self.set_hint("Nothing is running. Ctrl+D quits.");
+                    Vec::new()
+                }
             }
-            effects.push(Effect::Quit);
-            return effects;
+            Action::Quit => self.quit(),
+            // The rest act on the transcript behind the overlay.
+            _ if in_overlay => Vec::new(),
+            Action::ToggleBlock => {
+                self.toggle_selected_or_latest();
+                Vec::new()
+            }
+            Action::ScrollTop => {
+                self.scroll_top = Some(0);
+                Vec::new()
+            }
+            Action::ScrollBottom => {
+                self.scroll_top = None;
+                Vec::new()
+            }
         }
-        self.quit_armed = Some(now);
-        self.overlay = Overlay::None;
+    }
+
+    fn quit(&mut self) -> Vec<Effect> {
+        self.should_quit = true;
+        let mut effects = Vec::new();
         if self.busy {
-            self.set_hint("Cancelling… press Ctrl+C again to quit");
-            vec![Effect::Cancel]
-        } else {
-            self.set_hint("Press Ctrl+C again to quit");
-            Vec::new()
+            effects.push(Effect::Cancel);
         }
+        effects.push(Effect::Quit);
+        effects
     }
 
     fn main_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -731,10 +719,6 @@ impl AppState {
                     self.selected = None;
                     Vec::new()
                 }
-            }
-            KeyCode::Char('o') if ctrl => {
-                self.toggle_selected_or_latest();
-                Vec::new()
             }
             KeyCode::Enter if alt || shift => {
                 self.composer.newline();
@@ -808,14 +792,6 @@ impl AppState {
                 self.scroll_by(self.page());
                 Vec::new()
             }
-            KeyCode::End if ctrl => {
-                self.scroll_top = None;
-                Vec::new()
-            }
-            KeyCode::Home if ctrl => {
-                self.scroll_top = Some(0);
-                Vec::new()
-            }
             KeyCode::Left if ctrl || alt => {
                 self.composer.word_left();
                 Vec::new()
@@ -853,6 +829,7 @@ impl AppState {
             KeyCode::Char(c) if ctrl => {
                 match c {
                     'a' => self.composer.home(),
+                    'd' => self.composer.delete(),
                     'e' => self.composer.end(),
                     'w' => self.composer.delete_word_back(),
                     'u' => self.composer.kill_to_line_start(),
@@ -944,15 +921,7 @@ impl AppState {
                 self.overlay = Overlay::Help { scroll: 0 };
                 Vec::new()
             }
-            Command::Quit => {
-                self.should_quit = true;
-                let mut effects = Vec::new();
-                if self.busy {
-                    effects.push(Effect::Cancel);
-                }
-                effects.push(Effect::Quit);
-                effects
-            }
+            Command::Quit => self.quit(),
         }
     }
 
@@ -1407,25 +1376,6 @@ mod tests {
     }
 
     #[test]
-    fn clicking_a_header_row_selects_and_toggles_it() {
-        let mut s = state();
-        s.apply(started("a", "read", serde_json::json!({})));
-        let id = s.entries[0].id;
-        s.view.hits = vec![(7, id)];
-        let click = |row| MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: 3,
-            row,
-            modifiers: KeyModifiers::NONE,
-        };
-        s.handle_mouse(click(6));
-        assert!(!tool(&s, 0).expanded, "a miss does nothing");
-        s.handle_mouse(click(7));
-        assert!(tool(&s, 0).expanded);
-        assert_eq!(s.selected, Some(id));
-    }
-
-    #[test]
     fn scrolling_pins_the_view_and_returns_to_following_at_the_bottom() {
         let mut s = state();
         s.view.total_lines = 100;
@@ -1804,38 +1754,74 @@ mod tests {
         assert!(!s.should_quit);
 
         assert_eq!(s.handle_key(ctrl('c')), [Effect::Cancel]);
-        assert!(!s.should_quit, "first Ctrl+C only cancels");
+        assert_eq!(s.handle_key(ctrl('c')), [Effect::Cancel]);
+        assert!(
+            !s.should_quit,
+            "Ctrl+C never quits, however often it is pressed"
+        );
     }
 
     #[test]
-    fn a_second_ctrl_c_quits_but_only_within_the_window() {
+    fn ctrl_c_when_idle_points_at_ctrl_d() {
         let mut s = state();
         assert!(s.handle_key(ctrl('c')).is_empty());
-        assert!(!s.should_quit && s.hint.is_some());
-        assert_eq!(s.handle_key(ctrl('c')), [Effect::Quit]);
-        assert!(s.should_quit);
-
-        // Any other key disarms it.
-        let mut s = state();
-        s.handle_key(ctrl('c'));
-        s.handle_key(key(KeyCode::Char('x')));
-        s.handle_key(ctrl('c'));
         assert!(!s.should_quit);
-
-        // And so does waiting too long.
-        let mut s = state();
-        s.handle_key(ctrl('c'));
-        s.quit_armed = Some(Instant::now() - QUIT_WINDOW - Duration::from_millis(1));
-        s.handle_key(ctrl('c'));
-        assert!(!s.should_quit);
+        assert!(s.hint.as_ref().unwrap().0.contains("Ctrl+D"));
     }
 
     #[test]
-    fn ctrl_c_during_a_run_then_again_cancels_and_quits() {
+    fn ctrl_d_quits_on_an_empty_input_and_cancels_a_running_turn_first() {
+        let mut s = state();
+        assert_eq!(s.handle_key(ctrl('d')), [Effect::Quit]);
+        assert!(s.should_quit);
+
         let mut s = state();
         s.busy = true;
-        assert_eq!(s.handle_key(ctrl('c')), [Effect::Cancel]);
-        assert_eq!(s.handle_key(ctrl('c')), [Effect::Cancel, Effect::Quit]);
+        assert_eq!(s.handle_key(ctrl('d')), [Effect::Cancel, Effect::Quit]);
+    }
+
+    #[test]
+    fn ctrl_d_with_text_deletes_forward_like_readline() {
+        let mut s = state();
+        type_str(&mut s, "abc");
+        s.handle_key(key(KeyCode::Home));
+        assert!(s.handle_key(ctrl('d')).is_empty());
+        assert!(!s.should_quit);
+        assert_eq!(s.composer.text(), "bc");
+        // Emptied again: the next Ctrl+D quits.
+        s.handle_key(key(KeyCode::Delete));
+        s.handle_key(key(KeyCode::Delete));
+        assert_eq!(s.handle_key(ctrl('d')), [Effect::Quit]);
+    }
+
+    #[test]
+    fn ctrl_d_quits_from_inside_an_overlay_and_ctrl_c_closes_it() {
+        let mut s = state();
+        type_str(&mut s, "/help");
+        s.handle_key(key(KeyCode::Enter));
+        assert!(matches!(s.overlay, Overlay::Help { .. }));
+        s.handle_key(ctrl('c'));
+        assert!(matches!(s.overlay, Overlay::None));
+
+        type_str(&mut s, "/help");
+        s.handle_key(key(KeyCode::Enter));
+        assert_eq!(s.handle_key(ctrl('d')), [Effect::Quit]);
+    }
+
+    #[test]
+    fn transcript_shortcuts_do_nothing_behind_an_overlay() {
+        let mut s = state();
+        s.view.total_lines = 100;
+        s.view.viewport_h = 20;
+        type_str(&mut s, "/help");
+        s.handle_key(key(KeyCode::Enter));
+        s.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL));
+        assert_eq!(s.scroll_top, None);
+        s.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        s.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL));
+        assert_eq!(s.scroll_top, Some(0));
+        s.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
+        assert_eq!(s.scroll_top, None);
     }
 
     #[test]

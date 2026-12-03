@@ -184,7 +184,6 @@ fn draw_transcript(
     }
     state.view.total_lines = total;
     state.view.viewport_h = height;
-    state.view.hits.clear();
 
     if state.entries.is_empty() {
         let hint = [
@@ -193,7 +192,7 @@ fn draw_transcript(
                 Style::new().add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
-                "Type a message and press Enter. / opens commands, Ctrl+C twice quits.",
+                "Type a message and press Enter. / opens commands, Ctrl+D quits.",
                 dim(),
             )),
         ];
@@ -218,12 +217,6 @@ fn draw_transcript(
         for (i, line) in lines.iter().enumerate().skip(from) {
             if top + visible.len() >= top + height {
                 break;
-            }
-            if i == 0 && AppState::is_collapsible(entry) {
-                state
-                    .view
-                    .hits
-                    .push((area.y + (b_start + i - top) as u16, entry.id));
             }
             let mut line = line.clone();
             if selected && i == 0 {
@@ -754,18 +747,20 @@ fn draw_overlay(f: &mut Frame, state: &mut AppState, screen: Rect) {
                 ("Alt+Enter / Shift+Enter", "newline"),
                 ("Up / Down", "input history (on first / last line)"),
                 ("Esc", "cancel the running turn"),
-                ("Ctrl+C", "cancel; twice quits"),
                 (
                     "Tab / Shift+Tab",
                     "select tool / thinking block (empty input)",
                 ),
-                ("Enter / Ctrl+O / click", "expand or collapse the block"),
+                ("Enter / click", "expand or collapse the block"),
                 ("PageUp / PageDown / wheel", "scroll the transcript"),
-                ("Ctrl+End", "jump to the latest output"),
                 ("//text", "send a message that starts with /"),
-            ] {
+            ]
+            .into_iter()
+            .map(|(k, d)| (k.to_string(), d))
+            .chain(state.keymap.help())
+            {
                 lines.push(Line::from(vec![
-                    Span::styled(format!("  {k:<26}"), Style::new().fg(Color::Cyan)),
+                    Span::styled(format!("  {k:<38}"), Style::new().fg(Color::Cyan)),
                     Span::raw(d),
                 ]));
             }
@@ -1281,8 +1276,6 @@ mod tests {
         let collapsed = screen(&mut s, 80, 14);
         assert_eq!(collapsed[0], "▸ [read] crates/core/src/lib.rs (2 lines)");
         assert!(!collapsed.iter().any(|l| l.contains("arguments")));
-        assert_eq!(s.view.hits.len(), 1);
-        assert_eq!(s.view.hits[0].0, 0, "header row is clickable");
 
         let id = s.entries[0].id;
         s.toggle(id);
@@ -1756,5 +1749,21 @@ mod tests {
             out.iter().any(|l| l.contains("No stored credentials.")),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn help_lists_the_keymap_shortcuts_and_the_idle_hint_mentions_ctrl_d() {
+        let mut s = state();
+        let idle = screen(&mut s, 90, 12);
+        assert!(idle.iter().any(|l| l.contains("Ctrl+D quits")));
+
+        s.overlay = crate::state::Overlay::Help { scroll: 0 };
+        let help = screen(&mut s, 100, 40);
+        for needle in ["Ctrl+C", "cancel the running turn", "Ctrl+D", "quit"] {
+            assert!(
+                help.iter().any(|l| l.contains(needle)),
+                "{needle}\n{help:#?}"
+            );
+        }
     }
 }

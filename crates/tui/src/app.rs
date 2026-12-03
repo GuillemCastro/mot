@@ -95,7 +95,6 @@ pub async fn run(
                         Event::Key(k) if k.kind != KeyEventKind::Release => {
                             effects = state.handle_key(k);
                         }
-                        Event::Mouse(m) => effects = state.handle_mouse(m),
                         Event::Paste(text) => state.handle_paste(&text),
                         _ => {} // resize is picked up by the next draw
                     }

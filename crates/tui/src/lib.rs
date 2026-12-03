@@ -8,6 +8,7 @@ mod app;
 mod commands;
 mod editor;
 mod fuzzy;
+mod keymap;
 mod login;
 mod markdown;
 mod render;
