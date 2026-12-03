@@ -45,5 +45,6 @@ Goals: sub-millisecond startup, minimal time-to-first-token, clean module bounda
 
 ## Commits & PRs
 
+- Never commit (or push) unless the user explicitly asks. Leave finished work staged (`git add`) or in the working tree, and wait to be told to commit.
 - Commit messages and PR titles follow [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): summary`, e.g. `feat(providers): add Gemini streaming`. Types: `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `build`, `ci`, `chore`. Scope is the crate (`core`, `providers`, `tools-coding`, `tools-mcp`, `skills`, `tui`, `cli`) and may be omitted for workspace-wide changes. Mark breaking changes with `!` and a `BREAKING CHANGE:` footer.
 - PRs are always squash-merged into `main`, so the PR title becomes the commit message on `main`: it must be a valid Conventional Commit, and the PR description becomes the commit body.
