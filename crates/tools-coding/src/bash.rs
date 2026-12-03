@@ -48,10 +48,12 @@ impl Tool for BashTool {
         ToolSpec {
             name: "bash".into(),
             description: format!(
-                "Run a shell command (`/bin/sh -c`) in the working directory. stdout and stderr \
-                 are combined in order. Non-zero exit, timeout (default {}s) and cancellation are \
-                 reported as errors; the whole process group is killed on timeout. Very long \
-                 output keeps its beginning and end. Prefer read/grep/glob/edit over cat/grep/find/sed.",
+                "Run programs: builds, tests, git, package managers. NOT for reading, searching, \
+                 listing or editing files; use read/grep/glob/edit/write instead of \
+                 cat/head/tail/sed/awk/ls/find/grep and redirects. Runs `/bin/sh -c` in the \
+                 working directory; stdout and stderr are combined in order. Non-zero exit, \
+                 timeout (default {}s) and cancellation are reported as errors; the whole \
+                 process group is killed on timeout. Very long output keeps its beginning and end.",
                 self.config.bash_timeout.as_secs()
             ),
             input_schema: json!({
