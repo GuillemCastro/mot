@@ -1,9 +1,8 @@
 <div align="center">
 
-<h1>
-  <img src="assets/mot.png" alt="" width="110" align="middle">
-  mot
-</h1>
+<img src="assets/mot.png" alt="mot logo" width="180">
+
+<h1>mot</h1>
 
 <p>A terminal coding agent in Rust: streaming TUI, headless mode, hash-anchored file edits, and a headless core you can embed.</p>
 
