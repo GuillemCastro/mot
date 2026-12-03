@@ -511,6 +511,14 @@ impl AppState {
         self.session_id = session_id;
     }
 
+    /// Working directory name, with the git branch when there is one.
+    pub fn location(&self) -> String {
+        match &self.branch {
+            Some(b) => format!("{} ({b})", self.dir_label),
+            None => self.dir_label.clone(),
+        }
+    }
+
     /// Badge of the active provider's credential: `oauth`, `api-key`, `env`
     /// or `no-auth` (also when the provider has no entry).
     pub fn auth_badge(&self) -> &'static str {

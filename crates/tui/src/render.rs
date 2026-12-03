@@ -213,10 +213,7 @@ fn badge_fits(existing: usize, badge: usize, usage: usize, width: usize) -> bool
 fn draw_status(f: &mut Frame, state: &AppState, area: Rect) {
     let bar = Style::new().bg(Color::Indexed(236)).fg(Color::Gray);
     let sep = Span::styled(" │ ", bar.fg(Color::DarkGray));
-    let location = match &state.branch {
-        Some(b) => format!("{} ({b})", state.dir_label),
-        None => state.dir_label.clone(),
-    };
+    let location = state.location();
     let mut left = vec![
         Span::styled(" ", bar),
         Span::styled(
@@ -1045,11 +1042,17 @@ mod tests {
     }
 
     #[test]
-    fn empty_transcript_shows_a_welcome_hint() {
+    fn empty_transcript_shows_the_header_and_a_welcome_hint() {
         let mut s = state();
-        let out = screen(&mut s, 80, 10);
-        assert_eq!(out[0], "mot");
-        assert!(out[1].contains("/ opens commands"));
+        let out = screen(&mut s, 80, 20);
+        let version = format!("mot v{}", env!("CARGO_PKG_VERSION"));
+        assert!(out.iter().any(|l| l.contains(&version)), "{out:?}");
+        assert!(
+            out.iter()
+                .any(|l| l.contains('█') && l.contains("claude-sonnet-5-5")),
+            "{out:?}"
+        );
+        assert!(out.iter().any(|l| l.contains("/ opens commands")));
     }
 
     fn row_text(row: &str) -> String {

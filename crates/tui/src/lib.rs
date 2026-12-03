@@ -8,6 +8,7 @@ mod app;
 mod commands;
 mod editor;
 mod fuzzy;
+mod header;
 mod inline;
 mod keymap;
 mod login;

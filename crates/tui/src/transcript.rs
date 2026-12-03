@@ -9,6 +9,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use crate::header;
 use crate::markdown::{self, dim, wrap};
 use crate::state::{AppState, Entry, EntryId, Kind, ToolEntry, ToolStatus};
 
@@ -76,17 +77,20 @@ pub struct Plan {
     pub tail: Vec<Line<'static>>,
 }
 
-fn welcome() -> Vec<Line<'static>> {
-    vec![
-        Line::from(Span::styled(
-            "mot",
-            Style::new().add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            "Type a message and press Enter. / opens commands, Ctrl+D quits.",
-            dim(),
-        )),
-    ]
+/// What an empty transcript shows: the header, then a one-line hint. When
+/// `budget` rows cannot hold both, the header shrinks to one line so the
+/// hint stays visible.
+fn welcome(state: &AppState, budget: usize) -> Vec<Line<'static>> {
+    let mut lines = header::lines(&state.model, &state.location());
+    if lines.len() + 2 > budget {
+        lines = vec![header::compact()];
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        "Type a message and press Enter. / opens commands, Ctrl+D quits.",
+        dim(),
+    )));
+    lines
 }
 
 /// Lines of entry `idx` including the blank row separating it from the
@@ -146,7 +150,7 @@ pub fn plan(
     let frame_no = cache.frame(now);
     let n = state.entries.len();
     if n == 0 {
-        let mut tail = welcome();
+        let mut tail = welcome(state, budget);
         tail.truncate(budget);
         return Plan {
             scrollback: Vec::new(),
@@ -692,14 +696,34 @@ mod tests {
     }
 
     #[test]
-    fn empty_transcript_shows_the_welcome_hint_in_the_live_tail() {
+    fn empty_transcript_shows_the_header_and_hint_in_the_live_tail() {
         let mut s = state();
         s.entries.clear();
         let mut cache = ViewCache::default();
-        let p = step(&mut s, &mut cache, 10);
-        assert_eq!(text(&p.tail)[0], "mot");
+        let p = step(&mut s, &mut cache, 20);
+        let rows = text(&p.tail);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains(&format!("mot v{}", env!("CARGO_PKG_VERSION"))))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.contains('█') && r.trim_end().ends_with("  m"))
+        );
+        assert!(rows.last().unwrap().contains("/ opens commands"));
         assert!(p.scrollback.is_empty());
         assert_eq!(step(&mut s, &mut cache, 1).tail.len(), 1);
+    }
+
+    #[test]
+    fn short_terminals_keep_the_hint_and_shrink_the_header_to_one_line() {
+        let mut s = state();
+        s.entries.clear();
+        let mut cache = ViewCache::default();
+        let rows = text(&step(&mut s, &mut cache, 4).tail);
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].starts_with("mot v"));
+        assert!(rows[2].contains("/ opens commands"));
     }
 
     #[test]
