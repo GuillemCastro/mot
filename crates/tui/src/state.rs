@@ -36,7 +36,7 @@ pub struct Entry {
 pub enum Kind {
     User(String),
     Assistant(String),
-    Thinking { text: String, expanded: bool },
+    Thinking(String),
     Tool(ToolEntry),
     Notice { text: String, error: bool },
 }
@@ -56,7 +56,6 @@ pub struct ToolEntry {
     pub output: Option<String>,
     pub started: Instant,
     pub took: Option<Duration>,
-    pub expanded: bool,
 }
 
 pub struct Approval {
@@ -160,9 +159,8 @@ pub enum Effect {
 /// Layout facts reported back by the renderer each frame.
 #[derive(Default)]
 pub struct ViewInfo {
-    /// Wrapped transcript height in lines.
-    pub total_lines: usize,
-    pub viewport_h: usize,
+    /// Rows the open overlay shows its content in (the PageUp/PageDown step).
+    pub overlay_rows: usize,
 }
 
 pub struct AppState {
@@ -175,11 +173,6 @@ pub struct AppState {
     /// Cumulative over the session.
     pub usage: Usage,
     pub busy: bool,
-    /// Absolute index of the first visible transcript line; `None` follows the tail.
-    pub scroll_top: Option<usize>,
-    pub selected: Option<EntryId>,
-    /// Set when selection changed and the renderer should scroll it into view.
-    pub reveal: bool,
     pub composer: Composer,
     pub overlay: Overlay,
     pub popup_selected: usize,
@@ -187,6 +180,12 @@ pub struct AppState {
     pub hint: Option<(String, Instant)>,
     pub should_quit: bool,
     pub view: ViewInfo,
+    /// Entries `[0, flushed)` are fully in the terminal's scrollback.
+    pub flushed: usize,
+    /// Leading lines of entry `flushed` (separator included) already in scrollback.
+    pub flushed_lines: usize,
+    /// Set by `/clear`: the app wipes the visible screen before the next frame.
+    pub needs_screen_clear: bool,
     assistant_open: bool,
     thinking_open: bool,
     /// After `/clear` mid-run, drop the old run's events until it ends.
@@ -210,9 +209,6 @@ impl AppState {
             branch: status::git_branch(&config.cwd),
             usage: Usage::default(),
             busy: false,
-            scroll_top: None,
-            selected: None,
-            reveal: false,
             composer: Composer::default(),
             overlay: Overlay::None,
             popup_selected: 0,
@@ -220,6 +216,9 @@ impl AppState {
             hint: None,
             should_quit: false,
             view: ViewInfo::default(),
+            flushed: 0,
+            flushed_lines: 0,
+            needs_screen_clear: false,
             assistant_open: false,
             thinking_open: false,
             discard_until_finished: false,
@@ -260,8 +259,6 @@ impl AppState {
     fn push_user(&mut self, text: String) {
         self.close_streams();
         self.push(Kind::User(text));
-        self.scroll_top = None;
-        self.selected = None;
     }
 
     /// Rebuild the transcript from stored messages (`--resume`).
@@ -283,10 +280,7 @@ impl AppState {
                                 self.push(Kind::Assistant(text.clone()));
                             }
                             ContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
-                                self.push(Kind::Thinking {
-                                    text: thinking.clone(),
-                                    expanded: false,
-                                });
+                                self.push(Kind::Thinking(thinking.clone()));
                             }
                             ContentBlock::ToolUse { id, name, input } => {
                                 let idx = self.push(Kind::Tool(ToolEntry {
@@ -297,7 +291,6 @@ impl AppState {
                                     output: None,
                                     started: Instant::now(),
                                     took: None,
-                                    expanded: false,
                                 }));
                                 tools.insert(id.clone(), idx);
                             }
@@ -362,7 +355,7 @@ impl AppState {
                 self.assistant_open = false;
                 if self.thinking_open
                     && let Some(Entry {
-                        kind: Kind::Thinking { text: buf, .. },
+                        kind: Kind::Thinking(buf),
                         rev,
                         ..
                     }) = self.entries.last_mut()
@@ -370,10 +363,7 @@ impl AppState {
                     buf.push_str(&text);
                     *rev += 1;
                 } else {
-                    self.push(Kind::Thinking {
-                        text,
-                        expanded: false,
-                    });
+                    self.push(Kind::Thinking(text));
                     self.thinking_open = true;
                 }
             }
@@ -387,7 +377,6 @@ impl AppState {
                     output: None,
                     started: Instant::now(),
                     took: None,
-                    expanded: false,
                 }));
             }
             AgentEvent::ToolCallFinished {
@@ -455,80 +444,8 @@ impl AppState {
         }
     }
 
-    // ---- expand / select / scroll ---------------------------------------
-
-    pub fn is_collapsible(entry: &Entry) -> bool {
-        matches!(entry.kind, Kind::Tool(_) | Kind::Thinking { .. })
-    }
-
-    /// Flip a block between collapsed and expanded. Expanding selects it and
-    /// asks the renderer to bring its header into view (it may be taller than
-    /// the screen).
-    pub fn toggle(&mut self, id: EntryId) {
-        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
-            return;
-        };
-        let expanded = match &mut entry.kind {
-            Kind::Tool(t) => {
-                t.expanded = !t.expanded;
-                t.expanded
-            }
-            Kind::Thinking { expanded, .. } => {
-                *expanded = !*expanded;
-                *expanded
-            }
-            _ => return,
-        };
-        entry.rev += 1;
-        if expanded {
-            self.selected = Some(id);
-            self.reveal = true;
-        }
-    }
-
-    /// Toggle the selected block, or the most recent tool call if none is selected.
-    fn toggle_selected_or_latest(&mut self) {
-        let target = self.selected.or_else(|| {
-            self.entries
-                .iter()
-                .rev()
-                .find(|e| matches!(e.kind, Kind::Tool(_)))
-                .map(|e| e.id)
-        });
-        if let Some(id) = target {
-            self.toggle(id);
-        }
-    }
-
-    fn select_step(&mut self, forward: bool) {
-        let ids: Vec<EntryId> = self
-            .entries
-            .iter()
-            .filter(|e| Self::is_collapsible(e))
-            .map(|e| e.id)
-            .collect();
-        if ids.is_empty() {
-            return;
-        }
-        let pos = self.selected.and_then(|s| ids.iter().position(|&i| i == s));
-        let next = match (pos, forward) {
-            (None, _) => ids.len() - 1,
-            (Some(p), true) => (p + 1) % ids.len(),
-            (Some(p), false) => (p + ids.len() - 1) % ids.len(),
-        };
-        self.selected = Some(ids[next]);
-        self.reveal = true;
-    }
-
-    pub fn scroll_by(&mut self, delta: isize) {
-        let max_top = self.view.total_lines.saturating_sub(self.view.viewport_h);
-        let current = self.scroll_top.unwrap_or(max_top) as isize;
-        let new = (current + delta).clamp(0, max_top as isize) as usize;
-        self.scroll_top = if new >= max_top { None } else { Some(new) };
-    }
-
     fn page(&self) -> isize {
-        self.view.viewport_h.saturating_sub(1).max(1) as isize
+        self.view.overlay_rows.saturating_sub(1).max(1) as isize
     }
 
     // ---- ticking ----------------------------------------------------------
@@ -658,7 +575,6 @@ impl AppState {
     }
 
     fn run_action(&mut self, action: Action) -> Vec<Effect> {
-        let in_overlay = !matches!(self.overlay, Overlay::None);
         match action {
             Action::Interrupt => {
                 if let Overlay::Approval(_) = self.overlay {
@@ -674,20 +590,6 @@ impl AppState {
                 }
             }
             Action::Quit => self.quit(),
-            // The rest act on the transcript behind the overlay.
-            _ if in_overlay => Vec::new(),
-            Action::ToggleBlock => {
-                self.toggle_selected_or_latest();
-                Vec::new()
-            }
-            Action::ScrollTop => {
-                self.scroll_top = Some(0);
-                Vec::new()
-            }
-            Action::ScrollBottom => {
-                self.scroll_top = None;
-                Vec::new()
-            }
         }
     }
 
@@ -716,7 +618,6 @@ impl AppState {
                     self.set_hint("Cancelling…");
                     vec![Effect::Cancel]
                 } else {
-                    self.selected = None;
                     Vec::new()
                 }
             }
@@ -743,9 +644,6 @@ impl AppState {
                     });
                 }
                 if self.composer.is_empty() {
-                    if let Some(id) = self.selected {
-                        self.toggle(id);
-                    }
                     return Vec::new();
                 }
                 self.submit()
@@ -756,14 +654,6 @@ impl AppState {
                     let completed = format!("/{} ", items[idx].0.name);
                     self.composer.set_text(&completed);
                     self.popup_selected = 0;
-                } else if self.composer.is_empty() {
-                    self.select_step(true);
-                }
-                Vec::new()
-            }
-            KeyCode::BackTab => {
-                if self.composer.is_empty() {
-                    self.select_step(false);
                 }
                 Vec::new()
             }
@@ -782,14 +672,6 @@ impl AppState {
                 } else if !self.composer.down() {
                     self.composer.history_next();
                 }
-                Vec::new()
-            }
-            KeyCode::PageUp => {
-                self.scroll_by(-self.page());
-                Vec::new()
-            }
-            KeyCode::PageDown => {
-                self.scroll_by(self.page());
                 Vec::new()
             }
             KeyCode::Left if ctrl || alt => {
@@ -891,8 +773,9 @@ impl AppState {
             }
             Command::Clear => {
                 self.entries.clear();
-                self.selected = None;
-                self.scroll_top = None;
+                self.flushed = 0;
+                self.flushed_lines = 0;
+                self.needs_screen_clear = true;
                 self.usage = Usage::default();
                 self.close_streams();
                 if self.busy {
@@ -1143,9 +1026,7 @@ mod tests {
         s.apply(AgentEvent::ThinkingDelta("mm".into()));
         s.apply(AgentEvent::TokenDelta("answer".into()));
         assert_eq!(s.entries.len(), 2);
-        assert!(
-            matches!(&s.entries[0].kind, Kind::Thinking { text, expanded: false } if text == "hmmm")
-        );
+        assert!(matches!(&s.entries[0].kind, Kind::Thinking(text) if text == "hmmm"));
         assert!(matches!(&s.entries[1].kind, Kind::Assistant(_)));
         // Later thinking is a new block, not appended to the old one.
         s.apply(AgentEvent::ThinkingDelta("again".into()));
@@ -1287,7 +1168,7 @@ mod tests {
             .map(|e| match &e.kind {
                 Kind::User(_) => "user",
                 Kind::Assistant(_) => "assistant",
-                Kind::Thinking { .. } => "thinking",
+                Kind::Thinking(_) => "thinking",
                 Kind::Tool(_) => "tool",
                 Kind::Notice { .. } => "notice",
             })
@@ -1298,103 +1179,6 @@ mod tests {
         );
         assert_eq!(tool(&s, 3).status, ToolStatus::Ok);
         assert_eq!(tool(&s, 3).output.as_deref(), Some("a.rs:1:abcd | foo"));
-    }
-
-    // ---- collapse / select ------------------------------------------------
-
-    #[test]
-    fn toggle_expands_and_collapses_and_bumps_the_revision() {
-        let mut s = state();
-        s.apply(started("a", "read", serde_json::json!({"path": "x"})));
-        let (id, rev0) = (s.entries[0].id, s.entries[0].rev);
-        s.toggle(id);
-        assert!(tool(&s, 0).expanded);
-        assert!(s.entries[0].rev > rev0);
-        s.toggle(id);
-        assert!(!tool(&s, 0).expanded);
-        // Non-collapsible entries ignore the request.
-        s.apply(AgentEvent::TokenDelta("t".into()));
-        let rev = s.entries[1].rev;
-        let id = s.entries[1].id;
-        s.toggle(id);
-        assert_eq!(s.entries[1].rev, rev);
-    }
-
-    #[test]
-    fn ctrl_o_toggles_the_selected_block_or_else_the_latest_tool() {
-        let mut s = state();
-        s.apply(started("a", "read", serde_json::json!({})));
-        s.apply(started("b", "grep", serde_json::json!({})));
-        s.handle_key(ctrl('o'));
-        assert!(!tool(&s, 0).expanded && tool(&s, 1).expanded, "latest tool");
-
-        s.selected = Some(s.entries[0].id);
-        s.handle_key(ctrl('o'));
-        assert!(tool(&s, 0).expanded, "selected block");
-    }
-
-    #[test]
-    fn a_new_turn_clears_the_selection_so_ctrl_o_targets_the_newest_tool() {
-        let mut s = state();
-        s.apply(started("old", "read", serde_json::json!({})));
-        s.apply(AgentEvent::RunFinished);
-        s.handle_key(ctrl('o')); // expands and selects the old block
-        assert!(s.selected.is_some());
-
-        type_str(&mut s, "next question");
-        s.handle_key(key(KeyCode::Enter));
-        assert_eq!(s.selected, None);
-        s.apply(started("new", "grep", serde_json::json!({})));
-        s.handle_key(ctrl('o'));
-        assert!(tool(&s, 2).expanded, "the newest tool is the target now");
-    }
-
-    #[test]
-    fn tab_cycles_selection_and_enter_toggles_it_when_the_composer_is_empty() {
-        let mut s = state();
-        s.apply(started("a", "read", serde_json::json!({})));
-        s.apply(AgentEvent::TokenDelta("text".into()));
-        s.apply(started("b", "grep", serde_json::json!({})));
-        let (a, b) = (s.entries[0].id, s.entries[2].id);
-        s.apply(AgentEvent::RunFinished); // idle, so Esc clears the selection instead of cancelling
-
-        s.handle_key(key(KeyCode::Tab));
-        assert_eq!(s.selected, Some(b), "starts at the most recent block");
-        s.handle_key(key(KeyCode::Tab));
-        assert_eq!(
-            s.selected,
-            Some(a),
-            "wraps, skipping non-collapsible entries"
-        );
-        s.handle_key(key(KeyCode::BackTab));
-        assert_eq!(s.selected, Some(b));
-
-        s.handle_key(key(KeyCode::Enter));
-        assert!(tool(&s, 2).expanded);
-        s.handle_key(key(KeyCode::Esc));
-        assert_eq!(s.selected, None);
-    }
-
-    #[test]
-    fn scrolling_pins_the_view_and_returns_to_following_at_the_bottom() {
-        let mut s = state();
-        s.view.total_lines = 100;
-        s.view.viewport_h = 20;
-        assert_eq!(s.scroll_top, None);
-        s.scroll_by(-5);
-        assert_eq!(s.scroll_top, Some(75));
-        s.scroll_by(-1000);
-        assert_eq!(s.scroll_top, Some(0));
-        s.scroll_by(1000);
-        assert_eq!(
-            s.scroll_top, None,
-            "reaching the end re-attaches to the tail"
-        );
-
-        s.handle_key(key(KeyCode::PageUp));
-        assert_eq!(s.scroll_top, Some(61));
-        s.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
-        assert_eq!(s.scroll_top, None);
     }
 
     // ---- composer / commands ---------------------------------------------
@@ -1509,6 +1293,7 @@ mod tests {
         let effects = s.handle_key(key(KeyCode::Enter));
         assert_eq!(effects, [Effect::Clear]);
         assert!(s.entries.is_empty() && s.usage == Usage::default() && !s.busy);
+        assert!(s.needs_screen_clear, "the terminal screen is wiped too");
 
         // The cancelled run's trailing events must not repopulate the screen.
         s.apply(AgentEvent::TokenDelta("late".into()));
@@ -1806,22 +1591,6 @@ mod tests {
         type_str(&mut s, "/help");
         s.handle_key(key(KeyCode::Enter));
         assert_eq!(s.handle_key(ctrl('d')), [Effect::Quit]);
-    }
-
-    #[test]
-    fn transcript_shortcuts_do_nothing_behind_an_overlay() {
-        let mut s = state();
-        s.view.total_lines = 100;
-        s.view.viewport_h = 20;
-        type_str(&mut s, "/help");
-        s.handle_key(key(KeyCode::Enter));
-        s.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL));
-        assert_eq!(s.scroll_top, None);
-        s.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        s.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL));
-        assert_eq!(s.scroll_top, Some(0));
-        s.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
-        assert_eq!(s.scroll_top, None);
     }
 
     #[test]

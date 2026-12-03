@@ -8,6 +8,7 @@ mod app;
 mod commands;
 mod editor;
 mod fuzzy;
+mod inline;
 mod keymap;
 mod login;
 mod markdown;
@@ -15,6 +16,7 @@ mod render;
 mod state;
 mod status;
 mod terminal;
+mod transcript;
 
 use std::path::PathBuf;
 

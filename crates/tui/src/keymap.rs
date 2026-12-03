@@ -17,10 +17,6 @@ pub enum Action {
     /// Cancel the running turn (and close any overlay).
     Interrupt,
     Quit,
-    /// Expand or collapse the selected (else latest) tool/thinking block.
-    ToggleBlock,
-    ScrollTop,
-    ScrollBottom,
 }
 
 impl Action {
@@ -29,9 +25,6 @@ impl Action {
         match self {
             Self::Interrupt => "cancel the running turn",
             Self::Quit => "quit (when the input is empty)",
-            Self::ToggleBlock => "expand or collapse a tool / thinking block",
-            Self::ScrollTop => "jump to the start of the transcript",
-            Self::ScrollBottom => "jump to the latest output",
         }
     }
 }
@@ -74,9 +67,6 @@ const fn bind(keys: &'static str, action: Action, when: When) -> Binding {
 const BINDINGS: &[Binding] = &[
     bind("ctrl+c", Action::Interrupt, When::Always),
     bind("ctrl+d", Action::Quit, When::InputEmpty),
-    bind("ctrl+o", Action::ToggleBlock, When::Always),
-    bind("ctrl+home", Action::ScrollTop, When::Always),
-    bind("ctrl+end", Action::ScrollBottom, When::Always),
 ];
 
 const MODS: KeyModifiers = KeyModifiers::CONTROL
@@ -341,7 +331,6 @@ mod tests {
         };
         assert_eq!(find("cancel"), Some("Ctrl+C"));
         assert_eq!(find("quit"), Some("Ctrl+D"));
-        assert_eq!(find("latest"), Some("Ctrl+End"));
         let mut descriptions: Vec<&str> = rows.iter().map(|(_, d)| *d).collect();
         let n = descriptions.len();
         descriptions.sort_unstable();

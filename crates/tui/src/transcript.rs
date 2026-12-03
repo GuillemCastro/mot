@@ -1,0 +1,753 @@
+//! The transcript as terminal lines: one wrapped block per entry, plus the
+//! plan that decides which lines are final (they go to the terminal's own
+//! scrollback exactly once) and which are still live (redrawn in place).
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
+
+use crate::markdown::{self, dim, wrap};
+use crate::state::{AppState, Entry, EntryId, Kind, ToolEntry, ToolStatus};
+
+pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// Preview rows under a settled tool header, by kind of output.
+const ERROR_PREVIEW: usize = 6;
+const DIFF_PREVIEW: usize = 12;
+const OUTPUT_PREVIEW: usize = 5;
+
+/// Cached wrapped lines per transcript entry.
+pub struct ViewCache {
+    entries: HashMap<EntryId, Cached>,
+    start: Instant,
+}
+
+struct Cached {
+    rev: u64,
+    width: usize,
+    frame: usize,
+    lines: Vec<Line<'static>>,
+}
+
+impl Default for ViewCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            start: Instant::now(),
+        }
+    }
+}
+
+impl ViewCache {
+    /// Spinner frame for `now` (advances ~12 times a second).
+    pub fn frame(&self, now: Instant) -> usize {
+        (now.duration_since(self.start).as_millis() / 80) as usize
+    }
+}
+
+pub fn spinner(frame: usize) -> &'static str {
+    SPINNER[frame % SPINNER.len()]
+}
+
+/// Entries that sit directly under each other without a blank row between.
+fn compact(entry: &Entry) -> bool {
+    matches!(
+        entry.kind,
+        Kind::Tool(_) | Kind::Thinking(_) | Kind::Notice { .. }
+    )
+}
+
+/// Still changing: a streaming answer or thinking block, or a running tool.
+fn is_live(state: &AppState, idx: usize) -> bool {
+    match &state.entries[idx].kind {
+        Kind::Tool(t) => t.status == ToolStatus::Running,
+        Kind::Assistant(_) | Kind::Thinking(_) => state.busy && idx + 1 == state.entries.len(),
+        _ => false,
+    }
+}
+
+/// What a frame shows of the transcript.
+pub struct Plan {
+    /// Final lines, in order, that have not been handed to the terminal yet.
+    pub scrollback: Vec<Line<'static>>,
+    /// Lines to draw (and redraw) in the live area, at most the budget.
+    pub tail: Vec<Line<'static>>,
+}
+
+fn welcome() -> Vec<Line<'static>> {
+    vec![
+        Line::from(Span::styled(
+            "mot",
+            Style::new().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "Type a message and press Enter. / opens commands, Ctrl+D quits.",
+            dim(),
+        )),
+    ]
+}
+
+/// Lines of entry `idx` including the blank row separating it from the
+/// previous entry.
+fn block(
+    state: &AppState,
+    cache: &mut ViewCache,
+    idx: usize,
+    width: usize,
+    frame_no: usize,
+) -> Vec<Line<'static>> {
+    let entry = &state.entries[idx];
+    let streaming =
+        state.busy && idx + 1 == state.entries.len() && matches!(entry.kind, Kind::Thinking(_));
+    let running = matches!(&entry.kind, Kind::Tool(t) if t.status == ToolStatus::Running);
+    let frame = if running || streaming { frame_no } else { 0 };
+    let fresh = cache
+        .entries
+        .get(&entry.id)
+        .is_some_and(|c| c.rev == entry.rev && c.width == width && c.frame == frame);
+    if !fresh {
+        let lines = entry_lines(entry, width, frame, streaming);
+        cache.entries.insert(
+            entry.id,
+            Cached {
+                rev: entry.rev,
+                width,
+                frame,
+                lines,
+            },
+        );
+    }
+    let lines = &cache.entries[&entry.id].lines;
+    let mut out = Vec::with_capacity(lines.len() + 1);
+    if idx > 0 && !(compact(&state.entries[idx - 1]) && compact(entry)) {
+        out.push(Line::default());
+    }
+    out.extend(lines.iter().cloned());
+    out
+}
+
+/// Decide what this frame writes to the scrollback and what stays live.
+///
+/// Entries before the first live one are settled and flushed whole, in order.
+/// The rest is the live tail; when it is taller than `budget`, its head is
+/// flushed too (a long answer scrolls into history while it streams).
+/// `settle_all` treats everything as final (used when quitting).
+pub fn plan(
+    state: &mut AppState,
+    cache: &mut ViewCache,
+    width: u16,
+    budget: usize,
+    now: Instant,
+    settle_all: bool,
+) -> Plan {
+    let width = width as usize;
+    let frame_no = cache.frame(now);
+    let n = state.entries.len();
+    if n == 0 {
+        let mut tail = welcome();
+        tail.truncate(budget);
+        return Plan {
+            scrollback: Vec::new(),
+            tail,
+        };
+    }
+    let first_live = if settle_all {
+        n
+    } else {
+        (state.flushed..n).find(|&i| is_live(state, i)).unwrap_or(n)
+    };
+
+    let mut scrollback = Vec::new();
+    while state.flushed < first_live {
+        let lines = block(state, cache, state.flushed, width, frame_no);
+        scrollback.extend(lines.into_iter().skip(state.flushed_lines));
+        state.flushed += 1;
+        state.flushed_lines = 0;
+    }
+
+    let mut tail: Vec<Line<'static>> = Vec::new();
+    let mut lens: Vec<usize> = Vec::new();
+    for i in state.flushed..n {
+        let skip = if i == state.flushed {
+            state.flushed_lines
+        } else {
+            0
+        };
+        let lines = block(state, cache, i, width, frame_no);
+        let before = tail.len();
+        tail.extend(lines.into_iter().skip(skip));
+        lens.push(tail.len() - before);
+    }
+    if tail.len() > budget {
+        let mut excess = tail.len() - budget;
+        scrollback.extend(tail.drain(..excess));
+        for len in lens {
+            if excess >= len {
+                excess -= len;
+                state.flushed += 1;
+                state.flushed_lines = 0;
+            } else {
+                state.flushed_lines += excess;
+                break;
+            }
+        }
+    }
+
+    // Entries in scrollback never need their lines again.
+    let keep_from = state.entries.get(state.flushed).map_or(u64::MAX, |e| e.id);
+    cache.entries.retain(|id, _| *id >= keep_from);
+    Plan { scrollback, tail }
+}
+
+/// Wrapped lines for one entry (no surrounding blank rows). Settled tool and
+/// thinking entries have one fixed compact form.
+fn entry_lines(entry: &Entry, width: usize, frame: usize, streaming: bool) -> Vec<Line<'static>> {
+    match &entry.kind {
+        Kind::User(text) => {
+            let bar = Span::styled("▎ ", Style::new().fg(Color::Cyan));
+            let mut out = Vec::new();
+            for raw in text.split('\n') {
+                let spans = vec![Span::styled(
+                    raw.to_string(),
+                    Style::new().add_modifier(Modifier::BOLD),
+                )];
+                out.extend(wrap(
+                    spans,
+                    width,
+                    std::slice::from_ref(&bar),
+                    std::slice::from_ref(&bar),
+                ));
+            }
+            out
+        }
+        Kind::Assistant(text) => {
+            let pad = Span::raw("  ");
+            markdown::render(text, width.saturating_sub(2))
+                .into_iter()
+                .map(|mut l| {
+                    l.spans.insert(0, pad.clone());
+                    l
+                })
+                .collect()
+        }
+        Kind::Thinking(text) => {
+            let words = text.split_whitespace().count();
+            let lead = if streaming { spinner(frame) } else { "▸" };
+            let style = dim().add_modifier(Modifier::ITALIC);
+            vec![Line::from(Span::styled(
+                format!("{lead} thinking ({words} words)"),
+                style,
+            ))]
+        }
+        Kind::Tool(t) => tool_lines(t, width, frame),
+        Kind::Notice { text, error } => {
+            let (mark, style) = if *error {
+                ("✗ ", Style::new().fg(Color::Red))
+            } else {
+                ("· ", dim())
+            };
+            let lead = Span::styled(mark, style);
+            let rest = Span::raw("  ");
+            wrap(
+                vec![Span::styled(text.clone(), style)],
+                width,
+                std::slice::from_ref(&lead),
+                std::slice::from_ref(&rest),
+            )
+        }
+    }
+}
+
+/// One-line description of a call's most telling argument.
+fn summarize_call(input: &serde_json::Value) -> String {
+    let text = |key: &str| input.get(key).and_then(|v| v.as_str());
+    // `pattern` wins over `path`: for grep/glob the path only scopes the search.
+    let primary = text("pattern").or_else(|| {
+        ["path", "file_path", "command", "query", "url", "name"]
+            .iter()
+            .find_map(|k| text(k))
+    });
+    let Some(primary) = primary else {
+        return truncate(&input.to_string(), 80);
+    };
+    let mut s = primary.lines().next().unwrap_or("").to_string();
+    if text("pattern").is_some() {
+        if let Some(path) = text("path") {
+            s.push_str(&format!(" in {path}"));
+        }
+        if let Some(glob) = text("glob") {
+            s.push_str(&format!(" ({glob})"));
+        }
+    }
+    truncate(&s, 80)
+}
+
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn format_duration(d: Duration) -> String {
+    if d.as_millis() >= 1000 {
+        format!("{:.1}s", d.as_secs_f64())
+    } else {
+        format!("{}ms", d.as_millis())
+    }
+}
+
+fn is_diff(output: &str) -> bool {
+    output.lines().any(|l| l.starts_with("@@ "))
+}
+
+/// `(42 lines)` for text output, `(+3 -1)` for diffs.
+fn output_meta(output: &str) -> String {
+    if is_diff(output) {
+        let added = output
+            .lines()
+            .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+            .count();
+        let removed = output
+            .lines()
+            .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+            .count();
+        format!("(+{added} -{removed})")
+    } else {
+        let n = output.lines().count();
+        format!("({n} line{})", if n == 1 { "" } else { "s" })
+    }
+}
+
+/// Indented preview rows of `output`: at most `max` rows, then a dim
+/// `… +K more lines` for the source lines that did not fit.
+fn preview(
+    out: &mut Vec<Line<'static>>,
+    output: &str,
+    width: usize,
+    max: usize,
+    style_for: &dyn Fn(&str) -> Style,
+) {
+    let indent = "  ";
+    let avail = width.saturating_sub(indent.len()).max(1);
+    let total = output.lines().count();
+    let start = out.len();
+    let mut shown = 0;
+    for line in output.lines() {
+        let pieces = markdown::hard_wrap(line, avail);
+        if out.len() - start + pieces.len().max(1) > max && shown > 0 {
+            break;
+        }
+        let style = style_for(line);
+        for piece in pieces.into_iter().take(max - (out.len() - start)) {
+            out.push(Line::from(vec![
+                Span::raw(indent),
+                Span::styled(piece, style),
+            ]));
+        }
+        shown += 1;
+        if out.len() - start >= max {
+            break;
+        }
+    }
+    if shown < total {
+        out.push(Line::from(vec![
+            Span::raw(indent),
+            Span::styled(format!("… +{} more lines", total - shown), dim()),
+        ]));
+    }
+}
+
+fn tool_lines(t: &ToolEntry, width: usize, frame: usize) -> Vec<Line<'static>> {
+    let (lead, lead_style) = match t.status {
+        ToolStatus::Running => (spinner(frame), Style::new().fg(Color::Yellow)),
+        ToolStatus::Ok => ("▸", dim()),
+        ToolStatus::Error => ("✗", Style::new().fg(Color::Red)),
+    };
+    let name_style = Style::new()
+        .fg(if t.status == ToolStatus::Error {
+            Color::Red
+        } else {
+            Color::Cyan
+        })
+        .add_modifier(Modifier::BOLD);
+
+    let mut meta = String::new();
+    match (&t.status, &t.output) {
+        (ToolStatus::Running, _) => {
+            let e = t.started.elapsed();
+            if e >= Duration::from_secs(1) {
+                meta = format!(" · {}", format_duration(e));
+            }
+        }
+        (_, Some(out)) if !out.is_empty() => {
+            meta = format!(" {}", output_meta(out));
+            if let Some(took) = t.took
+                && took >= Duration::from_secs(1)
+            {
+                meta.push_str(&format!(" · {}", format_duration(took)));
+            }
+        }
+        _ => {}
+    }
+    let header_budget = width.saturating_sub(name_style_len(&t.name) + meta.width() + 4);
+    let summary = truncate(&summarize_call(&t.input), header_budget.max(10));
+    let mut out = vec![Line::from(vec![
+        Span::styled(format!("{lead} "), lead_style),
+        Span::styled(format!("[{}]", t.name), name_style),
+        Span::raw(" "),
+        Span::raw(summary),
+        Span::styled(meta, dim()),
+    ])];
+
+    let Some(output) = t.output.as_deref().filter(|o| !o.is_empty()) else {
+        return out;
+    };
+    match t.status {
+        ToolStatus::Running => {}
+        ToolStatus::Error => preview(&mut out, output, width, ERROR_PREVIEW, &|_| {
+            Style::new().fg(Color::Red)
+        }),
+        ToolStatus::Ok => match t.name.as_str() {
+            "edit" => preview(&mut out, output, width, DIFF_PREVIEW, &markdown::diff_style),
+            "bash" | "grep" => preview(&mut out, output, width, OUTPUT_PREVIEW, &|_| dim()),
+            _ => {}
+        },
+    }
+    out
+}
+
+fn name_style_len(name: &str) -> usize {
+    name.width() + 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppState;
+    use crate::{AuthEntry, AuthSource, CredentialKind, TuiConfig};
+    use mot_core::AgentEvent;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn state() -> AppState {
+        AppState::new(&TuiConfig {
+            model: "m".into(),
+            session_id: "s".into(),
+            cwd: PathBuf::from("/work/mot"),
+            history: Vec::new(),
+            auth: vec![AuthEntry {
+                provider: "anthropic".into(),
+                source: AuthSource::Keyring(CredentialKind::OAuth),
+            }],
+            auth_provider: "anthropic".into(),
+        })
+    }
+
+    fn text(lines: &[Line<'_>]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    fn step(s: &mut AppState, cache: &mut ViewCache, budget: usize) -> Plan {
+        plan(s, cache, 40, budget, Instant::now(), false)
+    }
+
+    /// Every line of the transcript, rendered from scratch.
+    fn full(s: &AppState) -> Vec<String> {
+        let mut cache = ViewCache::default();
+        let mut out = Vec::new();
+        for i in 0..s.entries.len() {
+            out.extend(text(&block(s, &mut cache, i, 40, 0)));
+        }
+        out
+    }
+
+    fn tool_done(
+        s: &mut AppState,
+        id: &str,
+        name: &str,
+        input: serde_json::Value,
+        out: &str,
+        err: bool,
+    ) {
+        s.apply(AgentEvent::ToolCallStarted {
+            id: id.into(),
+            name: name.into(),
+            input,
+        });
+        s.apply(AgentEvent::ToolCallFinished {
+            id: id.into(),
+            output: out.into(),
+            is_error: err,
+        });
+        s.apply(AgentEvent::RunFinished);
+    }
+
+    #[test]
+    fn settled_entries_flush_once_and_in_order() {
+        let mut s = state();
+        let mut cache = ViewCache::default();
+        s.push_notice("one", false);
+        s.push_notice("two", true);
+        let p = step(&mut s, &mut cache, 10);
+        assert_eq!(text(&p.scrollback), ["· one", "✗ two"]);
+        assert!(p.tail.is_empty());
+        let p = step(&mut s, &mut cache, 10);
+        assert!(p.scrollback.is_empty() && p.tail.is_empty());
+        s.push_notice("three", false);
+        let p = step(&mut s, &mut cache, 10);
+        assert_eq!(text(&p.scrollback), ["· three"]);
+    }
+
+    #[test]
+    fn a_running_tool_stays_live_and_blocks_later_entries() {
+        let mut s = state();
+        let mut cache = ViewCache::default();
+        s.push_notice("before", false);
+        s.apply(AgentEvent::ToolCallStarted {
+            id: "a".into(),
+            name: "bash".into(),
+            input: json!({"command": "sleep 9"}),
+        });
+        s.push_notice("after", false);
+        let p = step(&mut s, &mut cache, 10);
+        assert_eq!(text(&p.scrollback), ["· before"]);
+        let tail = text(&p.tail);
+        assert!(
+            tail[0].contains("[bash] sleep 9") && tail[1] == "· after",
+            "{tail:?}"
+        );
+        assert_eq!(s.flushed, 1);
+
+        s.apply(AgentEvent::ToolCallFinished {
+            id: "a".into(),
+            output: "done".into(),
+            is_error: false,
+        });
+        let p = step(&mut s, &mut cache, 10);
+        let flushed = text(&p.scrollback);
+        assert!(
+            flushed[0].contains("[bash] sleep 9 (1 line)"),
+            "{flushed:?}"
+        );
+        assert_eq!(flushed.last().unwrap(), "· after");
+        assert!(p.tail.is_empty());
+    }
+
+    #[test]
+    fn separators_between_neighbours_survive_the_flush_boundary() {
+        let mut s = state();
+        let mut cache = ViewCache::default();
+        s.push_notice("note", false);
+        s.apply(AgentEvent::TokenDelta("answer".into())); // live (busy)
+        let p = step(&mut s, &mut cache, 10);
+        assert_eq!(text(&p.scrollback), ["· note"]);
+        assert_eq!(
+            text(&p.tail),
+            ["", "  answer"],
+            "separator belongs to the block"
+        );
+        s.apply(AgentEvent::RunFinished);
+        let p = step(&mut s, &mut cache, 10);
+        assert_eq!(text(&p.scrollback), ["", "  answer"]);
+    }
+
+    #[test]
+    fn streaming_overflow_flushes_head_lines_without_gaps_or_duplicates() {
+        let mut seed = 12345u32;
+        let mut rand = move |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % n
+        };
+        for budget in [1usize, 2, 3, 5, 8, 40] {
+            let mut s = state();
+            let mut cache = ViewCache::default();
+            let mut written: Vec<String> = Vec::new();
+            s.push_notice("head", false);
+            s.apply(AgentEvent::TokenDelta("start\n\n".into()));
+            for i in 0..60 {
+                let delta = match rand(4) {
+                    0 => format!("para {i} words words words words\n\n"),
+                    1 => format!("word{i} "),
+                    2 => "\n\n".to_string(),
+                    _ => format!("- item {i}\n"),
+                };
+                s.apply(AgentEvent::TokenDelta(delta));
+                if rand(3) == 0 {
+                    let p = step(&mut s, &mut cache, budget);
+                    assert!(p.tail.len() <= budget);
+                    written.extend(text(&p.scrollback));
+                    let mut now = written.clone();
+                    now.extend(text(&p.tail));
+                    assert_eq!(now, full(&s), "budget {budget}, delta {i}");
+                }
+            }
+            s.apply(AgentEvent::RunFinished);
+            let p = step(&mut s, &mut cache, budget);
+            written.extend(text(&p.scrollback));
+            written.extend(text(&p.tail));
+            assert_eq!(written, full(&s), "budget {budget}");
+            assert_eq!(s.flushed, s.entries.len() - usize::from(!p.tail.is_empty()));
+        }
+    }
+
+    #[test]
+    fn settle_all_flushes_everything_that_is_still_live() {
+        let mut s = state();
+        let mut cache = ViewCache::default();
+        s.apply(AgentEvent::TokenDelta("partial".into()));
+        let p = plan(&mut s, &mut cache, 40, 10, Instant::now(), true);
+        assert_eq!(text(&p.scrollback), ["  partial"]);
+        assert!(p.tail.is_empty());
+    }
+
+    #[test]
+    fn clear_resets_the_flush_bookkeeping() {
+        let mut s = state();
+        let mut cache = ViewCache::default();
+        s.push_notice("old", false);
+        step(&mut s, &mut cache, 10);
+        assert_eq!(s.flushed, 1);
+        for c in "/clear".chars() {
+            s.handle_key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char(c),
+                crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+        s.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!((s.flushed, s.flushed_lines), (0, 0));
+        assert!(s.needs_screen_clear);
+        s.push_notice("new", false);
+        let p = step(&mut s, &mut cache, 10);
+        assert_eq!(
+            text(&p.scrollback),
+            ["· new"],
+            "no stale separator or cache"
+        );
+    }
+
+    #[test]
+    fn empty_transcript_shows_the_welcome_hint_in_the_live_tail() {
+        let mut s = state();
+        s.entries.clear();
+        let mut cache = ViewCache::default();
+        let p = step(&mut s, &mut cache, 10);
+        assert_eq!(text(&p.tail)[0], "mot");
+        assert!(p.scrollback.is_empty());
+        assert_eq!(step(&mut s, &mut cache, 1).tail.len(), 1);
+    }
+
+    #[test]
+    fn thinking_settles_to_a_single_header_line() {
+        let mut s = state();
+        s.apply(AgentEvent::ThinkingDelta("one two three four five".into()));
+        let lines = entry_lines(&s.entries[0], 40, 0, false);
+        assert_eq!(text(&lines), ["▸ thinking (5 words)"]);
+    }
+
+    #[test]
+    fn failed_tools_preview_up_to_six_red_lines() {
+        let mut s = state();
+        let out: String = (1..=9).map(|i| format!("err {i}\n")).collect();
+        tool_done(&mut s, "a", "read", json!({"path": "x"}), &out, true);
+        let lines = entry_lines(&s.entries[0], 40, 0, false);
+        let t = text(&lines);
+        assert!(t[0].starts_with("✗ [read] x"));
+        assert_eq!(t.len(), 1 + 6 + 1, "{t:?}");
+        assert_eq!(t[1], "  err 1");
+        assert_eq!(t[7], "  … +3 more lines");
+        assert_eq!(lines[1].spans[1].style.fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn edit_previews_show_the_colored_diff_up_to_twelve_lines() {
+        let mut s = state();
+        let mut out = String::from("Replaced lines\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c");
+        let lines = |s: &AppState| entry_lines(&s.entries[0], 60, 0, false);
+        tool_done(&mut s, "a", "edit", json!({"path": "f.txt"}), &out, false);
+        let l = lines(&s);
+        let t = text(&l);
+        assert_eq!(t[0], "▸ [edit] f.txt (+1 -1)");
+        assert_eq!(t.len(), 1 + 6);
+        let color = |needle: &str| {
+            let i = t.iter().position(|x| x.contains(needle)).unwrap();
+            l[i].spans[1].style.fg
+        };
+        assert_eq!(color("-b"), Some(Color::Red));
+        assert_eq!(color("+B"), Some(Color::Green));
+        assert_eq!(color("@@ -1,3"), Some(Color::Cyan));
+
+        let mut s = state();
+        out.push_str(&"\n x".repeat(30));
+        tool_done(&mut s, "a", "edit", json!({"path": "f.txt"}), &out, false);
+        let t = text(&lines(&s));
+        assert_eq!(t.len(), 1 + 12 + 1);
+        assert!(t.last().unwrap().starts_with("  … +"));
+    }
+
+    #[test]
+    fn bash_and_grep_preview_five_dim_lines_and_other_tools_none() {
+        for (name, expect) in [("bash", 5 + 1), ("grep", 5 + 1), ("read", 0), ("glob", 0)] {
+            let mut s = state();
+            let out: String = (1..=8).map(|i| format!("row {i}\n")).collect();
+            tool_done(&mut s, "a", name, json!({"pattern": "p"}), &out, false);
+            let t = text(&entry_lines(&s.entries[0], 40, 0, false));
+            assert_eq!(t.len(), 1 + expect, "{name}: {t:?}");
+            if expect > 0 {
+                assert_eq!(t[5], "  row 5");
+                assert_eq!(t[6], "  … +3 more lines");
+            }
+        }
+    }
+
+    #[test]
+    fn running_tools_show_only_the_header() {
+        let mut s = state();
+        s.apply(AgentEvent::ToolCallStarted {
+            id: "a".into(),
+            name: "bash".into(),
+            input: json!({"command": "ls"}),
+        });
+        assert_eq!(entry_lines(&s.entries[0], 40, 0, false).len(), 1);
+    }
+
+    #[test]
+    fn long_preview_lines_wrap_within_the_row_budget() {
+        let mut s = state();
+        let out = "x".repeat(200);
+        tool_done(&mut s, "a", "bash", json!({"command": "c"}), &out, false);
+        let t = text(&entry_lines(&s.entries[0], 30, 0, false));
+        assert!(t.len() <= 1 + 5, "{t:?}");
+        assert!(t.iter().all(|l| l.chars().count() <= 30));
+    }
+
+    #[test]
+    fn summarize_call_picks_the_most_telling_argument() {
+        assert_eq!(
+            summarize_call(&json!({"path": "a.rs", "offset": 3})),
+            "a.rs"
+        );
+        assert_eq!(
+            summarize_call(&json!({"pattern": "foo", "path": "src", "glob": "*.rs"})),
+            "foo in src (*.rs)"
+        );
+        assert_eq!(summarize_call(&json!({"command": "ls\nmore"})), "ls");
+        assert_eq!(summarize_call(&json!({"x": 1})), r#"{"x":1}"#);
+        assert!(
+            summarize_call(&json!({"command": "x".repeat(300)}))
+                .chars()
+                .count()
+                <= 80
+        );
+    }
+}

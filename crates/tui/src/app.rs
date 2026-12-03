@@ -1,5 +1,5 @@
 //! The event loop: terminal input, agent events and frame timing in one
-//! `select!`, so typing and scrolling never wait on the backend.
+//! `select!`, so typing never waits on the backend.
 
 use std::io;
 use std::time::{Duration, Instant};
@@ -7,16 +7,16 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, EventStream, KeyEventKind};
 use futures_util::StreamExt;
 use mot_core::{AgentEvent, ModelInfo, ToolSpec};
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::time::{MissedTickBehavior, interval};
 
+use crate::inline::InlineRenderer;
 use crate::login::AuthReply;
-use crate::render::{ViewCache, draw};
+use crate::render::Offscreen;
 use crate::state::{AppState, Effect};
 use crate::terminal::TerminalGuard;
+use crate::transcript::ViewCache;
 use crate::{TuiConfig, UiCommand};
 
 /// ~60 fps.
@@ -49,6 +49,24 @@ fn forward<T: Send + 'static>(
     });
 }
 
+/// Draw one frame: wipe the screen first if `/clear` asked for it, then write
+/// the transcript lines that became final and redraw the live area.
+fn draw_frame(
+    renderer: &mut InlineRenderer<io::Stdout>,
+    offscreen: &mut Offscreen,
+    state: &mut AppState,
+    cache: &mut ViewCache,
+    size: (u16, u16),
+    now: Instant,
+    settle_all: bool,
+) -> io::Result<()> {
+    if std::mem::take(&mut state.needs_screen_clear) {
+        renderer.clear_screen()?;
+    }
+    let frame = offscreen.render(state, cache, size.0, size.1, now, settle_all);
+    renderer.present(&frame.scrollback, frame.buffer, frame.cursor)
+}
+
 /// Run the interface until the user quits. Returns when the terminal has
 /// been restored.
 pub async fn run(
@@ -57,7 +75,10 @@ pub async fn run(
     commands: UnboundedSender<UiCommand>,
 ) -> io::Result<()> {
     let _guard = TerminalGuard::enter()?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    // An ioctl, not a query to the terminal: it works in any pty.
+    let mut size = crossterm::terminal::size().unwrap_or((80, 24));
+    let mut renderer = InlineRenderer::new(io::stdout(), size.0);
+    let mut offscreen = Offscreen::default();
 
     let mut state = AppState::new(&config);
     let mut cache = ViewCache::default();
@@ -77,7 +98,15 @@ pub async fn run(
     loop {
         if dirty && last_draw.elapsed() >= FRAME {
             let now = Instant::now();
-            terminal.draw(|f| draw(f, &mut state, &mut cache, now))?;
+            draw_frame(
+                &mut renderer,
+                &mut offscreen,
+                &mut state,
+                &mut cache,
+                size,
+                now,
+                false,
+            )?;
             dirty = false;
             last_draw = now;
         }
@@ -96,7 +125,11 @@ pub async fn run(
                             effects = state.handle_key(k);
                         }
                         Event::Paste(text) => state.handle_paste(&text),
-                        _ => {} // resize is picked up by the next draw
+                        Event::Resize(w, h) => {
+                            size = (w, h);
+                            renderer.resize(w);
+                        }
+                        _ => {}
                     }
                 }
                 Some(Err(e)) => return Err(e),
@@ -223,5 +256,16 @@ pub async fn run(
             }
         }
     }
-    Ok(())
+    // Everything still live becomes final, then the live area goes away so
+    // the shell continues right below the transcript.
+    draw_frame(
+        &mut renderer,
+        &mut offscreen,
+        &mut state,
+        &mut cache,
+        size,
+        Instant::now(),
+        true,
+    )?;
+    renderer.finish()
 }

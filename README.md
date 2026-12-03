@@ -147,11 +147,9 @@ mot logout --all                     # remove every stored credential
 | `Esc` | cancel the running turn |
 | `Ctrl+C` | cancel the running turn (never quits) |
 | `Ctrl+D` | quit when the input is empty, otherwise delete forward |
-| `Tab` / `Shift+Tab` | select a tool or thinking block (empty input) |
-| `Enter` / `Ctrl+O` / click | expand or collapse the selected block |
-| `PageUp` / `PageDown` / wheel | scroll the transcript |
-| `Ctrl+End` | jump to the latest output |
 | `//text` | send a message that starts with `/` |
+
+The UI is inline: scrolling, text selection and copy/paste are the terminal's own, and finished output stays in its scrollback.
 
 | Command | Description |
 |---|---|

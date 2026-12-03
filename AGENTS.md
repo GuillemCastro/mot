@@ -25,7 +25,7 @@ Goals: sub-millisecond startup, minimal time-to-first-token, clean module bounda
 
 ## Design rules
 
-- TUI input is declarative: slash commands live in `commands.rs`, global shortcuts in the `keymap.rs` binding table (chord, `Action`, `When`). Handlers react to actions, never to raw chords, and `/help` is generated from both tables. The TUI does not capture the mouse: text selection, copy and paste belong to the terminal.
+- TUI input is declarative: slash commands live in `commands.rs`, global shortcuts in the `keymap.rs` binding table (chord, `Action`, `When`). Handlers react to actions, never to raw chords, and `/help` is generated from both tables. The TUI is inline: no alternate screen and no mouse capture, so scrolling, text selection, copy and paste belong to the terminal. Settled transcript entries are written to the terminal's scrollback once; only a small live area (streaming tail, overlay, composer, status) is redrawn, using relative cursor movement only.
 - Core is headless: everything observable flows out as `AgentEvent`; the TUI is a pure function of those events plus input state.
 - Tools implement `mot_core::Tool` and are registered in `ToolRegistry` (`HashMap<String, Arc<dyn Tool>>`). Subagent tool sets come from `registry.subset(&allowed_tools)`.
 - `read` prefixes lines `<line_num>:<4_char_xxhash> | <content>`. `edit` targets `start_anchor`/`end_anchor` (`line:hash`), verifies against disk before mutating, and on mismatch returns fresh hashes without writing.

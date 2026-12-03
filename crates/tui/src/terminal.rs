@@ -1,6 +1,7 @@
-//! Raw-mode / alternate-screen setup with guaranteed teardown.
+//! Raw-mode setup with guaranteed teardown. The UI is inline: there is no
+//! alternate screen to enter or leave.
 
-use std::io;
+use std::io::{self, Write};
 use std::panic;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,9 +12,7 @@ use crossterm::event::{
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 
 /// Whether the terminal is currently in our mode; makes `restore` idempotent
 /// so the guard, the panic hook and error paths can all call it.
@@ -24,11 +23,14 @@ pub struct TerminalGuard;
 
 impl TerminalGuard {
     pub fn enter() -> io::Result<Self> {
+        // Windows consoles need virtual-terminal output switched on.
+        #[cfg(windows)]
+        let _ = crossterm::ansi_support::supports_ansi();
         enable_raw_mode()?;
         let mut out = io::stdout();
         // Mouse reporting stays off on purpose: the terminal's own selection,
         // copy and paste keep working as in any other program.
-        if let Err(e) = execute!(out, EnterAlternateScreen, EnableBracketedPaste) {
+        if let Err(e) = execute!(out, EnableBracketedPaste) {
             let _ = disable_raw_mode();
             return Err(e);
         }
@@ -60,7 +62,6 @@ pub fn restore() {
         out,
         PopKeyboardEnhancementFlags,
         DisableBracketedPaste,
-        LeaveAlternateScreen,
         Show
     );
     let _ = disable_raw_mode();
@@ -74,6 +75,8 @@ fn install_panic_hook() {
         let previous = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
             restore();
+            // The cursor may sit inside the live area: start the message on a fresh line.
+            let _ = io::stdout().write_all(b"\r\n");
             previous(info);
         }));
     });
