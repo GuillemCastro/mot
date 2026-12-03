@@ -74,6 +74,9 @@ impl Offscreen {
         };
         let composer_h = (rows as u16 + 2).min(h.saturating_sub(1));
         let avail = h.saturating_sub(composer_h + 1);
+        // One blank row between the transcript and what follows it.
+        let pad_h = u16::from(avail >= 2);
+        let avail = avail - pad_h;
 
         // Shrink order when short of rows: transcript tail, popup, overlay.
         let overlay_h = want_overlay(state, w).min(avail);
@@ -94,14 +97,15 @@ impl Offscreen {
 
         let Plan { scrollback, tail } = plan(state, cache, w, budget, now, settle_all);
         let tail_h = tail.len() as u16;
-        let live_h = tail_h + overlay_h + popup_h + composer_h + 1;
+        let live_h = tail_h + pad_h + overlay_h + popup_h + composer_h + 1;
         let frame_no = cache.frame(now);
 
         self.term.backend_mut().resize(w, live_h);
         let mut cursor = None;
         let done = self.term.draw(|f| {
-            let [tail_a, overlay_a, popup_a, composer_a, status_a] = Layout::vertical([
+            let [tail_a, _, overlay_a, popup_a, composer_a, status_a] = Layout::vertical([
                 Constraint::Length(tail_h),
+                Constraint::Length(pad_h),
                 Constraint::Length(overlay_h),
                 Constraint::Length(popup_h),
                 Constraint::Length(composer_h),
@@ -1275,9 +1279,10 @@ mod tests {
         s.apply(AgentEvent::TokenDelta("hi".into()));
         settle(&mut s);
         let out = live(&mut s, 60, 24);
-        assert_eq!(out.len(), 3 + 1, "{out:#?}");
-        assert!(out[0].starts_with('╭') && out[2].starts_with('╰'));
-        assert!(out[3].contains("claude-sonnet-5-5"));
+        assert_eq!(out.len(), 1 + 3 + 1, "{out:#?}");
+        assert!(out[0].is_empty(), "blank row above the composer");
+        assert!(out[1].starts_with('╭') && out[3].starts_with('╰'));
+        assert!(out[4].contains("claude-sonnet-5-5"));
     }
 
     #[test]
@@ -1285,13 +1290,13 @@ mod tests {
         let mut s = state();
         s.apply(AgentEvent::TokenDelta("hi".into()));
         settle(&mut s);
-        assert_eq!(live(&mut s, 40, 30).len(), 4);
+        assert_eq!(live(&mut s, 40, 30).len(), 5);
 
         s.composer.insert_str("a\nb\nc");
-        assert_eq!(live(&mut s, 40, 30).len(), 4 + 2);
+        assert_eq!(live(&mut s, 40, 30).len(), 5 + 2);
 
         s.composer.insert_str(&"\nx".repeat(20));
-        assert_eq!(live(&mut s, 40, 30).len(), MAX_COMPOSER_ROWS + 2 + 1);
+        assert_eq!(live(&mut s, 40, 30).len(), 1 + MAX_COMPOSER_ROWS + 2 + 1);
     }
 
     #[test]
@@ -1302,9 +1307,9 @@ mod tests {
         s.composer.insert_str("/");
         let out = live(&mut s, 70, 30);
         let items = crate::commands::suggestions("").len().min(POPUP_ITEMS);
-        assert_eq!(out.len(), items + 2 + 3 + 1, "{out:#?}");
-        assert!(out[0].starts_with('╭') && out[1].contains('/'));
-        assert!(out[items + 2].starts_with('╭'), "composer below the popup");
+        assert_eq!(out.len(), 1 + items + 2 + 3 + 1, "{out:#?}");
+        assert!(out[0].is_empty() && out[1].starts_with('╭') && out[2].contains('/'));
+        assert!(out[items + 3].starts_with('╭'), "composer below the popup");
     }
 
     #[test]
@@ -1313,8 +1318,8 @@ mod tests {
         s.apply(AgentEvent::TokenDelta("hi".into()));
         settle(&mut s);
         s.composer.insert_str("/");
-        let out = live(&mut s, 70, 7);
-        assert_eq!(out.len(), 7, "{out:#?}");
+        let out = live(&mut s, 70, 8);
+        assert_eq!(out.len(), 8, "{out:#?}");
         let c = top_border(&out[3..]) + 3;
         assert_eq!(out.len() - c, 4, "composer + status kept: {out:#?}");
     }
@@ -1383,7 +1388,7 @@ mod tests {
         let mut off = Offscreen::default();
         let mut cache = ViewCache::default();
         let frame = off.render(&mut s, &mut cache, 40, 24, Instant::now(), false);
-        assert_eq!(frame.cursor, Some(Position::new(1 + 3, 1)));
+        assert_eq!(frame.cursor, Some(Position::new(1 + 3, 2)));
     }
 
     #[test]
