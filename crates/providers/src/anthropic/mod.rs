@@ -67,7 +67,6 @@ pub struct AnthropicProvider {
     store: Option<CredentialStore>,
     token_url: String,
     base_url: String,
-    default_max_tokens: u32,
     /// Built on first request so startup never pays for TLS initialization.
     client: OnceLock<reqwest::Client>,
 }
@@ -79,7 +78,6 @@ impl AnthropicProvider {
             store,
             token_url: oauth::TOKEN_URL.to_string(),
             base_url: DEFAULT_BASE_URL.to_string(),
-            default_max_tokens: DEFAULT_MAX_TOKENS,
             client: OnceLock::new(),
         }
     }
@@ -146,11 +144,6 @@ impl AnthropicProvider {
     /// Override the API origin (proxies, tests). A trailing `/` is ignored.
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into().trim_end_matches('/').to_string();
-        self
-    }
-
-    pub fn with_default_max_tokens(mut self, max_tokens: u32) -> Self {
-        self.default_max_tokens = max_tokens;
         self
     }
 
@@ -374,7 +367,7 @@ impl Provider for AnthropicProvider {
     async fn stream(&self, request: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
         let credentials = self.credentials().await?;
         let claude_code = credentials.is_oauth();
-        let body = request::build_body(&request, self.default_max_tokens, claude_code)
+        let body = request::build_body(&request, DEFAULT_MAX_TOKENS, claude_code)
             .map_err(|e| ProviderError::Request(format!("cannot encode request: {e}")))?;
         let rb = self
             .request(&credentials, reqwest::Method::POST, "/v1/messages")?
