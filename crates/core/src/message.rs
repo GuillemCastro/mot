@@ -42,6 +42,9 @@ pub struct Message {
     pub content: Vec<ContentBlock>,
 }
 
+const PROJECT_CONTEXT_OPEN: &str = "<project-context>";
+const PROJECT_CONTEXT_CLOSE: &str = "</project-context>";
+
 impl Message {
     pub fn new(role: Role, content: Vec<ContentBlock>) -> Self {
         Self { role, content }
@@ -68,6 +71,24 @@ impl Message {
             }
         }
         out
+    }
+
+    /// User message carrying project instructions (`AGENTS.md` files), sent
+    /// right after the system prompt. `body` is wrapped in a marker tag so
+    /// front ends can recognise the message and render it compactly.
+    pub fn project_context(body: &str) -> Self {
+        Self::user(format!(
+            "{PROJECT_CONTEXT_OPEN}\n{body}\n{PROJECT_CONTEXT_CLOSE}"
+        ))
+    }
+
+    /// Whether this is a message built by [`Message::project_context`].
+    pub fn is_project_context(&self) -> bool {
+        self.role == Role::User
+            && matches!(
+                self.content.first(),
+                Some(ContentBlock::Text { text }) if text.starts_with(PROJECT_CONTEXT_OPEN)
+            )
     }
 }
 
@@ -97,5 +118,20 @@ mod tests {
                 signature: None
             }
         );
+    }
+
+    #[test]
+    fn project_context_is_recognised_only_as_a_user_message() {
+        let m = Message::project_context("rules");
+        assert!(m.is_project_context());
+        assert_eq!(
+            m.text_content(),
+            "<project-context>\nrules\n</project-context>"
+        );
+        assert!(!Message::user("hello").is_project_context());
+        assert!(!Message::user("see <project-context> docs").is_project_context());
+        let mut assistant = m.clone();
+        assistant.role = Role::Assistant;
+        assert!(!assistant.is_project_context());
     }
 }

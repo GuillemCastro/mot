@@ -22,6 +22,8 @@ pub struct Options {
     pub model: String,
     pub max_turns: u32,
     pub system: Option<String>,
+    /// Project instructions seeding every new session, right after the system prompt.
+    pub context: Option<Message>,
     pub registry: ToolRegistry,
     pub store: SessionStore,
     /// Session to continue instead of starting a new one.
@@ -42,19 +44,23 @@ pub struct Outcome {
 }
 
 pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> {
-    let (history, writer) = match &opts.resume {
+    // A new session is seeded with the project instructions but writes them
+    // to disk only with its first message, so an unused session leaves no file.
+    let (history, writer, saved) = match &opts.resume {
         Some(id) => {
             let (session, writer) = opts
                 .store
                 .resume(id)
                 .with_context(|| format!("cannot resume session {id}"))?;
-            (session.messages, writer)
+            let saved = session.messages.len();
+            (session.messages, writer, saved)
         }
         None => (
-            Vec::new(),
+            opts.context.iter().cloned().collect(),
             opts.store
                 .create(&opts.cwd)
                 .context("cannot create a session file")?,
+            0,
         ),
     };
 
@@ -77,12 +83,13 @@ pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> 
         auth: opts.auth,
         registry: Arc::new(RwLock::new(opts.registry)),
         store: opts.store,
-        saved: history.len(),
+        saved,
         writer,
         history,
         model: opts.model,
         max_turns: opts.max_turns,
         system: opts.system,
+        context: opts.context,
         cwd: opts.cwd,
         events: event_tx,
         cancel: CancellationToken::new(),
@@ -110,6 +117,8 @@ struct Backend {
     model: String,
     max_turns: u32,
     system: Option<String>,
+    /// Seeds each new session (`/clear` included).
+    context: Option<Message>,
     cwd: PathBuf,
     events: UnboundedSender<AgentEvent>,
     /// Cancels the run in flight.
@@ -160,6 +169,11 @@ impl Backend {
                 if run.is_some() {
                     return; // the UI does not send this mid-run
                 }
+                if self.saved == 0 {
+                    // Only the seed is in `history`: write it ahead of the first message.
+                    let seed = self.history.clone();
+                    self.save(&seed);
+                }
                 let message = Message::user(text);
                 self.save(std::slice::from_ref(&message));
                 self.history.push(message);
@@ -176,7 +190,7 @@ impl Backend {
                 match self.store.create(&self.cwd) {
                     Ok(writer) => {
                         self.writer = writer;
-                        self.history.clear();
+                        self.history = self.context.iter().cloned().collect();
                         self.saved = 0;
                     }
                     Err(e) => self.error(format!("cannot start a new session: {e}")),
@@ -400,21 +414,28 @@ mod tests {
     }
 
     fn harness(provider: Arc<dyn Provider>, resume_messages: Option<&[Message]>) -> Harness {
-        harness_with_auth(provider, resume_messages, None)
+        harness_with_auth(provider, resume_messages, None, None)
     }
 
     fn harness_with_auth(
         provider: Arc<dyn Provider>,
         resume_messages: Option<&[Message]>,
         auth: Option<Arc<AuthService>>,
+        context: Option<Message>,
     ) -> Harness {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path().join("sessions"));
         let mut writer = store.create(dir.path()).unwrap();
-        let mut history = Vec::new();
+        let mut history: Vec<Message> = if resume_messages.is_none() {
+            context.iter().cloned().collect() // fresh session: seeded, not yet saved
+        } else {
+            Vec::new()
+        };
+        let mut saved = 0;
         for m in resume_messages.unwrap_or_default() {
             writer.append(m).unwrap();
             history.push(m.clone());
+            saved += 1;
         }
         let (event_tx, events) = mpsc::unbounded_channel();
         let (commands, command_rx) = mpsc::unbounded_channel();
@@ -424,12 +445,13 @@ mod tests {
             auth,
             registry: Arc::new(RwLock::new(ToolRegistry::new())),
             store: SessionStore::new(dir.path().join("sessions")),
-            saved: history.len(),
+            saved,
             writer,
             history,
             model: "model-a".into(),
             max_turns: 5,
             system: None,
+            context,
             cwd: dir.path().to_path_buf(),
             events: event_tx,
             cancel: CancellationToken::new(),
@@ -544,6 +566,59 @@ mod tests {
         assert_eq!(outcome.session_id, new_id);
         assert_eq!(store.load(&old_id).unwrap().messages.len(), 2);
         assert_eq!(store.load(&new_id).unwrap().messages.len(), 2);
+    }
+
+    fn context() -> Message {
+        Message::project_context("be brief")
+    }
+
+    #[tokio::test]
+    async fn a_new_session_sends_the_context_first_and_saves_it_with_the_first_message() {
+        let provider = Fake::new(&["ok"]);
+        let mut h = harness_with_auth(provider.clone(), None, None, Some(context()));
+        h.send(UiCommand::Submit("hi".into()));
+        h.until_finished().await;
+        let id = h.session_id.clone();
+        let (outcome, store, _dir) = h.finish().await;
+
+        let seen = provider.seen.lock().unwrap();
+        assert!(seen[0].1[0].is_project_context());
+        assert_eq!(seen[0].1[1].text_content(), "hi");
+        assert_eq!(outcome.saved, 3);
+        let saved = store.load(&id).unwrap().messages;
+        assert_eq!(saved.len(), 3);
+        assert!(saved[0].is_project_context());
+        assert_eq!(saved[1].text_content(), "hi");
+    }
+
+    #[tokio::test]
+    async fn an_unused_seeded_session_is_not_kept() {
+        let h = harness_with_auth(Fake::new(&[]), None, None, Some(context()));
+        let (outcome, store, _dir) = h.finish().await;
+        assert_eq!(outcome.saved, 0);
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn clear_seeds_the_fresh_session_with_the_context_again() {
+        let provider = Fake::new(&["a1", "b1"]);
+        let mut h = harness_with_auth(provider.clone(), None, None, Some(context()));
+        h.send(UiCommand::Submit("old".into()));
+        h.until_finished().await;
+        let (tx, rx) = oneshot::channel();
+        h.send(UiCommand::Clear { reply: tx });
+        let new_id = rx.await.unwrap();
+        h.send(UiCommand::Submit("new".into()));
+        h.until_finished().await;
+        let (_outcome, store, _dir) = h.finish().await;
+
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen[1].1.len(), 2);
+        assert!(seen[1].1[0].is_project_context());
+        assert_eq!(seen[1].1[1].text_content(), "new");
+        let saved = store.load(&new_id).unwrap().messages;
+        assert!(saved[0].is_project_context());
+        assert_eq!(saved.len(), 3);
     }
 
     #[tokio::test]
@@ -677,7 +752,7 @@ mod tests {
 
     #[tokio::test]
     async fn login_commands_are_served_through_reply_channels_and_logout_undoes_them() {
-        let h = harness_with_auth(Fake::new(&[]), None, Some(auth_service()));
+        let h = harness_with_auth(Fake::new(&[]), None, Some(auth_service()), None);
 
         let (tx, rx) = oneshot::channel();
         h.send(UiCommand::AuthStatus { reply: tx });
@@ -706,7 +781,7 @@ mod tests {
 
     #[tokio::test]
     async fn oauth_commands_start_a_pkce_login_and_reject_a_forged_state() {
-        let h = harness_with_auth(Fake::new(&[]), None, Some(auth_service()));
+        let h = harness_with_auth(Fake::new(&[]), None, Some(auth_service()), None);
         let (tx, rx) = oneshot::channel();
         h.send(UiCommand::BeginOAuth {
             provider: "anthropic".into(),

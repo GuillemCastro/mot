@@ -11,7 +11,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::header;
 use crate::markdown::{self, dim, wrap};
-use crate::state::{AppState, Entry, EntryId, Kind, ToolEntry, ToolStatus};
+use crate::state::{AppState, Entry, EntryId, Kind, PROJECT_CONTEXT_NOTICE, ToolEntry, ToolStatus};
 
 pub const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// Preview rows under a settled tool header, by kind of output.
@@ -84,7 +84,8 @@ pub struct Plan {
 /// hint stays visible.
 fn welcome(state: &AppState, budget: usize) -> Vec<Line<'static>> {
     let mut lines = header::lines(&state.model, &state.location());
-    if lines.len() + 2 > budget {
+    let extra = usize::from(state.project_context);
+    if lines.len() + 2 + extra > budget {
         lines = vec![header::compact()];
     }
     lines.push(Line::default());
@@ -92,6 +93,9 @@ fn welcome(state: &AppState, budget: usize) -> Vec<Line<'static>> {
         "Type a message and press Enter. / opens commands, Ctrl+D quits.",
         dim(),
     )));
+    if state.project_context {
+        lines.push(Line::from(Span::styled(PROJECT_CONTEXT_NOTICE, dim())));
+    }
     lines
 }
 

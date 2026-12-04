@@ -20,6 +20,8 @@ pub struct Options {
     pub model: String,
     pub max_turns: u32,
     pub system: Option<String>,
+    /// Project instructions, sent before the prompt.
+    pub context: Option<Message>,
     pub registry: ToolRegistry,
 }
 
@@ -60,7 +62,8 @@ where
     config.max_turns = opts.max_turns;
     config.system = opts.system;
     let agent = AgentLoop::new(provider, Arc::new(RwLock::new(opts.registry)), tx, config);
-    let mut history = vec![Message::user(opts.prompt)];
+    let mut history: Vec<Message> = opts.context.into_iter().collect();
+    history.push(Message::user(opts.prompt));
     let result = agent.run(&mut history, &cancel).await;
     // Dropping the loop drops the last sender, which ends the consumer.
     drop(agent);
@@ -265,6 +268,7 @@ mod tests {
             model: "m".into(),
             max_turns: 5,
             system: None,
+            context: None,
             registry: ToolRegistry::new(),
         }
     }
@@ -282,6 +286,42 @@ mod tests {
         }));
         v.push(StreamChunk::StopReason(StopReason::EndTurn));
         v
+    }
+
+    /// Records the messages of every request.
+    struct Recording(Mutex<Vec<Vec<Message>>>);
+
+    #[async_trait]
+    impl Provider for Recording {
+        fn name(&self) -> &str {
+            "recording"
+        }
+        async fn stream(&self, req: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
+            self.0.lock().unwrap().push(req.messages.to_vec());
+            Ok(Box::pin(futures_util::stream::iter(
+                reply(&["ok"]).into_iter().map(Ok),
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn project_context_precedes_the_prompt() {
+        let provider = Arc::new(Recording(Mutex::default()));
+        let mut o = opts();
+        o.context = Some(Message::project_context("rules"));
+        let status = run(
+            provider.clone(),
+            o,
+            CancellationToken::new(),
+            Shared::default(),
+            Shared::default(),
+        )
+        .await;
+        assert_eq!(status, Status::Ok);
+        let seen = provider.0.lock().unwrap();
+        assert_eq!(seen[0].len(), 2);
+        assert!(seen[0][0].is_project_context());
+        assert_eq!(seen[0][1].text_content(), "hi");
     }
 
     #[tokio::test]

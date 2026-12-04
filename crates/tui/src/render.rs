@@ -1059,6 +1059,29 @@ mod tests {
         assert!(out.iter().any(|l| l.contains("/ opens commands")));
     }
 
+    #[test]
+    fn project_context_keeps_the_header_and_adds_a_line_to_the_welcome() {
+        let mut s = AppState::new(&TuiConfig {
+            model: "claude-sonnet-5-5".into(),
+            session_id: "sess-1".into(),
+            cwd: PathBuf::from("/work/mot"),
+            history: vec![mot_core::Message::project_context("rules")],
+            auth: vec![auth_entry(
+                "anthropic",
+                AuthSource::Keyring(CredentialKind::OAuth),
+            )],
+            auth_provider: "anthropic".into(),
+        });
+        let out = screen(&mut s, 80, 20);
+        let version = format!("mot v{}", env!("CARGO_PKG_VERSION"));
+        assert!(out.iter().any(|l| l.contains(&version)), "{out:?}");
+        assert!(out.iter().any(|l| l.contains("/ opens commands")));
+        assert!(
+            out.iter()
+                .any(|l| l.contains("Loaded project instructions"))
+        );
+    }
+
     fn row_text(row: &str) -> String {
         row.chars().filter(|c| !c.is_whitespace()).collect()
     }

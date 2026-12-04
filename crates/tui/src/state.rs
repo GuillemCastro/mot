@@ -195,8 +195,13 @@ pub struct AppState {
     pub auth: Vec<AuthEntry>,
     /// Provider serving this session; drives the status-bar badge.
     pub auth_provider: String,
+    /// The session carries project instructions (`AGENTS.md`).
+    pub project_context: bool,
     auth_ids: ReqIds,
 }
+
+/// One-line note that `AGENTS.md` instructions were sent to the model.
+pub const PROJECT_CONTEXT_NOTICE: &str = "Loaded project instructions (AGENTS.md)";
 
 impl AppState {
     pub fn new(config: &TuiConfig) -> Self {
@@ -225,6 +230,7 @@ impl AppState {
             approvals: VecDeque::new(),
             auth: config.auth.clone(),
             auth_provider: config.auth_provider.clone(),
+            project_context: false,
             auth_ids: ReqIds::default(),
         };
         state.load_history(&config.history);
@@ -264,9 +270,16 @@ impl AppState {
     /// Rebuild the transcript from stored messages (`--resume`).
     pub fn load_history(&mut self, messages: &[Message]) {
         let mut tools: HashMap<String, usize> = HashMap::new();
+        // The header shows only over an empty transcript, so a lone instructions
+        // message is noted next to it; with a conversation it is a notice line.
+        self.project_context = messages.iter().any(Message::is_project_context);
+        if self.project_context && messages.len() > 1 {
+            self.push_notice(PROJECT_CONTEXT_NOTICE, false);
+        }
         for message in messages {
             match message.role {
                 Role::System => {}
+                Role::User if message.is_project_context() => {}
                 Role::User => {
                     let text = message.text_content();
                     if !text.is_empty() {
@@ -1187,6 +1200,33 @@ mod tests {
         );
         assert_eq!(tool(&s, 3).status, ToolStatus::Ok);
         assert_eq!(tool(&s, 3).output.as_deref(), Some("a.rs:1:abcd | foo"));
+    }
+
+    #[test]
+    fn project_context_in_history_shows_as_one_notice_line() {
+        let s = AppState::new(&TuiConfig {
+            model: "m".into(),
+            session_id: "s".into(),
+            cwd: PathBuf::from("/x"),
+            history: vec![
+                Message::project_context("secret rules text"),
+                Message::user("hello"),
+            ],
+            auth: vec![AuthEntry {
+                provider: "anthropic".into(),
+                source: AuthSource::Keyring(CredentialKind::OAuth),
+            }],
+            auth_provider: "anthropic".into(),
+        });
+        assert_eq!(s.entries.len(), 2);
+        match &s.entries[0].kind {
+            Kind::Notice { text, error } => {
+                assert!(!error);
+                assert!(!text.contains("secret"));
+            }
+            _ => panic!("expected a notice"),
+        }
+        assert!(matches!(&s.entries[1].kind, Kind::User(t) if t == "hello"));
     }
 
     // ---- composer / commands ---------------------------------------------

@@ -1,5 +1,6 @@
 //! `mot` binary entrypoint: config, interactive TUI (default) and `--prompt` headless mode.
 
+mod agents_md;
 mod auth;
 mod auth_service;
 mod browser;
@@ -182,6 +183,7 @@ fn headless_mode(
                 model,
                 max_turns,
                 system: Some(system_prompt(&cwd)),
+                context: agents_md::project_message(&cwd),
                 registry,
             },
             cancel,
@@ -229,6 +231,7 @@ fn interactive_mode(
             model,
             max_turns,
             system: Some(system_prompt(&cwd)),
+            context: agents_md::project_message(&cwd),
             registry,
             store,
             resume,
