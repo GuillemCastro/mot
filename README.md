@@ -26,7 +26,11 @@
 
 ## Quick Start
 
-Install a pre-built binary (Linux, macOS, Windows x64) into `~/.local/bin`. The installer asks for confirmation and verifies the release's SHA-256 checksum. Piping a script into a shell is risky: prefer downloading a binary from the [releases page](https://github.com/GuillemCastro/mot/releases) yourself, or building with cargo below.
+Pick one way to install `mot`, then sign in and start the interactive UI.
+
+### Option 1: install script
+
+> **Warning:** piping a script into a shell is dangerous. Only do it if you trust the source.
 
 ```bash
 # Linux / macOS
@@ -38,20 +42,37 @@ curl -fsSL https://raw.githubusercontent.com/GuillemCastro/mot/main/install.sh |
 irm https://raw.githubusercontent.com/GuillemCastro/mot/main/install.ps1 | iex
 ```
 
-Set `MOT_VERSION=v0.1.0` to pin a release, `MOT_INSTALL_DIR` to change the destination, or `MOT_YES=1` to skip the prompt.
+### Option 2: download the binary (recommended)
 
-To build from source instead, requires Rust 1.88 or newer.
+Download the archive for your platform from the [releases page](https://github.com/GuillemCastro/mot/releases), along with its `.sha256` file, and verify the checksum before extracting.
+
+```bash
+# Linux / macOS (use `shasum -a 256 -c` if `sha256sum` is missing)
+sha256sum -c mot-v0.1.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+```
+
+```powershell
+# Windows (PowerShell): the two hashes must match
+(Get-FileHash mot-v0.1.0-x86_64-pc-windows-msvc.zip).Hash
+Get-Content mot-v0.1.0-x86_64-pc-windows-msvc.zip.sha256
+```
+
+Then put the `mot` binary somewhere on your `PATH`.
+
+### Option 3: build from source
+
+Requires Rust 1.88 or newer. Pin the build to a release tag.
 
 ```bash
 # install the `mot` binary
-cargo install --git https://github.com/GuillemCastro/mot mot
+cargo install --git https://github.com/GuillemCastro/mot --tag v0.1.0 --locked mot
 
 # or install from a clone
-git clone https://github.com/GuillemCastro/mot && cd mot
-cargo install --path crates/cli
+git clone --branch v0.1.0 https://github.com/GuillemCastro/mot && cd mot
+cargo install --path crates/cli --locked
 ```
 
-Sign in, then start the interactive UI:
+### Sign in
 
 ```bash
 mot login        # Claude Pro/Max (browser OAuth) or an API key, stored in the OS keyring
@@ -68,10 +89,8 @@ mot              # opens the terminal UI in the current directory
 
 **⚡ Lean startup**
 Single-threaded runtime for `--prompt` with no eager network calls or directory scanning at boot.
-
 </td>
 <td width="50%" valign="top">
-
 **🧷 Hash-anchored edits**
 `read` and `grep` print `line:hash | content`. `edit` takes `start_anchor`/`end_anchor`, re-verifies them against disk, and on mismatch writes nothing and returns fresh anchors.
 
@@ -174,7 +193,7 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 | `--resume <SESSION_ID>` | Reopen a session in the interactive UI. Conflicts with `--prompt`. |
 | `-V, --version` / `-h, --help` | Version / help. |
 | `mot models` | Print provider, id, name, context window and max output for each model. |
-| `mot login [provider]` | Sign in; provider defaults to `anthropic`. Choose browser OAuth (PKCE) or an API key. |
+| `mot login [provider]` | Sign in. Provider defaults to `anthropic`. Choose browser OAuth (PKCE) or an API key. |
 | `mot logout [provider]` | Remove one provider's credentials from the keyring. |
 | `mot logout --all` | Remove every provider's credentials. Conflicts with `provider`. |
 | `mot auth status` | Show each provider's credential source. Never prints secrets. |
@@ -189,7 +208,7 @@ Exit codes: `0` success, `1` failure, `130` cancelled.
 
 ## Configuration
 
-Everything is optional. `mot` reads `$XDG_CONFIG_HOME/mot/config.toml`, else `~/.config/mot/config.toml`. A missing file means defaults; unknown keys are rejected.
+Everything is optional. `mot` reads `$XDG_CONFIG_HOME/mot/config.toml`, else `~/.config/mot/config.toml`. A missing file means defaults, and unknown keys are rejected.
 
 ```toml
 model = "claude-sonnet-5-5"   # default model
@@ -241,10 +260,10 @@ base_url = "https://proxy.example.com"   # optional
 | Tool | Parameters | Notes |
 |---|---|---|
 | `read` | `path`, `offset` (1-indexed), `limit` (default 500, max 10000) | Lines as `<line>:<hash> \| <content>` |
-| `edit` | `path`, `start_anchor`, `end_anchor`, `replacement` | Anchors are `line:hash`; verified against disk before writing; empty `replacement` deletes the range |
+| `edit` | `path`, `start_anchor`, `end_anchor`, `replacement` | Anchors are `line:hash`, verified against disk before writing. Empty `replacement` deletes the range |
 | `write` | `path`, `content` | Creates or atomically overwrites a file |
-| `bash` | `command`, `timeout_secs` (max 3600) | Own process group; stdout and stderr interleaved; Unix only |
-| `grep` | `pattern`, `path`, `glob`, `case_sensitive` | In-process regex search; output carries edit-ready anchors |
+| `bash` | `command`, `timeout_secs` (max 3600) | Own process group, stdout and stderr interleaved, Unix only |
+| `grep` | `pattern`, `path`, `glob`, `case_sensitive` | In-process regex search, output carries edit-ready anchors |
 | `glob` | `pattern`, `path`, `sort` (`modified` \| `name`), `max_results` (default 200) | Honors `.gitignore` |
 | `web_search` | `query` | Delegated to a provider with native web search |
 | `web_fetch` | `url` | Delegated to a provider with native web fetch |
