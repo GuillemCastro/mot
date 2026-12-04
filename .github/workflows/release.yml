@@ -2,6 +2,7 @@ name: Release
 
 # Two entry points:
 #  * workflow_dispatch: pick patch/minor/major; cargo-release bumps the version,
+#    regenerates CHANGELOG.md (git-cliff),
 #    commits, tags vX.Y.Z and pushes, then this same run builds and publishes.
 #  * push of a vX.Y.Z tag (e.g. from a local `cargo release`): build and publish.
 # A tag pushed with GITHUB_TOKEN does not trigger workflows, so the dispatch
@@ -42,7 +43,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         if: github.event_name == 'workflow_dispatch'
         with:
-          tool: cargo-release
+          tool: cargo-release,git-cliff
 
       - name: Bump, commit, tag and push (cargo-release)
         if: github.event_name == 'workflow_dispatch'
@@ -141,6 +142,15 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.prepare.outputs.tag }}
+          fetch-depth: 0
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: git-cliff
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -149,10 +159,11 @@ jobs:
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
+          # Notes for this tag only, same source as CHANGELOG.md.
+          git-cliff --latest --strip header --output release-notes.md
           gh release create "${TAG}" artifacts/* \
             --verify-tag \
             --title "${TAG}" \
-            --generate-notes
+            --notes-file release-notes.md

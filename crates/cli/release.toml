@@ -1,0 +1,7 @@
+# Runs once per release (only the `mot` crate has this hook). Regenerates
+# CHANGELOG.md from Conventional Commits; cargo-release includes it in the
+# release commit. Requires `git-cliff` (cargo install git-cliff).
+pre-release-hook = [
+  "sh", "-c",
+  'git-cliff --workdir "$WORKSPACE_ROOT" --config "$WORKSPACE_ROOT/cliff.toml" --tag "v$NEW_VERSION" --output "$WORKSPACE_ROOT/CHANGELOG.md"',
+]
