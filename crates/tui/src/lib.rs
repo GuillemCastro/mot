@@ -151,7 +151,6 @@ pub enum CredentialKind {
 pub enum AuthSource {
     Keyring(CredentialKind),
     Env,
-    Legacy,
     None,
 }
 
@@ -166,7 +165,7 @@ impl AuthEntry {
     pub fn badge(&self) -> &'static str {
         match self.source {
             AuthSource::Keyring(CredentialKind::ApiKey) => "api-key",
-            AuthSource::Keyring(CredentialKind::OAuth) | AuthSource::Legacy => "oauth",
+            AuthSource::Keyring(CredentialKind::OAuth) => "oauth",
             AuthSource::Env => "env",
             AuthSource::None => "no-auth",
         }
@@ -209,7 +208,6 @@ mod tests {
             badge(AuthSource::Keyring(CredentialKind::ApiKey)),
             "api-key"
         );
-        assert_eq!(badge(AuthSource::Legacy), "oauth");
         assert_eq!(badge(AuthSource::Env), "env");
         assert_eq!(badge(AuthSource::None), "no-auth");
     }

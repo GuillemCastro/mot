@@ -33,7 +33,7 @@ Goals: sub-millisecond startup, minimal time-to-first-token, clean module bounda
 - Never block the async runtime; use `tokio::process`/`tokio::fs` or `spawn_blocking`.
 - Library crates use `thiserror`; only the `mot` crate uses `anyhow`. No `unwrap`/`expect` on fallible runtime paths.
 - Cancellation via the token in `ToolContext`; tools must honor it.
-- Credentials resolve env var, then OS keyring, then (Anthropic only) Claude Code's `~/.claude/.credentials.json`; only keyring OAuth logins are auto-refreshed. Secrets never appear in `Debug` output, logs or rendered text. `mot login` and the TUI's `/login` drive the same `AuthFlow`; the TUI reaches it only through `UiCommand`s answered by the `mot` crate.
+- Credentials resolve env var, then OS keyring; only keyring OAuth logins are auto-refreshed. Secrets never appear in `Debug` output, logs or rendered text. `mot login` and the TUI's `/login` drive the same `AuthFlow`; the TUI reaches it only through `UiCommand`s answered by the `mot` crate.
 - Web access is a provider capability (`Provider::supports_web_search`/`web_fetch`), exposed to the model only through tools in `ToolRegistry`; `AgentLoop` knows nothing about it.
 
 ## Workflow

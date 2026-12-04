@@ -194,7 +194,6 @@ pub fn status(rows: &[ProviderAuth], now: i64, out: &mut dyn Write) -> Result<()
 fn detail(r: &ProviderAuth, now: i64) -> String {
     match &r.status {
         AuthStatus::Env { var } => var.clone(),
-        AuthStatus::LegacyFile => "~/.claude/.credentials.json".to_string(),
         AuthStatus::Keyring(_) => r.expires_at.map(|e| expiry(e, now)).unwrap_or_default(),
         AuthStatus::Unauthenticated => r.note.clone().unwrap_or_default(),
     }
@@ -480,7 +479,7 @@ mod tests {
         flow.save_api_key("my-gateway", "SECRET-G").unwrap();
         flow.save_api_key("other", "SECRET-O").unwrap();
         let env = |k: &str| (k == "MY_GATEWAY_API_KEY").then(|| "SECRET-E".to_string());
-        let rows = flow.auth_status_with(&env, None, 0);
+        let rows = flow.auth_status_with(&env);
         assert_eq!(
             rows.iter()
                 .find(|r| r.provider == "anthropic")
@@ -509,12 +508,7 @@ mod tests {
 
         // Nothing configured: Anthropic is still listed, as unauthenticated.
         let mut out = Vec::new();
-        status(
-            &self::flow().auth_status_with(&no_env, None, 0),
-            0,
-            &mut out,
-        )
-        .unwrap();
+        status(&self::flow().auth_status_with(&no_env), 0, &mut out).unwrap();
         assert!(text(out).contains("anthropic  unauthenticated"));
     }
 

@@ -50,7 +50,7 @@ fn web_providers(
                             "web.providers #{n}: environment variable {var} is not set or empty"
                         ),
                     },
-                    // Same lookup as the active provider: env, keyring, Claude Code's file.
+                    // Same lookup as the active provider: env, keyring.
                     None => AnthropicProvider::from_store(CredentialStore::os()),
                 };
                 if let Some(url) = &entry.base_url {

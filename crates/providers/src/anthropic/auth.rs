@@ -4,19 +4,11 @@
 //! 1. Environment: `ANTHROPIC_OAUTH_TOKEN` (subscription OAuth token), then
 //!    `ANTHROPIC_API_KEY` (Console key; a `sk-ant-oat…` value is treated as OAuth)
 //! 2. The OS keyring entry written by `mot login` (service `mot`, account `anthropic`)
-//! 3. `~/.claude/.credentials.json` (`claudeAiOauth.accessToken`, as written by
-//!    Claude Code), only when neither of the above has anything
 //!
-//! Only keyring logins carry refresh state. Claude Code's file is never
-//! refreshed from here: refresh tokens rotate, and using its one would sign
-//! Claude Code itself out.
+//! Only keyring logins carry refresh state.
 
 use std::fmt;
-use std::io;
-use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-use serde::Deserialize;
 
 use crate::credentials::{AuthStatus, CredentialStore, StoreError, StoredCredential, env_secret};
 
@@ -103,8 +95,7 @@ pub(crate) struct Resolved {
 pub enum AuthError {
     #[error(
         "no Anthropic credentials found: run `mot login` (or /login in the TUI), or set \
-         ANTHROPIC_OAUTH_TOKEN / ANTHROPIC_API_KEY, or log in with Claude Code \
-         (~/.claude/.credentials.json)"
+         ANTHROPIC_OAUTH_TOKEN / ANTHROPIC_API_KEY"
     )]
     NotFound,
     #[error(
@@ -114,29 +105,12 @@ pub enum AuthError {
     KeyringUnavailable(String),
     #[error("{0}")]
     Store(StoreError),
-    #[error("cannot read {}: {source}", path.display())]
-    Io { path: PathBuf, source: io::Error },
-    #[error("cannot parse {}: {source}", path.display())]
-    Parse {
-        path: PathBuf,
-        source: serde_json::Error,
-    },
-    #[error("{} has no claudeAiOauth.accessToken", path.display())]
-    MissingToken { path: PathBuf },
-    #[error(
-        "the Claude OAuth token in {} has expired; run `claude` to refresh it, \
-         or sign in to mot with `mot login`",
-        path.display()
-    )]
-    Expired { path: PathBuf },
 }
 
-/// Environment, then keyring (when `store` is given), then Claude Code's file.
+/// Environment, then keyring (when `store` is given).
 pub(crate) fn resolve(
     env: &dyn Fn(&str) -> Option<String>,
     store: Option<&CredentialStore>,
-    home: Option<&Path>,
-    now_ms: u64,
 ) -> Result<Resolved, AuthError> {
     if let Some((var, value)) = env_secret(crate::anthropic::PROVIDER_ID, env) {
         let credentials = if var == "ANTHROPIC_OAUTH_TOKEN" {
@@ -177,84 +151,19 @@ pub(crate) fn resolve(
             }
             Ok(None) => {}
             Err(e @ StoreError::Corrupt { .. }) => return Err(AuthError::Store(e)),
-            // No keyring on this machine is not fatal: the file may still work.
             Err(e) => keyring_error = Some(e.to_string()),
         }
     }
 
-    if let Some(home) = home {
-        let path = home.join(".claude").join(".credentials.json");
-        if let Some(token) = read_claude_file(&path, now_ms)? {
-            return Ok(Resolved {
-                credentials: Credentials::OAuth(token),
-                status: AuthStatus::LegacyFile,
-                oauth: None,
-            });
-        }
-    }
     Err(match keyring_error {
         Some(e) => AuthError::KeyringUnavailable(e),
         None => AuthError::NotFound,
     })
 }
 
-/// Resolve from the real process environment and home directory.
+/// Resolve from the real process environment.
 pub(crate) fn resolve_system(store: Option<&CredentialStore>) -> Result<Resolved, AuthError> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    resolve(
-        &|k| std::env::var(k).ok(),
-        store,
-        home.as_deref(),
-        now_millis(),
-    )
-}
-
-#[derive(Deserialize)]
-struct CredentialsFile {
-    #[serde(rename = "claudeAiOauth")]
-    oauth: Option<OAuthEntry>,
-}
-
-#[derive(Deserialize)]
-struct OAuthEntry {
-    #[serde(rename = "accessToken")]
-    access_token: Option<String>,
-    /// Unix milliseconds.
-    #[serde(rename = "expiresAt")]
-    expires_at: Option<u64>,
-}
-
-/// `Ok(None)` when the file does not exist.
-fn read_claude_file(path: &Path, now_ms: u64) -> Result<Option<String>, AuthError> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(AuthError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-    let file: CredentialsFile = serde_json::from_str(&text).map_err(|source| AuthError::Parse {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let entry = file.oauth.ok_or_else(|| AuthError::MissingToken {
-        path: path.to_path_buf(),
-    })?;
-    let token = entry
-        .access_token
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| AuthError::MissingToken {
-            path: path.to_path_buf(),
-        })?;
-    if entry.expires_at.is_some_and(|exp| exp <= now_ms) {
-        return Err(AuthError::Expired {
-            path: path.to_path_buf(),
-        });
-    }
-    Ok(Some(token))
+    resolve(&|k| std::env::var(k).ok(), store)
 }
 
 pub(crate) fn now_secs() -> i64 {
@@ -281,107 +190,42 @@ mod tests {
         move |k| m.get(k).cloned()
     }
 
-    fn resolve_creds(
-        env: &dyn Fn(&str) -> Option<String>,
-        home: Option<&Path>,
-        now_ms: u64,
-    ) -> Result<Credentials, AuthError> {
-        resolve(env, None, home, now_ms).map(|r| r.credentials)
-    }
-
-    fn home_with_file(json: &str) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join(".claude")).unwrap();
-        std::fs::write(dir.path().join(".claude/.credentials.json"), json).unwrap();
-        dir
+    fn resolve_creds(env: &dyn Fn(&str) -> Option<String>) -> Result<Credentials, AuthError> {
+        resolve(env, None).map(|r| r.credentials)
     }
 
     #[test]
     fn oauth_env_beats_api_key_env() {
-        let c = resolve_creds(
-            &env(&[
-                ("ANTHROPIC_OAUTH_TOKEN", "sk-ant-oat01-aaa"),
-                ("ANTHROPIC_API_KEY", "sk-ant-api03-bbb"),
-            ]),
-            None,
-            0,
-        )
+        let c = resolve_creds(&env(&[
+            ("ANTHROPIC_OAUTH_TOKEN", "sk-ant-oat01-aaa"),
+            ("ANTHROPIC_API_KEY", "sk-ant-api03-bbb"),
+        ]))
         .unwrap();
         assert_eq!(c, Credentials::OAuth("sk-ant-oat01-aaa".into()));
     }
 
     #[test]
     fn api_key_env_is_classified_by_prefix() {
-        let key = resolve_creds(
-            &env(&[("ANTHROPIC_API_KEY", " sk-ant-api03-x \n")]),
-            None,
-            0,
-        )
-        .unwrap();
+        let key = resolve_creds(&env(&[("ANTHROPIC_API_KEY", " sk-ant-api03-x \n")])).unwrap();
         assert_eq!(key, Credentials::ApiKey("sk-ant-api03-x".into()));
 
-        let oat = resolve_creds(&env(&[("ANTHROPIC_API_KEY", "sk-ant-oat01-x")]), None, 0).unwrap();
+        let oat = resolve_creds(&env(&[("ANTHROPIC_API_KEY", "sk-ant-oat01-x")])).unwrap();
         assert_eq!(oat, Credentials::OAuth("sk-ant-oat01-x".into()));
     }
 
     #[test]
-    fn env_wins_over_credentials_file_and_blank_env_is_ignored() {
-        let home = home_with_file(r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-file"}}"#);
-        let c = resolve_creds(
-            &env(&[
-                ("ANTHROPIC_OAUTH_TOKEN", "  "),
-                ("ANTHROPIC_API_KEY", "sk-ant-api03-env"),
-            ]),
-            Some(home.path()),
-            0,
-        )
+    fn blank_env_is_ignored() {
+        let c = resolve_creds(&env(&[
+            ("ANTHROPIC_OAUTH_TOKEN", "  "),
+            ("ANTHROPIC_API_KEY", "sk-ant-api03-env"),
+        ]))
         .unwrap();
         assert_eq!(c, Credentials::ApiKey("sk-ant-api03-env".into()));
     }
 
     #[test]
-    fn reads_claude_code_credentials_file() {
-        let home = home_with_file(
-            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-file","refreshToken":"r","expiresAt":2000,"scopes":["user:inference"]}}"#,
-        );
-        let c = resolve_creds(&env(&[]), Some(home.path()), 1999).unwrap();
-        assert_eq!(c, Credentials::OAuth("sk-ant-oat01-file".into()));
-    }
-
-    #[test]
-    fn expired_file_token_is_an_error_not_a_silent_fallthrough() {
-        let home = home_with_file(
-            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-file","expiresAt":2000}}"#,
-        );
-        let err = resolve_creds(&env(&[]), Some(home.path()), 2000).unwrap_err();
-        assert!(matches!(err, AuthError::Expired { .. }), "{err}");
-    }
-
-    #[test]
-    fn malformed_or_tokenless_file_is_reported() {
-        let home = home_with_file("{not json");
-        assert!(matches!(
-            resolve_creds(&env(&[]), Some(home.path()), 0),
-            Err(AuthError::Parse { .. })
-        ));
-        let home = home_with_file(r#"{"claudeAiOauth":{}}"#);
-        assert!(matches!(
-            resolve_creds(&env(&[]), Some(home.path()), 0),
-            Err(AuthError::MissingToken { .. })
-        ));
-    }
-
-    #[test]
     fn nothing_configured_is_not_found() {
-        let home = tempfile::tempdir().unwrap();
-        assert!(matches!(
-            resolve_creds(&env(&[]), Some(home.path()), 0),
-            Err(AuthError::NotFound)
-        ));
-        assert!(matches!(
-            resolve_creds(&env(&[]), None, 0),
-            Err(AuthError::NotFound)
-        ));
+        assert!(matches!(resolve_creds(&env(&[])), Err(AuthError::NotFound)));
     }
 
     #[test]
@@ -414,7 +258,7 @@ mod tests {
     #[test]
     fn keyring_oauth_login_carries_its_refresh_state() {
         let store = store_with(Some(oauth_login()));
-        let r = resolve(&env(&[]), Some(&store), None, 0).unwrap();
+        let r = resolve(&env(&[]), Some(&store)).unwrap();
         assert_eq!(
             r.credentials,
             Credentials::OAuth("sk-ant-oat01-keyring".into())
@@ -434,7 +278,7 @@ mod tests {
         let store = store_with(Some(StoredCredential::ApiKey {
             key: "sk-ant-api03-keyring".into(),
         }));
-        let r = resolve(&env(&[]), Some(&store), None, 0).unwrap();
+        let r = resolve(&env(&[]), Some(&store)).unwrap();
         assert_eq!(
             r.credentials,
             Credentials::ApiKey("sk-ant-api03-keyring".into())
@@ -444,15 +288,12 @@ mod tests {
     }
 
     #[test]
-    fn precedence_is_env_then_keyring_then_claude_code_file() {
-        let home = home_with_file(r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-file"}}"#);
+    fn precedence_is_env_then_keyring() {
         let store = store_with(Some(oauth_login()));
 
         let r = resolve(
             &env(&[("ANTHROPIC_API_KEY", "sk-ant-api03-env")]),
             Some(&store),
-            Some(home.path()),
-            0,
         )
         .unwrap();
         assert_eq!(
@@ -467,25 +308,14 @@ mod tests {
         );
         assert_eq!(r.oauth, None, "env tokens are never refreshed");
 
-        let r = resolve(&env(&[]), Some(&store), Some(home.path()), 0).unwrap();
+        let r = resolve(&env(&[]), Some(&store)).unwrap();
         assert_eq!(r.status, AuthStatus::Keyring(CredentialKind::OAuth));
 
         let empty = store_with(None);
-        let r = resolve(&env(&[]), Some(&empty), Some(home.path()), 0).unwrap();
-        assert_eq!(r.status, AuthStatus::LegacyFile);
-        assert_eq!(
-            r.credentials,
-            Credentials::OAuth("sk-ant-oat01-file".into())
-        );
-    }
-
-    #[test]
-    fn an_expired_claude_code_file_is_not_consulted_when_the_keyring_has_a_login() {
-        let home = home_with_file(
-            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-file","expiresAt":1}}"#,
-        );
-        let store = store_with(Some(oauth_login()));
-        assert!(resolve(&env(&[]), Some(&store), Some(home.path()), 9999).is_ok());
+        assert!(matches!(
+            resolve(&env(&[]), Some(&empty)),
+            Err(AuthError::NotFound)
+        ));
     }
 
     struct Broken;
@@ -502,15 +332,21 @@ mod tests {
     }
 
     #[test]
-    fn an_unavailable_keyring_falls_through_and_is_named_when_nothing_else_works() {
+    fn an_unavailable_keyring_is_named_when_nothing_else_works() {
         let broken = CredentialStore::with_backend(Arc::new(Broken));
-        let home = home_with_file(r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-file"}}"#);
-        let r = resolve(&env(&[]), Some(&broken), Some(home.path()), 0).unwrap();
-        assert_eq!(r.status, AuthStatus::LegacyFile);
-
-        let err = resolve(&env(&[]), Some(&broken), None, 0).unwrap_err();
+        let err = resolve(&env(&[]), Some(&broken)).unwrap_err();
         assert!(matches!(err, AuthError::KeyringUnavailable(_)), "{err}");
         assert!(err.to_string().contains("no secret service"), "{err}");
+
+        let r = resolve(
+            &env(&[("ANTHROPIC_API_KEY", "sk-ant-api03-env")]),
+            Some(&broken),
+        )
+        .unwrap();
+        assert_eq!(
+            r.credentials,
+            Credentials::ApiKey("sk-ant-api03-env".into())
+        );
     }
 
     #[test]
@@ -518,7 +354,7 @@ mod tests {
         let backend = Arc::new(MemoryBackend::default());
         backend.set("anthropic", "garbage").unwrap();
         let store = CredentialStore::with_backend(backend);
-        let err = resolve(&env(&[]), Some(&store), None, 0).unwrap_err();
+        let err = resolve(&env(&[]), Some(&store)).unwrap_err();
         assert!(
             matches!(err, AuthError::Store(StoreError::Corrupt { .. })),
             "{err}"

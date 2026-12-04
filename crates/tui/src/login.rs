@@ -463,7 +463,7 @@ impl LogoutModal {
         self.entries
             .iter()
             .flatten()
-            .filter(|e| matches!(e.source, AuthSource::Env | AuthSource::Legacy))
+            .filter(|e| matches!(e.source, AuthSource::Env))
             .collect()
     }
 
@@ -928,7 +928,6 @@ mod tests {
             entry("anthropic", AuthSource::Keyring(CredentialKind::OAuth)),
             entry("corp-proxy", AuthSource::Env),
             entry("my-gateway", AuthSource::Keyring(CredentialKind::ApiKey)),
-            entry("legacy", AuthSource::Legacy),
             entry("nothing", AuthSource::None),
         ]
     }
@@ -946,7 +945,7 @@ mod tests {
         let removable: Vec<_> = m.removable().iter().map(|e| e.provider.as_str()).collect();
         assert_eq!(removable, ["anthropic", "my-gateway"]);
         let external: Vec<_> = m.external().iter().map(|e| e.provider.as_str()).collect();
-        assert_eq!(external, ["corp-proxy", "legacy"]);
+        assert_eq!(external, ["corp-proxy"]);
         assert_eq!(m.key(key(KeyCode::Esc), &mut ids), ModalKey::Close);
     }
 

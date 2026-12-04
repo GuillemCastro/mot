@@ -16,7 +16,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::AuthSource;
 use crate::commands::COMMANDS;
 use crate::login::{self, CUSTOM_ROW, LoginModal, LoginStep, LogoutModal, PROVIDERS};
 use crate::markdown::{dim, hard_wrap, wrap};
@@ -824,12 +823,8 @@ fn logout_body(m: &LogoutModal, width: usize) -> ModalBody {
             lines.push(Line::default());
             lines.push(Line::from(Span::styled("Not removable here:", dim())));
             for e in external {
-                let note = match e.source {
-                    AuthSource::Env => "env (unset the variable)",
-                    _ => "legacy (remove the old credential file)",
-                };
                 lines.push(Line::from(Span::styled(
-                    format!("  {} — {note}", e.provider),
+                    format!("  {} — env (unset the variable)", e.provider),
                     dim(),
                 )));
             }
@@ -875,6 +870,7 @@ fn draw_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AuthSource;
     use crate::TuiConfig;
     use crate::transcript::SPINNER;
     use crate::{AuthEntry, CredentialKind};
@@ -1136,7 +1132,6 @@ mod tests {
         let cases = [
             (AuthSource::Keyring(CredentialKind::OAuth), "oauth"),
             (AuthSource::Keyring(CredentialKind::ApiKey), "api-key"),
-            (AuthSource::Legacy, "oauth"),
             (AuthSource::Env, "env"),
             (AuthSource::None, "no-auth"),
         ];

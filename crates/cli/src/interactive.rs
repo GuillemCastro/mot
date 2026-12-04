@@ -743,7 +743,6 @@ mod tests {
         Arc::new(
             AuthService::new(Arc::new(AuthFlow::new(store)), Arc::new(NoReload))
                 .with_env(|_| None)
-                .with_home(None)
                 .with_browser(|_| true),
         )
     }

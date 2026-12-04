@@ -27,8 +27,6 @@ pub struct AuthService {
     flow: Arc<AuthFlow>,
     reload: Arc<dyn Reload>,
     env: Env,
-    /// Home directory searched for Claude Code's credentials file.
-    home: Option<std::path::PathBuf>,
     open_browser: fn(&str) -> bool,
 }
 
@@ -38,7 +36,6 @@ impl AuthService {
             flow,
             reload,
             env: Box::new(|k| std::env::var(k).ok()),
-            home: std::env::var_os("HOME").map(std::path::PathBuf::from),
             open_browser: crate::browser::open,
         }
     }
@@ -49,12 +46,6 @@ impl AuthService {
         env: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         self.env = Box::new(env);
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_home(mut self, home: Option<std::path::PathBuf>) -> Self {
-        self.home = home;
         self
     }
 
@@ -75,11 +66,7 @@ impl AuthService {
 
     fn entries_blocking(&self) -> Vec<AuthEntry> {
         self.flow
-            .auth_status_with(
-                &self.env,
-                self.home.as_deref(),
-                crate::auth::now_secs().max(0) as u64 * 1000,
-            )
+            .auth_status_with(&self.env)
             .iter()
             .map(entry)
             .collect()
@@ -159,7 +146,6 @@ fn entry(row: &ProviderAuth) -> AuthEntry {
         source: match &row.status {
             AuthStatus::Keyring(k) => AuthSource::Keyring(kind(*k)),
             AuthStatus::Env { .. } => AuthSource::Env,
-            AuthStatus::LegacyFile => AuthSource::Legacy,
             AuthStatus::Unauthenticated => AuthSource::None,
         },
     }
@@ -190,7 +176,6 @@ mod tests {
                     .find(|(n, _)| *n == k)
                     .map(|(_, v)| v.to_string())
             })
-            .with_home(None)
             .with_browser(|_| true);
         (Arc::new(service), counter)
     }
@@ -259,7 +244,6 @@ mod tests {
         let store = CredentialStore::with_backend(Arc::new(MemoryBackend::default()));
         let svc = Arc::new(
             AuthService::new(Arc::new(AuthFlow::new(store)), Arc::new(Counter::default()))
-                .with_home(None)
                 .with_browser(|url| {
                     assert!(url.starts_with("https://claude.ai/oauth/authorize?"));
                     OPENED.fetch_add(1, Ordering::SeqCst);

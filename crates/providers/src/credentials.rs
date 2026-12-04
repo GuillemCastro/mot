@@ -6,8 +6,6 @@
 //! [`MemoryBackend`] instead.
 //!
 //! Resolution order for any provider: environment variable, then keyring.
-//! (Anthropic additionally falls back to Claude Code's credentials file; see
-//! `anthropic::auth`.)
 
 use std::collections::HashMap;
 use std::fmt;
@@ -299,11 +297,7 @@ impl CredentialStore {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthStatus {
     Keyring(CredentialKind),
-    Env {
-        var: String,
-    },
-    /// Claude Code's `~/.claude/.credentials.json` (Anthropic only).
-    LegacyFile,
+    Env { var: String },
     Unauthenticated,
 }
 
@@ -313,7 +307,6 @@ impl AuthStatus {
             Self::Keyring(CredentialKind::OAuth) => "keyring (oauth)",
             Self::Keyring(CredentialKind::ApiKey) => "keyring (api_key)",
             Self::Env { .. } => "env",
-            Self::LegacyFile => "legacy file",
             Self::Unauthenticated => "unauthenticated",
         }
     }

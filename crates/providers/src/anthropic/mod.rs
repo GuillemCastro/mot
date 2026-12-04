@@ -93,8 +93,7 @@ impl AnthropicProvider {
         )
     }
 
-    /// Credentials from the environment, then `store`, then Claude Code's file
-    /// (see `auth`), and the API origin from `ANTHROPIC_BASE_URL` when set.
+    /// Credentials from the environment, then `store` (see `auth`), and the API origin from `ANTHROPIC_BASE_URL` when set.
     ///
     /// Never fails: with nothing to authenticate with, requests fail with
     /// [`ProviderError::Auth`] telling the user to sign in, so a UI can start
@@ -1055,7 +1054,7 @@ mod tests {
 
     /// Provider over `store` that ignores the real environment.
     fn managed(store: &CredentialStore, base: &str) -> AnthropicProvider {
-        let state = AuthState::from_resolved(auth::resolve(&|_| None, Some(store), None, 0));
+        let state = AuthState::from_resolved(auth::resolve(&|_| None, Some(store)));
         AnthropicProvider::with_state(state, Some(store.clone()))
             .with_base_url(base)
             .with_token_url(format!("{base}/v1/oauth/token"))
@@ -1287,7 +1286,7 @@ mod tests {
             )
             .unwrap();
         provider
-            .reload_using(|s| auth::resolve(&|_| None, Some(s), None, 0))
+            .reload_using(|s| auth::resolve(&|_| None, Some(s)))
             .await;
         assert_eq!(
             provider.credentials_at(NOW).await.unwrap(),
@@ -1296,7 +1295,7 @@ mod tests {
 
         store.delete("anthropic").unwrap();
         provider
-            .reload_using(|s| auth::resolve(&|_| None, Some(s), None, 0))
+            .reload_using(|s| auth::resolve(&|_| None, Some(s)))
             .await;
         assert!(matches!(
             provider.credentials_at(NOW).await,

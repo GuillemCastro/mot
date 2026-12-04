@@ -4,7 +4,6 @@
 //! endpoint: callers (the `mot login` command, the TUI's `/login` modal) do
 //! the prompting and open the browser, then drive these methods.
 
-use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -151,16 +150,10 @@ impl AuthFlow {
 
     /// Source of each provider's credentials, from the real environment.
     pub fn auth_status(&self) -> Vec<ProviderAuth> {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        self.auth_status_with(&|k| std::env::var(k).ok(), home.as_deref(), now_ms())
+        self.auth_status_with(&|k| std::env::var(k).ok())
     }
 
-    pub fn auth_status_with(
-        &self,
-        env: &dyn Fn(&str) -> Option<String>,
-        home: Option<&Path>,
-        now_ms: u64,
-    ) -> Vec<ProviderAuth> {
+    pub fn auth_status_with(&self, env: &dyn Fn(&str) -> Option<String>) -> Vec<ProviderAuth> {
         let mut ids: Vec<String> = KNOWN_PROVIDERS.iter().map(|s| s.to_string()).collect();
         ids.extend(self.store.providers());
         ids.sort();
@@ -168,7 +161,7 @@ impl AuthFlow {
         ids.into_iter()
             .map(|provider| {
                 let (status, expires_at, note) = if provider == crate::anthropic::PROVIDER_ID {
-                    match auth::resolve(env, Some(&self.store), home, now_ms) {
+                    match auth::resolve(env, Some(&self.store)) {
                         Ok(r) => (r.status, r.oauth.and_then(|m| m.expires_at), None),
                         Err(AuthError::NotFound) => (AuthStatus::Unauthenticated, None, None),
                         Err(e) => (AuthStatus::Unauthenticated, None, Some(e.to_string())),
@@ -206,10 +199,6 @@ impl AuthFlow {
             .map_err(|e| OAuthError::Request(e.to_string()))?;
         Ok(self.client.get_or_init(|| client))
     }
-}
-
-fn now_ms() -> u64 {
-    auth::now_secs().max(0) as u64 * 1000
 }
 
 #[cfg(test)]
@@ -413,7 +402,7 @@ mod tests {
         flow.save_api_key("my-gateway", "SECRET-KEYRING").unwrap();
         let env = |k: &str| (k == "MY_GATEWAY_API_KEY").then(|| "SECRET-ENV".to_string());
 
-        let rows = flow.auth_status_with(&env, None, 0);
+        let rows = flow.auth_status_with(&env);
         let by = |p: &str| rows.iter().find(|r| r.provider == p).unwrap();
         assert_eq!(
             by("anthropic").status,
@@ -438,15 +427,13 @@ mod tests {
     fn status_prefers_env_over_the_keyring_and_never_errors_on_a_bare_machine() {
         let flow = flow();
         flow.save_api_key("anthropic", "k").unwrap();
-        let rows = flow.auth_status_with(
-            &|k: &str| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant-api03-e".to_string()),
-            None,
-            0,
-        );
+        let rows = flow.auth_status_with(&|k: &str| {
+            (k == "ANTHROPIC_API_KEY").then(|| "sk-ant-api03-e".to_string())
+        });
         assert_eq!(rows[0].provider, "anthropic");
         assert_eq!(rows[0].status.label(), "env");
 
-        let bare = self::flow().auth_status_with(&no_env, None, 0);
+        let bare = self::flow().auth_status_with(&no_env);
         assert!(bare.iter().all(|r| r.status == AuthStatus::Unauthenticated));
         assert_eq!(
             bare.iter().map(|r| r.provider.as_str()).collect::<Vec<_>>(),
