@@ -1,0 +1,8 @@
+# cargo-release configuration. Run via `cargo release <patch|minor|major>`
+# (locally, or from the Release GitHub workflow). Never publishes to crates.io.
+publish = false
+# All crates inherit `workspace.package.version`: one version, one tag.
+shared-version = true
+tag-name = "v{{version}}"
+allow-branch = ["main"]
+pre-release-commit-message = "chore: release v{{version}}"
