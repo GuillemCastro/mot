@@ -14,6 +14,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const CODE_FG: Color = Color::Yellow;
+const BOLD_FG: Color = Color::LightGreen;
 const DIM: Color = Color::DarkGray;
 
 pub fn dim() -> Style {
@@ -460,7 +461,14 @@ pub fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
                 if let Some(end) = find_pair(&chars, i + 2, "**") {
                     flush(&mut lit, &mut spans);
                     let body: String = chars[i + 2..end].iter().collect();
-                    spans.extend(inline(&body, base.add_modifier(Modifier::BOLD)));
+                    // Bold gets its own color, unless the context (a heading)
+                    // already chose one.
+                    let bold = if base.fg.is_none() {
+                        base.fg(BOLD_FG)
+                    } else {
+                        base
+                    };
+                    spans.extend(inline(&body, bold.add_modifier(Modifier::BOLD)));
                     i = end + 2;
                     continue;
                 }
@@ -728,6 +736,22 @@ mod tests {
     }
 
     #[test]
+    fn bold_has_its_own_color_unless_a_heading_already_chose_one() {
+        let lines = render("plain **strong** text", 80);
+        assert_eq!(style_of(&lines, "strong").fg, Some(BOLD_FG));
+        assert_eq!(style_of(&lines, "plain").fg, None);
+
+        // Inside a heading, bold keeps the heading's color.
+        let lines = render("## a **strong** title", 80);
+        assert_eq!(style_of(&lines, "strong").fg, Some(Color::Cyan));
+        assert!(
+            style_of(&lines, "strong")
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+    }
+
+    #[test]
     fn tables_are_drawn_as_aligned_boxes() {
         let md = "| Name | Qty |\n|------|----:|\n| apple | 3 |\n| kiwi | 12 |";
         assert_eq!(
@@ -754,11 +778,7 @@ mod tests {
     #[test]
     fn table_cells_keep_inline_styles_and_escaped_pipes() {
         let lines = render("| a | b |\n|---|---|\n| **bold** | `x \\| y` |", 80);
-        assert!(
-            style_of(&lines, "bold")
-                .add_modifier
-                .contains(Modifier::BOLD)
-        );
+        assert_eq!(style_of(&lines, "bold").fg, Some(BOLD_FG));
         // The escaped pipe is a literal `|` inside the (yellow) code span; cell
         // text is tokenized per word, so check the words rather than one span.
         assert!(plain(&lines).iter().any(|r| r.contains("x | y")));
