@@ -2,11 +2,13 @@
 //!
 //! Deliberately small: headings, paragraphs, bullet/numbered lists, quotes,
 //! GFM tables (box-drawn, aligned, wrapped to fit),
-//! rules, fenced code blocks (with a language label; `diff` blocks colored),
+//! rules, fenced code blocks (with a language label; `diff` blocks colored,
+//! other known languages syntax-highlighted via `crate::highlight`),
 //! and inline `code`, **bold**, *italic*, [links](url). It is re-run over the
 //! whole message while streaming, so it must tolerate unfinished constructs:
 //! an unclosed fence stays a code block and unmatched markers stay literal.
 
+use crate::highlight::Highlighter;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -47,7 +49,7 @@ pub fn render_held(text: &str, width: usize) -> (Vec<Line<'static>>, Option<usiz
         idx += 1;
         let trimmed = raw.trim_start();
 
-        if let Some(f) = &fence {
+        if let Some(f) = &mut fence {
             if trimmed.starts_with("```") {
                 out.push(Line::from(Span::styled("  └─", dim())));
                 fence = None;
@@ -70,6 +72,7 @@ pub fn render_held(text: &str, width: usize) -> (Vec<Line<'static>>, Option<usiz
             let diff = matches!(lang.as_str(), "diff" | "patch");
             fence = Some(Fence {
                 diff,
+                hl: if diff { None } else { Highlighter::new(&lang) },
             });
             continue;
         }
@@ -272,20 +275,71 @@ fn render_table(
 
 struct Fence {
     diff: bool,
+    /// Present for labeled blocks whose language has a grammar.
+    hl: Option<Highlighter>,
 }
 
-fn code_line(raw: &str, width: usize, fence: &Fence) -> Vec<Line<'static>> {
+fn code_line(raw: &str, width: usize, fence: &mut Fence) -> Vec<Line<'static>> {
+    let gutter = Span::styled("  │ ", dim());
+    let avail = width.saturating_sub(4).max(1);
+    let with_gutter = |spans: Vec<Span<'static>>| {
+        let mut all = vec![gutter.clone()];
+        all.extend(spans);
+        Line::from(all)
+    };
+
+    if !fence.diff
+        && let Some(segs) = fence.hl.as_mut().and_then(|h| h.line(raw))
+    {
+        return wrap_segments(&segs, avail)
+            .into_iter()
+            .map(with_gutter)
+            .collect();
+    }
+
+    // Diffs, unlabeled/unknown languages, and lines the highlighter skipped.
     let style = if fence.diff {
         diff_style(raw)
     } else {
         Style::new().fg(CODE_FG)
     };
-    let gutter = Span::styled("  │ ", dim());
-    let avail = width.saturating_sub(4).max(1);
     hard_wrap(raw, avail)
         .into_iter()
-        .map(|piece| Line::from(vec![gutter.clone(), Span::styled(piece, style)]))
+        .map(|piece| with_gutter(vec![Span::styled(piece, style)]))
         .collect()
+}
+
+/// Like [`hard_wrap`], but over styled segments: cut into rows of at most
+/// `width` display columns, keeping each character's style. Always returns at
+/// least one (possibly empty) row.
+fn wrap_segments(segs: &[(Style, String)], width: usize) -> Vec<Vec<Span<'static>>> {
+    let width = width.max(1);
+    let mut rows: Vec<Vec<Span<'static>>> = vec![Vec::new()];
+    let mut w = 0;
+    let mut chars_in_row = 0;
+    for (style, text) in segs {
+        let mut buf = String::new();
+        for c in text.chars() {
+            let cw = c.width().unwrap_or(0);
+            if w + cw > width && chars_in_row > 0 {
+                if !buf.is_empty() {
+                    rows.last_mut()
+                        .unwrap()
+                        .push(Span::styled(std::mem::take(&mut buf), *style));
+                }
+                rows.push(Vec::new());
+                w = 0;
+                chars_in_row = 0;
+            }
+            buf.push(c);
+            w += cw;
+            chars_in_row += 1;
+        }
+        if !buf.is_empty() {
+            rows.last_mut().unwrap().push(Span::styled(buf, *style));
+        }
+    }
+    rows
 }
 
 /// Style for one line of a unified diff.
@@ -854,11 +908,63 @@ mod tests {
             plain(&closed),
             ["text", "  ┌─ rust", "  │ let x = 1;", "  └─", "after"]
         );
-        assert_eq!(style_of(&closed, "let x = 1;").fg, Some(CODE_FG));
 
         // Streaming: the fence is still open, so later text is still code.
         let open = render("```\nfn main() {", 80);
         assert_eq!(plain(&open), ["  ┌─ code", "  │ fn main() {"]);
+    }
+
+    #[test]
+    fn labeled_blocks_are_syntax_highlighted_with_ansi_colors() {
+        let lines = render("```rust\nlet s = \"hi\"; // note\n```", 80);
+        assert_eq!(plain(&lines)[1], "  │ let s = \"hi\"; // note");
+        assert_eq!(style_of(&lines, "let").fg, Some(Color::LightBlue));
+        assert_eq!(style_of(&lines, "hi").fg, Some(Color::LightRed));
+        assert_eq!(style_of(&lines, "note").fg, Some(Color::Green));
+    }
+
+    #[test]
+    fn unlabeled_and_unknown_language_blocks_are_not_highlighted() {
+        for fence in ["```", "```no-such-lang"] {
+            let lines = render(&format!("{fence}\nlet x = 1;\n```"), 80);
+            assert_eq!(style_of(&lines, "let x = 1;").fg, Some(CODE_FG), "{fence}");
+        }
+    }
+
+    #[test]
+    fn highlight_state_spans_lines_and_survives_streaming_prefixes() {
+        let src = "```rust\n/* open\nstill comment */ let x = 1;\n```";
+        let lines = render(src, 80);
+        assert_eq!(style_of(&lines, "still comment").fg, Some(Color::Green));
+        assert_eq!(style_of(&lines, "let").fg, Some(Color::LightBlue));
+        // Every prefix of a streaming message must render without panicking.
+        for end in (0..=src.len()).filter(|&i| src.is_char_boundary(i)) {
+            let _ = render(&src[..end], 20);
+        }
+    }
+
+    #[test]
+    fn highlighted_lines_wrap_to_the_width_and_keep_their_text() {
+        let code = "let long_variable_name = \"a fairly long string literal\";";
+        let lines = render(&format!("```rust\n{code}\n```"), 20);
+        let rows = plain(&lines);
+        for r in &rows {
+            assert!(r.width() <= 20, "{r:?}");
+        }
+        let body: String = rows[1..rows.len() - 1]
+            .iter()
+            .map(|r| r.strip_prefix("  │ ").unwrap())
+            .collect();
+        assert_eq!(body, code);
+        // Styles survive the wrap: the whole string literal keeps its color,
+        // even though it spans several rows.
+        let green: String = lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .filter(|s| s.style.fg == Some(Color::LightRed))
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(green, "\"a fairly long string literal\"");
     }
 
     #[test]

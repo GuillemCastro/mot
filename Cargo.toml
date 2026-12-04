@@ -48,6 +48,11 @@ grep-searcher = "0.1"
 libc = "0.2"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "underline-color", "layout-cache"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
+# Syntax highlighting for fenced code blocks. Parsing only (no themes/HTML): scopes
+# are mapped to the terminal's ANSI palette by hand. `regex-fancy` is pure Rust (no
+# onig C build); two-face supplies ~250 bundled grammars, loaded lazily on first use.
+syntect = { version = "5", default-features = false, features = ["parsing", "regex-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 unicode-width = "0.2"
 # Test-only terminal emulator used to check the inline renderer's output.
 vt100 = "0.16"
