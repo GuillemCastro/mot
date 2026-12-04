@@ -15,7 +15,7 @@
 
 <p>
   <a href="#quick-start">Quick Start</a> •
-  <a href="#features">Features</a> •
+  <a href="#philosophy">Philosophy</a> •
   <a href="#usage">Usage</a> •
   <a href="#configuration">Configuration</a>
 </p>
@@ -81,64 +81,11 @@ mot              # opens the terminal UI in the current directory
 
 ---
 
-## Features
+## Philosophy
 
-<table>
-<tr>
-<td width="50%" valign="top">
-
-**⚡ Lean startup**
-Single-threaded runtime for `--prompt` with no eager network calls or directory scanning at boot.
-</td>
-<td width="50%" valign="top">
-**🧷 Hash-anchored edits**
-`read` and `grep` print `line:hash | content`. `edit` takes `start_anchor`/`end_anchor`, re-verifies them against disk, and on mismatch writes nothing and returns fresh anchors.
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-**🖥️ Interactive TUI**
-Inline terminal UI with streaming markdown, syntax-highlighted code blocks, collapsible tool and thinking blocks, slash commands with fuzzy autocomplete, model picker, and input history.
-
-</td>
-<td valign="top">
-
-**📜 Headless mode**
-`mot --prompt "..."` runs one prompt to completion. Streams the reply to stdout while keeping tool calls and token usage on stderr.
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-**🛠️ Native coding tools**
-`read`, `edit`, `write`, `bash`, `grep`, and `glob` built in-process. `bash` runs in its own process group and is killed whole on timeout or cancel (Unix only).
-
-</td>
-<td valign="top">
-
-**🌐 Provider-native web access**
-`web_search` and `web_fetch` delegate to the first configured provider that supports them (Anthropic's server-side web tools).
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-**🔐 Credentials in the OS keyring**
-macOS Keychain, Windows Credential Manager, Linux keyutils/Secret Service. OAuth logins refresh automatically; secrets are redacted from logs and output.
-
-</td>
-<td valign="top">
-
-**💾 Resumable sessions**
-Every conversation is saved as an append-only JSONL file. Reopen any session with `mot --resume <id>`.
-
-</td>
-</tr>
-</table>
+- **Zero lag:** No background daemon and no repository indexing. At startup `mot` reads its config and any `AGENTS.md` files, then draws the prompt. Nothing touches the network until you send a request.
+- **Zero info stolen:** No telemetry or tracking. The only network traffic is requests to the provider you configured, plus whatever tools you or the model invoke. Credentials live in the OS keyring (or env vars) and are redacted from logs and rendered output. The built-in tools (`read`, `edit`, `write`, `bash`, `grep`, `glob`) run in-process.
+- **Zero bloat:** One small binary, with no interpreter or runtime to install and no plugin system to manage. The dependency set is kept small on purpose.
 
 ---
 
