@@ -529,6 +529,11 @@ impl AppState {
         self.session_id = session_id;
     }
 
+    /// Active model with its thinking level, e.g. `claude-sonnet-5-5 (medium)`.
+    pub fn model_label(&self) -> String {
+        format!("{} ({})", self.model, self.thinking)
+    }
+
     /// Working directory name, with the git branch when there is one.
     pub fn location(&self) -> String {
         match &self.branch {

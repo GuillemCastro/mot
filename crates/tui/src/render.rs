@@ -221,7 +221,7 @@ fn draw_status(f: &mut Frame, state: &AppState, area: Rect) {
     let mut left = vec![
         Span::styled(" ", bar),
         Span::styled(
-            state.model.clone(),
+            state.model_label(),
             bar.fg(Color::Cyan).add_modifier(Modifier::BOLD),
         ),
         sep.clone(),
@@ -994,6 +994,23 @@ mod tests {
     }
 
     #[test]
+    fn thinking_level_follows_the_model_name_in_the_welcome_header_and_status_bar() {
+        let mut s = state();
+        s.entries.clear();
+        s.thinking = mot_core::ThinkingLevel::Medium;
+        let out = screen(&mut s, 90, 14);
+        let with_level: Vec<_> = out
+            .iter()
+            .filter(|l| l.contains("claude-sonnet-5-5 (medium)"))
+            .collect();
+        assert_eq!(
+            with_level.len(),
+            2,
+            "welcome header and status bar: {out:?}"
+        );
+    }
+
+    #[test]
     fn slash_popup_appears_above_the_composer_with_matching_commands() {
         let mut s = state();
         s.composer.insert_str("/cl");
@@ -1128,14 +1145,18 @@ mod tests {
             let out = screen(&mut s, 100, 10);
             let bar = out.last().unwrap();
             assert!(
-                bar.contains(&format!("claude-sonnet-5-5 {badge} │")),
+                bar.contains(&format!("claude-sonnet-5-5 (off) {badge} │")),
                 "{bar}"
             );
         }
         // No entry for the active provider.
         let mut s = state_with_auth(vec![auth_entry("my-gateway", AuthSource::Env)]);
         let out = screen(&mut s, 100, 10);
-        assert!(out.last().unwrap().contains("claude-sonnet-5-5 no-auth │"));
+        assert!(
+            out.last()
+                .unwrap()
+                .contains("claude-sonnet-5-5 (off) no-auth │")
+        );
     }
 
     #[test]
@@ -1143,9 +1164,13 @@ mod tests {
         let mut s = state();
         s.branch = Some("main".into());
         let wide = screen(&mut s, 100, 10);
-        assert!(wide.last().unwrap().contains("claude-sonnet-5-5 oauth"));
+        assert!(
+            wide.last()
+                .unwrap()
+                .contains("claude-sonnet-5-5 (off) oauth")
+        );
 
-        let narrow = screen(&mut s, 44, 10);
+        let narrow = screen(&mut s, 52, 10);
         let bar = narrow.last().unwrap();
         assert!(bar.contains("claude-sonnet-5-5"), "{bar}");
         assert!(!bar.contains("oauth"), "{bar}");

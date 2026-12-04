@@ -83,7 +83,7 @@ pub struct Plan {
 /// `budget` rows cannot hold both, the header shrinks to one line so the
 /// hint stays visible.
 fn welcome(state: &AppState, budget: usize) -> Vec<Line<'static>> {
-    let mut lines = header::lines(&state.model, &state.location());
+    let mut lines = header::lines(&state.model_label(), &state.location());
     let extra = usize::from(state.project_context);
     if lines.len() + 2 + extra > budget {
         lines = vec![header::compact()];
@@ -827,7 +827,7 @@ mod tests {
         );
         assert!(
             rows.iter()
-                .any(|r| r.contains('█') && r.trim_end().ends_with("  m"))
+                .any(|r| r.contains('█') && r.trim_end().ends_with("  m (off)"))
         );
         assert!(rows.last().unwrap().contains("/ opens commands"));
         assert!(p.scrollback.is_empty());
