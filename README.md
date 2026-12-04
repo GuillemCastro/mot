@@ -26,7 +26,21 @@
 
 ## Quick Start
 
-Requires Rust 1.88 or newer.
+Install a pre-built binary (Linux, macOS, Windows x64) into `~/.local/bin`. The installer asks for confirmation and verifies the release's SHA-256 checksum. Piping a script into a shell is risky: prefer downloading a binary from the [releases page](https://github.com/GuillemCastro/mot/releases) yourself, or building with cargo below.
+
+```bash
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/GuillemCastro/mot/main/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/GuillemCastro/mot/main/install.ps1 | iex
+```
+
+Set `MOT_VERSION=v0.1.0` to pin a release, `MOT_INSTALL_DIR` to change the destination, or `MOT_YES=1` to skip the prompt.
+
+To build from source instead, requires Rust 1.88 or newer.
 
 ```bash
 # install the `mot` binary
