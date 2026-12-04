@@ -613,6 +613,7 @@ mod tests {
                 messages: &msgs,
                 tools: &tools,
                 max_tokens: Some(256),
+                thinking: Default::default(),
             })
             .await?;
         stream.collect::<Vec<_>>().await.into_iter().collect()
@@ -1223,6 +1224,7 @@ mod tests {
                 messages: &msgs,
                 tools: &[],
                 max_tokens: None,
+                thinking: Default::default(),
             })
             .await
             .unwrap();
@@ -1250,6 +1252,7 @@ mod tests {
                 messages: &msgs,
                 tools: &[],
                 max_tokens: None,
+                thinking: Default::default(),
             })
             .await
             .err()

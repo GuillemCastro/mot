@@ -22,7 +22,7 @@ mod transcript;
 
 use std::path::PathBuf;
 
-use mot_core::{Message, ModelInfo, ToolSpec};
+use mot_core::{Message, ModelInfo, ThinkingLevel, ToolSpec};
 use tokio::sync::oneshot;
 
 pub use app::run;
@@ -31,6 +31,8 @@ pub use app::run;
 pub struct TuiConfig {
     /// Active model id, shown in the status bar and marked in `/model`.
     pub model: String,
+    /// Active thinking level, reported by `/thinking`.
+    pub thinking: ThinkingLevel,
     pub session_id: String,
     /// Working directory, for the status bar's directory and git branch.
     pub cwd: PathBuf,
@@ -52,6 +54,8 @@ pub enum UiCommand {
     Cancel,
     /// Use this model for subsequent turns.
     SetModel(String),
+    /// Use this thinking level for subsequent turns.
+    SetThinking(ThinkingLevel),
     /// Drop the conversation and start a new session; replies with its id.
     Clear { reply: oneshot::Sender<String> },
     /// List selectable models (backs `/model`).

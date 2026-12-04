@@ -7,10 +7,14 @@ pub struct CommandSpec {
     pub description: &'static str,
 }
 
-pub const COMMANDS: [CommandSpec; 7] = [
+pub const COMMANDS: [CommandSpec; 8] = [
     CommandSpec {
         name: "model",
         description: "Switch the active model",
+    },
+    CommandSpec {
+        name: "thinking",
+        description: "Show or set the thinking level (off, low, medium, high)",
     },
     CommandSpec {
         name: "clear",
@@ -43,6 +47,10 @@ pub enum Command {
     /// `/model [filter]`: open the picker, optionally pre-filtered.
     Model {
         query: String,
+    },
+    /// `/thinking [level]`: show the level, or set it.
+    Thinking {
+        arg: String,
     },
     Clear,
     Tools,
@@ -78,6 +86,9 @@ pub fn parse(line: &str) -> Input {
     match name {
         "model" => Input::Command(Command::Model {
             query: args.to_string(),
+        }),
+        "thinking" => Input::Command(Command::Thinking {
+            arg: args.to_string(),
         }),
         "clear" => Input::Command(Command::Clear),
         "tools" => Input::Command(Command::Tools),
@@ -132,6 +143,18 @@ mod tests {
     }
 
     #[test]
+    fn thinking_takes_an_optional_level_argument() {
+        assert_eq!(
+            parse("/thinking"),
+            Input::Command(Command::Thinking { arg: "".into() })
+        );
+        assert_eq!(
+            parse("/thinking  high "),
+            Input::Command(Command::Thinking { arg: "high".into() })
+        );
+    }
+
+    #[test]
     fn login_and_logout_parse() {
         assert_eq!(parse("/login"), Input::Command(Command::Login));
         assert_eq!(parse(" /logout "), Input::Command(Command::Logout));
@@ -156,17 +179,19 @@ mod tests {
         let names = |q: &str| -> Vec<&str> { suggestions(q).iter().map(|(c, _)| c.name).collect() };
         assert_eq!(
             names(""),
-            ["model", "clear", "tools", "login", "logout", "help", "quit"]
+            [
+                "model", "thinking", "clear", "tools", "login", "logout", "help", "quit"
+            ]
         );
         assert_eq!(names("mo"), ["model"]);
         assert_eq!(names("cl"), ["clear"]);
         assert_eq!(names("hp"), ["help"]);
         assert_eq!(names("lo"), ["login", "logout"], "both match, prefix order");
         assert_eq!(names("logo"), ["logout"]);
-        // "t" is a prefix of tools; it also occurs inside logout and quit, but ranks lower.
+        // "t" prefixes thinking and tools; it also occurs inside logout and quit, but ranks lower.
         let t = names("t");
-        assert_eq!(t[0], "tools");
-        assert_eq!(t.len(), 3);
+        assert!(t[..2].contains(&"thinking") && t[..2].contains(&"tools"));
+        assert_eq!(t.len(), 4);
         assert!(t.contains(&"quit") && t.contains(&"logout"));
         assert!(names("zzz").is_empty());
     }

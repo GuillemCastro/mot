@@ -188,6 +188,7 @@ pub async fn run(
                 Effect::Submit(text) => commands.send(UiCommand::Submit(text)),
                 Effect::Cancel => commands.send(UiCommand::Cancel),
                 Effect::SetModel(id) => commands.send(UiCommand::SetModel(id)),
+                Effect::SetThinking(level) => commands.send(UiCommand::SetThinking(level)),
                 Effect::Clear => {
                     let (tx, rx) = oneshot::channel();
                     clear_rx = Some(rx);

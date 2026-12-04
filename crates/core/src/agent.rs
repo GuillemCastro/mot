@@ -12,7 +12,8 @@ use tokio_util::sync::CancellationToken;
 use crate::event::{AgentEvent, EventSender};
 use crate::message::{ContentBlock, Message, Role};
 use crate::provider::{
-    ChatRequest, ChunkStream, Provider, ProviderError, StopReason, StreamChunk, Usage,
+    ChatRequest, ChunkStream, Provider, ProviderError, StopReason, StreamChunk, ThinkingLevel,
+    Usage,
 };
 use crate::registry::ToolRegistry;
 use crate::tool::ToolContext;
@@ -22,6 +23,7 @@ pub struct AgentConfig {
     pub model: String,
     pub system: Option<String>,
     pub max_tokens: Option<u32>,
+    pub thinking: ThinkingLevel,
     /// Maximum model requests per `run`. Hitting it yields `AgentError::MaxTurns`.
     pub max_turns: u32,
     /// Working directory handed to tools.
@@ -34,6 +36,7 @@ impl AgentConfig {
             model: model.into(),
             system: None,
             max_tokens: None,
+            thinking: ThinkingLevel::Off,
             max_turns: 50,
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         }
@@ -138,6 +141,7 @@ impl AgentLoop {
                 messages: history,
                 tools: &specs,
                 max_tokens: self.config.max_tokens,
+                thinking: self.config.thinking,
             };
             let stream = tokio::select! {
                 biased;

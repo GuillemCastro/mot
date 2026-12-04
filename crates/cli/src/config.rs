@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use mot_core::ThinkingLevel;
 use serde::Deserialize;
 
 /// Settings for `web_search` / `web_fetch`.
@@ -42,6 +43,8 @@ pub struct WebProviderConfig {
 pub struct Config {
     pub model: Option<String>,
     pub max_turns: Option<u32>,
+    /// Reasoning effort: `off`, `low`, `medium` or `high`.
+    pub thinking: Option<ThinkingLevel>,
     #[serde(default)]
     pub web: WebConfig,
 }
@@ -92,6 +95,14 @@ mod tests {
                 ..Config::default()
             }
         );
+    }
+
+    #[test]
+    fn thinking_level_parses_and_rejects_unknown_values() {
+        let c: Config = toml::from_str("thinking = \"high\"").unwrap();
+        assert_eq!(c.thinking, Some(ThinkingLevel::High));
+        assert_eq!(toml::from_str::<Config>("").unwrap().thinking, None);
+        assert!(toml::from_str::<Config>("thinking = \"extreme\"").is_err());
     }
 
     #[test]

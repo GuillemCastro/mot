@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use mot_core::{
     AgentConfig, AgentError, AgentEvent, AgentLoop, CancellationToken, Message, Provider,
-    ToolRegistry, Usage,
+    ThinkingLevel, ToolRegistry, Usage,
 };
 use tokio::sync::{RwLock, mpsc::UnboundedReceiver};
 
@@ -19,6 +19,7 @@ pub struct Options {
     pub prompt: String,
     pub model: String,
     pub max_turns: u32,
+    pub thinking: ThinkingLevel,
     pub system: Option<String>,
     /// Project instructions, sent before the prompt.
     pub context: Option<Message>,
@@ -60,6 +61,7 @@ where
 
     let mut config = AgentConfig::new(opts.model);
     config.max_turns = opts.max_turns;
+    config.thinking = opts.thinking;
     config.system = opts.system;
     let agent = AgentLoop::new(provider, Arc::new(RwLock::new(opts.registry)), tx, config);
     let mut history: Vec<Message> = opts.context.into_iter().collect();
@@ -96,6 +98,8 @@ fn consume<O: Write, E: Write>(
     cancel: &CancellationToken,
 ) -> Consumed<O, E> {
     let mut mid_line = false;
+    // A `[thinking]` line on stderr is still open.
+    let mut thinking = false;
     let mut broken = false;
     let mut started: HashMap<String, Instant> = HashMap::new();
     while let Some(event) = rx.blocking_recv() {
@@ -107,7 +111,19 @@ fn consume<O: Write, E: Write>(
                 *mid_line = false;
             }
         };
+        if thinking && !matches!(event, AgentEvent::ThinkingDelta(_)) {
+            let _ = write_flush(&mut err, b"\n");
+            thinking = false;
+        }
         match event {
+            AgentEvent::ThinkingDelta(s) if !broken => {
+                if !thinking {
+                    break_line(&mut out, &mut mid_line);
+                    let _ = write_flush(&mut err, b"[thinking] ");
+                    thinking = true;
+                }
+                let _ = write_flush(&mut err, s.as_bytes());
+            }
             AgentEvent::TokenDelta(s) if !broken => {
                 if write_flush(&mut out, s.as_bytes()).is_err() {
                     broken = true;
@@ -141,10 +157,12 @@ fn consume<O: Write, E: Write>(
                 break_line(&mut out, &mut mid_line);
                 let _ = writeln!(err, "mot: error: {message}");
             }
-            // Thinking is not shown headlessly; approval requests are denied
-            // by dropping their responder.
+            // Approval requests are denied by dropping their responder.
             _ => {}
         }
+    }
+    if thinking {
+        let _ = write_flush(&mut err, b"\n");
     }
     Consumed { out, err, mid_line }
 }
@@ -267,6 +285,7 @@ mod tests {
             prompt: "hi".into(),
             model: "m".into(),
             max_turns: 5,
+            thinking: ThinkingLevel::Off,
             system: None,
             context: None,
             registry: ToolRegistry::new(),
@@ -419,6 +438,20 @@ mod tests {
         assert_eq!(out.text(), "partial\n");
         assert_eq!(err.text(), "mot: error: boom\n");
         assert!(!c.mid_line);
+    }
+
+    #[test]
+    fn thinking_streams_to_stderr_on_its_own_line() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(AgentEvent::ThinkingDelta(String::new())).unwrap();
+        tx.send(AgentEvent::ThinkingDelta("hmm ".into())).unwrap();
+        tx.send(AgentEvent::ThinkingDelta("ok".into())).unwrap();
+        tx.send(AgentEvent::TokenDelta("answer".into())).unwrap();
+        drop(tx);
+        let (out, err) = (Shared::default(), Shared::default());
+        consume(rx, out.clone(), err.clone(), &CancellationToken::new());
+        assert_eq!(out.text(), "answer");
+        assert_eq!(err.text(), "[thinking] hmm ok\n");
     }
 
     /// Strip the volatile `(12ms)` timing so lines can be compared.

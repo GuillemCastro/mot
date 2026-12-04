@@ -8,7 +8,9 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use mot_core::{AgentEvent, ContentBlock, Message, ModelInfo, Role, ToolSpec, Usage};
+use mot_core::{
+    AgentEvent, ContentBlock, Message, ModelInfo, Role, ThinkingLevel, ToolSpec, Usage,
+};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
@@ -127,6 +129,7 @@ pub enum Effect {
     Submit(String),
     Cancel,
     SetModel(String),
+    SetThinking(ThinkingLevel),
     Clear,
     RequestModels,
     RequestTools,
@@ -167,6 +170,7 @@ pub struct AppState {
     pub entries: Vec<Entry>,
     next_id: EntryId,
     pub model: String,
+    pub thinking: ThinkingLevel,
     pub session_id: String,
     pub dir_label: String,
     pub branch: Option<String>,
@@ -209,6 +213,7 @@ impl AppState {
             entries: Vec::new(),
             next_id: 1,
             model: config.model.clone(),
+            thinking: config.thinking,
             session_id: config.session_id.clone(),
             dir_label: status::dir_label(&config.cwd),
             branch: status::git_branch(&config.cwd),
@@ -656,6 +661,7 @@ impl AppState {
                         "model" => Command::Model {
                             query: String::new(),
                         },
+                        "thinking" => Command::Thinking { arg: String::new() },
                         "clear" => Command::Clear,
                         "tools" => Command::Tools,
                         "login" => Command::Login,
@@ -791,6 +797,30 @@ impl AppState {
             Command::Model { query } => {
                 self.overlay = Overlay::Models(ModelPicker::new(&self.model, &query));
                 vec![Effect::RequestModels]
+            }
+            Command::Thinking { arg } => {
+                if arg.is_empty() {
+                    let levels = ThinkingLevel::ALL.map(|l| l.to_string()).join(", ");
+                    self.push_notice(
+                        format!(
+                            "Thinking is {} (set with /thinking: {levels})",
+                            self.thinking
+                        ),
+                        false,
+                    );
+                    return Vec::new();
+                }
+                match arg.parse::<ThinkingLevel>() {
+                    Ok(level) => {
+                        self.thinking = level;
+                        self.push_notice(format!("Thinking set to {level}"), false);
+                        vec![Effect::SetThinking(level)]
+                    }
+                    Err(e) => {
+                        self.push_notice(e, true);
+                        Vec::new()
+                    }
+                }
             }
             Command::Clear => {
                 self.entries.clear();
@@ -963,6 +993,7 @@ mod tests {
                 source: AuthSource::Keyring(CredentialKind::OAuth),
             }],
             auth_provider: "anthropic".into(),
+            thinking: Default::default(),
         })
     }
 
@@ -1182,6 +1213,7 @@ mod tests {
                 source: AuthSource::Keyring(CredentialKind::OAuth),
             }],
             auth_provider: "anthropic".into(),
+            thinking: Default::default(),
         });
         let kinds: Vec<&str> = s
             .entries
@@ -1217,6 +1249,7 @@ mod tests {
                 source: AuthSource::Keyring(CredentialKind::OAuth),
             }],
             auth_provider: "anthropic".into(),
+            thinking: Default::default(),
         });
         assert_eq!(s.entries.len(), 2);
         match &s.entries[0].kind {
@@ -1285,7 +1318,7 @@ mod tests {
         let mut s = state();
         assert!(s.popup().is_none());
         type_str(&mut s, "/");
-        assert_eq!(s.popup().unwrap().len(), 7);
+        assert_eq!(s.popup().unwrap().len(), 8);
         type_str(&mut s, "mo");
         let names: Vec<_> = s.popup().unwrap().iter().map(|(c, _)| c.name).collect();
         assert_eq!(names, ["model"]);
@@ -1306,9 +1339,10 @@ mod tests {
     fn popup_navigation_tab_completion_and_enter_to_run() {
         let mut s = state();
         type_str(&mut s, "/");
-        s.handle_key(key(KeyCode::Down));
-        s.handle_key(key(KeyCode::Down));
-        assert_eq!(s.popup_selected, 2);
+        for _ in 0..3 {
+            s.handle_key(key(KeyCode::Down));
+        }
+        assert_eq!(s.popup_selected, 3);
         s.handle_key(key(KeyCode::Tab));
         assert_eq!(s.composer.text(), "/tools ");
 
@@ -1416,6 +1450,7 @@ mod tests {
             history: Vec::new(),
             auth,
             auth_provider: "anthropic".into(),
+            thinking: Default::default(),
         })
     }
 
@@ -1648,6 +1683,33 @@ mod tests {
         assert!(!s.tick(Instant::now()));
         assert!(s.tick(Instant::now() + HINT_TTL + Duration::from_millis(1)));
         assert!(s.hint.is_none());
+    }
+
+    #[test]
+    fn thinking_command_reports_sets_and_rejects_levels() {
+        let last_notice = |s: &AppState| match &s.entries.last().unwrap().kind {
+            Kind::Notice { text, error } => (text.clone(), *error),
+            _ => panic!("no notice"),
+        };
+
+        let mut s = state();
+        type_str(&mut s, "/thinking");
+        // The popup is open on a bare name: Enter runs the command with no argument.
+        assert!(s.handle_key(key(KeyCode::Enter)).is_empty());
+        assert!(last_notice(&s).0.starts_with("Thinking is off"));
+
+        type_str(&mut s, "/thinking HIGH");
+        assert_eq!(
+            s.handle_key(key(KeyCode::Enter)),
+            [Effect::SetThinking(ThinkingLevel::High)]
+        );
+        assert_eq!(s.thinking, ThinkingLevel::High);
+        assert_eq!(last_notice(&s), ("Thinking set to high".into(), false));
+
+        type_str(&mut s, "/thinking max");
+        assert!(s.handle_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(s.thinking, ThinkingLevel::High, "unchanged on a bad level");
+        assert!(last_notice(&s).1);
     }
 
     // ---- /model picker ----------------------------------------------------

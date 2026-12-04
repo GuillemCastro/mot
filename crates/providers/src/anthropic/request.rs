@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use mot_core::{ChatRequest, ContentBlock, Role};
+use mot_core::{ChatRequest, ContentBlock, Role, ThinkingLevel};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -22,6 +22,22 @@ struct Body<'a> {
     messages: Vec<WireMessage<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<WireTool<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<Thinking>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<OutputConfig>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Thinking {
+    Enabled { budget_tokens: u32 },
+    Adaptive { display: &'static str },
+}
+
+#[derive(Serialize)]
+struct OutputConfig {
+    effort: &'static str,
 }
 
 #[derive(Serialize)]
@@ -110,6 +126,37 @@ fn wire_block(block: &ContentBlock, claude_code: bool) -> Option<WireBlock<'_>> 
     }
 }
 
+/// Smallest `budget_tokens` the API accepts.
+const MIN_THINKING_BUDGET: u32 = 1024;
+
+/// Token budget of extended thinking for models without adaptive thinking.
+fn thinking_budget(level: ThinkingLevel) -> u32 {
+    match level {
+        ThinkingLevel::Off | ThinkingLevel::Low => MIN_THINKING_BUDGET,
+        ThinkingLevel::Medium => 4_096,
+        ThinkingLevel::High => 10_000,
+    }
+}
+
+/// Claude 4.6 and later take `thinking: adaptive` plus an effort level, and
+/// treat budgeted thinking as optional (they often skip it). Older models need
+/// the budget. The version is read from ids like `claude-opus-4-6`,
+/// `claude-sonnet-5-5` or `claude-3-7-sonnet-20250219`; anything unrecognized
+/// (aliases, proxies) gets the budgeted form.
+fn supports_adaptive_thinking(model: &str) -> bool {
+    let mut version = model
+        .strip_prefix("claude-")
+        .into_iter()
+        .flat_map(|m| m.split('-'))
+        // Version parts are short numbers; dates are 8 digits.
+        .filter(|p| !p.is_empty() && p.len() <= 2 && p.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|p| p.parse::<u32>().ok());
+    match (version.next(), version.next()) {
+        (Some(major), minor) => (major, minor.unwrap_or(0)) >= (4, 6),
+        _ => false,
+    }
+}
+
 /// Serialize the request. `Role::System` messages and `request.system` become
 /// top-level `system` blocks; `Tool` messages become `user` messages carrying
 /// `tool_result` blocks. Adjacent messages with the same wire role are merged
@@ -181,13 +228,44 @@ pub(super) fn build_body(
         })
         .collect();
 
+    let (thinking, output_config, max_tokens) = if request.thinking == ThinkingLevel::Off {
+        (None, None, request.max_tokens.unwrap_or(default_max_tokens))
+    } else if supports_adaptive_thinking(request.model) {
+        let effort = match request.thinking {
+            ThinkingLevel::Low => "low",
+            ThinkingLevel::Medium => "medium",
+            _ => "high",
+        };
+        (
+            Some(Thinking::Adaptive {
+                // Without this, newer models return thinking blocks with no text.
+                display: "summarized",
+            }),
+            Some(OutputConfig { effort }),
+            request.max_tokens.unwrap_or(default_max_tokens),
+        )
+    } else {
+        let wanted = thinking_budget(request.thinking);
+        // Unset `max_tokens` grows by the budget so thinking does not eat the answer's room.
+        let max_tokens = request
+            .max_tokens
+            .unwrap_or(default_max_tokens.saturating_add(wanted));
+        // The API requires `budget_tokens < max_tokens` and at least the minimum.
+        let budget_tokens = wanted.min(max_tokens.saturating_sub(1));
+        let thinking =
+            (budget_tokens >= MIN_THINKING_BUDGET).then_some(Thinking::Enabled { budget_tokens });
+        (thinking, None, max_tokens)
+    };
+
     serde_json::to_vec(&Body {
         model: request.model,
-        max_tokens: request.max_tokens.unwrap_or(default_max_tokens),
+        max_tokens,
         stream: true,
         system,
         messages,
         tools,
+        thinking,
+        output_config,
     })
 }
 
@@ -212,6 +290,7 @@ mod tests {
             messages,
             tools,
             max_tokens: None,
+            thinking: ThinkingLevel::Off,
         }
     }
 
@@ -240,6 +319,85 @@ mod tests {
         let mut r = req(&msgs, &[]);
         r.max_tokens = Some(77);
         assert_eq!(body(r)["max_tokens"], 77);
+    }
+
+    #[test]
+    fn thinking_levels_set_a_budget_and_leave_room_for_the_answer() {
+        let msgs = [Message::user("hi")];
+        let mut r = req(&msgs, &[]);
+        r.thinking = ThinkingLevel::Medium;
+        let b = body(r);
+        assert_eq!(
+            b["thinking"],
+            json!({"type":"enabled","budget_tokens":4096})
+        );
+        // Default max_tokens (1000 in tests) is extended by the budget.
+        assert_eq!(b["max_tokens"], 1000 + 4096);
+
+        r.thinking = ThinkingLevel::Off;
+        assert!(body(r).get("thinking").is_none());
+    }
+
+    #[test]
+    fn thinking_budget_stays_below_an_explicit_max_tokens_or_is_dropped() {
+        let msgs = [Message::user("hi")];
+        let mut r = req(&msgs, &[]);
+        r.thinking = ThinkingLevel::High;
+        r.max_tokens = Some(2000);
+        let b = body(r);
+        assert_eq!(b["max_tokens"], 2000);
+        assert_eq!(b["thinking"]["budget_tokens"], 1999);
+
+        // Below the API minimum budget: no thinking rather than a rejected request.
+        r.max_tokens = Some(1024);
+        let b = body(r);
+        assert!(b.get("thinking").is_none());
+        assert_eq!(b["max_tokens"], 1024);
+    }
+
+    #[test]
+    fn newer_models_use_adaptive_thinking_with_effort_and_visible_summaries() {
+        let msgs = [Message::user("hi")];
+        for model in ["claude-sonnet-5-5", "claude-opus-4-6", "claude-opus-4-7"] {
+            let mut r = req(&msgs, &[]);
+            r.model = model;
+            r.thinking = ThinkingLevel::Medium;
+            let b = body(r);
+            assert_eq!(
+                b["thinking"],
+                json!({"type":"adaptive","display":"summarized"}),
+                "{model}"
+            );
+            assert_eq!(b["output_config"], json!({"effort":"medium"}), "{model}");
+            // No budget to reserve: max_tokens stays at the default.
+            assert_eq!(b["max_tokens"], 1000, "{model}");
+
+            r.thinking = ThinkingLevel::Off;
+            let b = body(r);
+            assert!(b.get("thinking").is_none() && b.get("output_config").is_none());
+        }
+    }
+
+    #[test]
+    fn older_and_unrecognized_models_keep_budgeted_thinking() {
+        let msgs = [Message::user("hi")];
+        for model in [
+            "claude-sonnet-4-5-20250929",
+            "claude-haiku-4-5",
+            "claude-3-7-sonnet-20250219",
+            "my-proxy-model",
+        ] {
+            let mut r = req(&msgs, &[]);
+            r.model = model;
+            r.thinking = ThinkingLevel::Low;
+            let b = body(r);
+            assert_eq!(
+                b["thinking"],
+                json!({"type":"enabled","budget_tokens":1024}),
+                "{model}"
+            );
+            assert!(b.get("output_config").is_none(), "{model}");
+        }
     }
 
     #[test]

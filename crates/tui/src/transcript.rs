@@ -275,13 +275,22 @@ fn entry_lines(entry: &Entry, width: usize, frame: usize, streaming: bool) -> Ve
         }
         Kind::Assistant(text) => assistant_view(text, width).0,
         Kind::Thinking(text) => {
-            let words = text.split_whitespace().count();
             let lead = if streaming { spinner(frame) } else { "✻" };
             let style = dim().add_modifier(Modifier::ITALIC);
-            vec![Line::from(Span::styled(
-                format!("{lead} thinking ({words} words)"),
-                style,
-            ))]
+            let mut out = vec![Line::from(Span::styled(format!("{lead} thinking"), style))];
+            let indent = Span::raw("  ");
+            let body = text.trim();
+            if !body.is_empty() {
+                for raw in body.split('\n') {
+                    out.extend(wrap(
+                        vec![Span::styled(raw.to_string(), style)],
+                        width,
+                        std::slice::from_ref(&indent),
+                        std::slice::from_ref(&indent),
+                    ));
+                }
+            }
+            out
         }
         Kind::Tool(t) => tool_lines(t, width, frame),
         Kind::Notice { text, error } => {
@@ -542,6 +551,7 @@ mod tests {
                 source: AuthSource::Keyring(CredentialKind::OAuth),
             }],
             auth_provider: "anthropic".into(),
+            thinking: Default::default(),
         })
     }
 
@@ -836,11 +846,22 @@ mod tests {
     }
 
     #[test]
-    fn thinking_settles_to_a_single_header_line() {
+    fn thinking_shows_its_text_under_a_header() {
         let mut s = state();
-        s.apply(AgentEvent::ThinkingDelta("one two three four five".into()));
+        s.apply(AgentEvent::ThinkingDelta(
+            "one two\n\nthree four five".into(),
+        ));
         let lines = entry_lines(&s.entries[0], 40, 0, false);
-        assert_eq!(text(&lines), ["✻ thinking (5 words)"]);
+        assert_eq!(
+            text(&lines),
+            ["✻ thinking", "  one two", "  ", "  three four five"]
+        );
+
+        // A block the API sent without text (omitted display) is just the header.
+        let mut s = state();
+        s.apply(AgentEvent::ThinkingDelta(String::new()));
+        let lines = entry_lines(&s.entries[0], 40, 0, false);
+        assert_eq!(text(&lines), ["✻ thinking"]);
     }
 
     /// Rows of a boxed preview, without the indent and border characters.

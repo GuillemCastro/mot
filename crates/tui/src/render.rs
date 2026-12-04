@@ -892,6 +892,7 @@ mod tests {
                 source: AuthSource::Keyring(CredentialKind::OAuth),
             }],
             auth_provider: "anthropic".into(),
+            thinking: Default::default(),
         })
     }
 
@@ -1071,6 +1072,7 @@ mod tests {
                 AuthSource::Keyring(CredentialKind::OAuth),
             )],
             auth_provider: "anthropic".into(),
+            thinking: Default::default(),
         });
         let out = screen(&mut s, 80, 20);
         let version = format!("mot v{}", env!("CARGO_PKG_VERSION"));
@@ -1094,6 +1096,7 @@ mod tests {
             history: Vec::new(),
             auth,
             auth_provider: "anthropic".into(),
+            thinking: Default::default(),
         })
     }
 

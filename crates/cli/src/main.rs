@@ -18,7 +18,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Parser, Subcommand};
-use mot_core::{CancellationToken, SessionStore};
+use mot_core::{CancellationToken, SessionStore, ThinkingLevel};
 use mot_providers::anthropic::AnthropicProvider;
 use mot_providers::{AuthFlow, CredentialStore};
 
@@ -49,6 +49,10 @@ struct Cli {
     /// Maximum model requests per run [default: 50]
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     max_turns: Option<u32>,
+
+    /// Reasoning effort: off, low, medium or high [default: off]
+    #[arg(long, value_name = "LEVEL")]
+    thinking: Option<ThinkingLevel>,
 
     /// Reopen a previous session in the interactive UI
     #[arg(
@@ -108,6 +112,7 @@ fn real_main() -> Result<ExitCode> {
         prompt,
         model,
         max_turns,
+        thinking,
         resume,
     } = Cli::parse();
     match (command, prompt) {
@@ -156,8 +161,8 @@ fn real_main() -> Result<ExitCode> {
             )?;
             Ok(ExitCode::SUCCESS)
         }
-        (None, Some(prompt)) => headless_mode(prompt, model, max_turns),
-        (None, None) => interactive_mode(model, max_turns, resume),
+        (None, Some(prompt)) => headless_mode(prompt, model, max_turns, thinking),
+        (None, None) => interactive_mode(model, max_turns, thinking, resume),
     }
 }
 
@@ -166,10 +171,11 @@ fn headless_mode(
     prompt: String,
     model: Option<String>,
     max_turns: Option<u32>,
+    thinking: Option<ThinkingLevel>,
 ) -> Result<ExitCode> {
     let mut config = Config::load()?;
     let web = std::mem::take(&mut config.web);
-    let (model, max_turns) = resolve(model, max_turns, config)?;
+    let (model, max_turns, thinking) = resolve(model, max_turns, thinking, config)?;
     let provider = Arc::new(AnthropicProvider::from_env());
     let registry = tools::build_registry(provider.clone(), &model, &web)?;
     let cwd = std::env::current_dir().context("cannot determine working directory")?;
@@ -182,6 +188,7 @@ fn headless_mode(
                 prompt,
                 model,
                 max_turns,
+                thinking,
                 system: Some(system_prompt(&cwd)),
                 context: agents_md::project_message(&cwd),
                 registry,
@@ -199,6 +206,7 @@ fn headless_mode(
 fn interactive_mode(
     model: Option<String>,
     max_turns: Option<u32>,
+    thinking: Option<ThinkingLevel>,
     resume: Option<String>,
 ) -> Result<ExitCode> {
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
@@ -209,7 +217,7 @@ fn interactive_mode(
     }
     let mut config = Config::load()?;
     let web = std::mem::take(&mut config.web);
-    let (model, max_turns) = resolve(model, max_turns, config)?;
+    let (model, max_turns, thinking) = resolve(model, max_turns, thinking, config)?;
     let provider = Arc::new(AnthropicProvider::from_env());
     let registry = tools::build_registry(provider.clone(), &model, &web)?;
     let auth = Arc::new(AuthService::new(
@@ -230,6 +238,7 @@ fn interactive_mode(
         interactive::Options {
             model,
             max_turns,
+            thinking,
             system: Some(system_prompt(&cwd)),
             context: agents_md::project_message(&cwd),
             registry,
@@ -295,8 +304,9 @@ fn spawn_ctrl_c_handler(cancel: CancellationToken) {
 fn resolve(
     cli_model: Option<String>,
     cli_max_turns: Option<u32>,
+    cli_thinking: Option<ThinkingLevel>,
     config: Config,
-) -> Result<(String, u32)> {
+) -> Result<(String, u32, ThinkingLevel)> {
     if config.max_turns == Some(0) {
         bail!("config: max_turns must be at least 1");
     }
@@ -307,6 +317,7 @@ fn resolve(
         cli_max_turns
             .or(config.max_turns)
             .unwrap_or(DEFAULT_MAX_TURNS),
+        cli_thinking.or(config.thinking).unwrap_or_default(),
     ))
 }
 
@@ -374,20 +385,34 @@ mod tests {
         let cfg = || Config {
             model: Some("from-config".into()),
             max_turns: Some(9),
+            thinking: Some(ThinkingLevel::Low),
             ..Config::default()
         };
         assert_eq!(
-            resolve(Some("from-cli".into()), Some(2), cfg()).unwrap(),
-            ("from-cli".into(), 2)
+            resolve(
+                Some("from-cli".into()),
+                Some(2),
+                Some(ThinkingLevel::High),
+                cfg()
+            )
+            .unwrap(),
+            ("from-cli".into(), 2, ThinkingLevel::High)
         );
         assert_eq!(
-            resolve(None, None, cfg()).unwrap(),
-            ("from-config".into(), 9)
+            resolve(None, None, None, cfg()).unwrap(),
+            ("from-config".into(), 9, ThinkingLevel::Low)
         );
         assert_eq!(
-            resolve(None, None, Config::default()).unwrap(),
-            ("claude-sonnet-5-5".into(), 50)
+            resolve(None, None, None, Config::default()).unwrap(),
+            ("claude-sonnet-5-5".into(), 50, ThinkingLevel::Off)
         );
+    }
+
+    #[test]
+    fn thinking_flag_parses_levels_and_rejects_others() {
+        let cli = Cli::try_parse_from(["mot", "--thinking", "medium"]).unwrap();
+        assert_eq!(cli.thinking, Some(ThinkingLevel::Medium));
+        assert!(Cli::try_parse_from(["mot", "--thinking", "extreme"]).is_err());
     }
 
     #[test]
@@ -396,6 +421,6 @@ mod tests {
             max_turns: Some(0),
             ..Config::default()
         };
-        assert!(resolve(None, None, cfg).is_err());
+        assert!(resolve(None, None, None, cfg).is_err());
     }
 }

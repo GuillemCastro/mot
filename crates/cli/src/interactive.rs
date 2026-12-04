@@ -9,7 +9,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use mot_core::{
     AgentConfig, AgentEvent, AgentLoop, CancellationToken, Message, Provider, SessionStore,
-    SessionWriter, ToolRegistry,
+    SessionWriter, ThinkingLevel, ToolRegistry,
 };
 use mot_tui::{TuiConfig, UiCommand};
 
@@ -21,6 +21,7 @@ use tokio::task::{JoinError, JoinHandle};
 pub struct Options {
     pub model: String,
     pub max_turns: u32,
+    pub thinking: ThinkingLevel,
     pub system: Option<String>,
     /// Project instructions seeding every new session, right after the system prompt.
     pub context: Option<Message>,
@@ -73,6 +74,7 @@ pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> 
     let tui_config = TuiConfig {
         model: opts.model.clone(),
         session_id: writer.id().to_string(),
+        thinking: opts.thinking,
         cwd: opts.cwd.clone(),
         history: history.clone(),
         auth: auth_entries,
@@ -88,6 +90,7 @@ pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> 
         history,
         model: opts.model,
         max_turns: opts.max_turns,
+        thinking: opts.thinking,
         system: opts.system,
         context: opts.context,
         cwd: opts.cwd,
@@ -116,6 +119,7 @@ struct Backend {
     history: Vec<Message>,
     model: String,
     max_turns: u32,
+    thinking: ThinkingLevel,
     system: Option<String>,
     /// Seeds each new session (`/clear` included).
     context: Option<Message>,
@@ -181,6 +185,7 @@ impl Backend {
             }
             UiCommand::Cancel => self.cancel.cancel(),
             UiCommand::SetModel(model) => self.model = model,
+            UiCommand::SetThinking(level) => self.thinking = level,
             UiCommand::Clear { reply } => {
                 if let Some(handle) = run.take() {
                     self.cancel.cancel();
@@ -265,6 +270,7 @@ impl Backend {
     fn start_run(&mut self) -> Run {
         let mut config = AgentConfig::new(self.model.clone());
         config.max_turns = self.max_turns;
+        config.thinking = self.thinking;
         config.system = self.system.clone();
         config.cwd = self.cwd.clone();
         let agent = AgentLoop::new(
@@ -450,6 +456,7 @@ mod tests {
             history,
             model: "model-a".into(),
             max_turns: 5,
+            thinking: ThinkingLevel::Off,
             system: None,
             context,
             cwd: dir.path().to_path_buf(),
