@@ -1,6 +1,7 @@
 //! Lightweight Markdown -> styled, pre-wrapped terminal lines.
 //!
 //! Deliberately small: headings, paragraphs, bullet/numbered lists, quotes,
+//! GFM tables (box-drawn, aligned, wrapped to fit),
 //! rules, fenced code blocks (with a language label; `diff` blocks colored),
 //! and inline `code`, **bold**, *italic*, [links](url). It is re-run over the
 //! whole message while streaming, so it must tolerate unfinished constructs:
@@ -18,13 +19,32 @@ pub fn dim() -> Style {
 }
 
 /// Render `text` into lines no wider than `width` columns.
+#[cfg(test)]
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
+    render_held(text, width).0
+}
+
+/// [`render`], plus the index of the first line of a table that is still open
+/// at the end of `text`, if any.
+///
+/// Lines of an open table are not final: a later row can widen a column and
+/// change the layout of every row above it. The transcript must not hand them
+/// to the terminal's scrollback (where they can no longer be redrawn) until the
+/// table is closed, so it needs to know where that table starts.
+pub fn render_held(text: &str, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
     let width = width.max(1);
     let mut out: Vec<Line<'static>> = Vec::new();
+    let mut open_table: Option<usize> = None;
     let mut fence: Option<Fence> = None;
 
-    for raw in text.split('\n') {
-        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+    let src: Vec<&str> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut idx = 0;
+    while idx < src.len() {
+        let raw = src[idx];
+        idx += 1;
         let trimmed = raw.trim_start();
 
         if let Some(f) = &fence {
@@ -47,14 +67,206 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                 Span::styled("  ┌─ ", dim()),
                 Span::styled(label, dim().add_modifier(Modifier::BOLD)),
             ]));
+            let diff = matches!(lang.as_str(), "diff" | "patch");
             fence = Some(Fence {
-                diff: matches!(lang.as_str(), "diff" | "patch"),
+                diff,
             });
             continue;
         }
 
+        // GFM table: a header row, a delimiter row with the same cell count,
+        // then body rows until the first line that is not a row. While the
+        // message streams, an incomplete table just renders what has arrived.
+        if trimmed.contains('|') {
+            let header = split_row(raw);
+            if let Some(aligns) = src.get(idx).and_then(|d| delimiter_row(d, header.len())) {
+                idx += 1;
+                let mut rows = Vec::new();
+                while let Some(line) = src.get(idx).filter(|l| is_table_row(l)) {
+                    rows.push(split_row(line));
+                    idx += 1;
+                }
+                // A table that runs to the end of the text may still gain rows
+                // (or be a half-streamed line away from gaining one), so it is
+                // not final: its column widths can still change.
+                if idx >= src.len() || (idx + 1 == src.len() && src[idx].is_empty()) {
+                    open_table = Some(out.len());
+                }
+                out.extend(render_table(&header, &aligns, &rows, width));
+                continue;
+            }
+        }
+
         out.extend(block_line(raw, trimmed, width));
     }
+    (out, open_table)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// Cells of a table row: optional outer pipes, `\|` is a literal pipe.
+fn split_row(line: &str) -> Vec<String> {
+    let t = line.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = match t.strip_suffix('|') {
+        Some(rest) if !rest.ends_with('\\') => rest,
+        _ => t,
+    };
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                cur.push('|');
+                chars.next();
+            }
+            '|' => cells.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    cells.push(cur);
+    cells.into_iter().map(|c| c.trim().to_string()).collect()
+}
+
+/// Column alignments if `line` is a table delimiter row (`|:--|--:|`) with
+/// exactly `cols` cells.
+fn delimiter_row(line: &str, cols: usize) -> Option<Vec<Align>> {
+    if !line.contains('|') || !line.contains('-') {
+        return None;
+    }
+    let cells = split_row(line);
+    if cells.len() != cols {
+        return None;
+    }
+    cells
+        .iter()
+        .map(|c| {
+            let core = c.trim_matches(':');
+            if core.is_empty() || !core.chars().all(|ch| ch == '-') {
+                return None;
+            }
+            Some(match (c.starts_with(':'), c.ends_with(':')) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Right,
+                _ => Align::Left,
+            })
+        })
+        .collect()
+}
+
+/// A body row of a table that is still open: non-blank, has a pipe, and is not
+/// the start of a code fence.
+fn is_table_row(line: &str) -> bool {
+    let t = line.trim();
+    !t.is_empty() && t.contains('|') && !t.starts_with("```")
+}
+
+/// Draw a table with box borders, aligned columns and wrapped cells. Columns
+/// are as wide as their content; when that does not fit, the widest columns
+/// shrink first and their cells wrap.
+fn render_table(
+    header: &[String],
+    aligns: &[Align],
+    rows: &[Vec<String>],
+    width: usize,
+) -> Vec<Line<'static>> {
+    let n = header.len();
+    let span_w = |s: &[Span<'static>]| s.iter().map(|x| x.content.width()).sum::<usize>();
+
+    let head_style = Style::new().add_modifier(Modifier::BOLD);
+    let mut grid: Vec<Vec<Vec<Span<'static>>>> =
+        vec![header.iter().map(|c| inline(c, head_style)).collect()];
+    for r in rows {
+        grid.push(
+            (0..n)
+                .map(|i| inline(r.get(i).map_or("", String::as_str), Style::default()))
+                .collect(),
+        );
+    }
+
+    // Every column needs at least one cell column, plus "│ " / " │" framing.
+    let overhead = 3 * n + 1;
+    if width < overhead + n {
+        // Too narrow for a grid: degrade to one line of text per row.
+        let mut out = Vec::new();
+        for row in &grid {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            for (i, cell) in row.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::styled(" │ ", dim()));
+                }
+                spans.extend(cell.iter().cloned());
+            }
+            out.extend(wrap(spans, width, &[], &[]));
+        }
+        return out;
+    }
+
+    let mut widths: Vec<usize> = (0..n)
+        .map(|c| {
+            grid.iter()
+                .map(|row| span_w(&row[c]))
+                .max()
+                .unwrap_or(0)
+                .max(1)
+        })
+        .collect();
+    let avail = width - overhead;
+    while widths.iter().sum::<usize>() > avail {
+        let Some((i, _)) = widths.iter().enumerate().max_by_key(|(_, w)| **w) else {
+            break;
+        };
+        widths[i] -= 1;
+    }
+
+    let border = |l: &str, m: &str, r: &str| -> Line<'static> {
+        let mut s = String::from(l);
+        for (i, w) in widths.iter().enumerate() {
+            if i > 0 {
+                s.push_str(m);
+            }
+            s.push_str(&"─".repeat(w + 2));
+        }
+        s.push_str(r);
+        Line::from(Span::styled(s, dim()))
+    };
+
+    let mut out = vec![border("┌", "┬", "┐")];
+    for (ri, row) in grid.iter().enumerate() {
+        let cells: Vec<Vec<Line<'static>>> = row
+            .iter()
+            .zip(&widths)
+            .map(|(spans, &w)| wrap(spans.clone(), w, &[], &[]))
+            .collect();
+        let height = cells.iter().map(Vec::len).max().unwrap_or(1);
+        for k in 0..height {
+            let mut spans = vec![Span::styled("│", dim())];
+            for (c, lines) in cells.iter().enumerate() {
+                let content = lines.get(k).map(|l| l.spans.clone()).unwrap_or_default();
+                let pad = widths[c].saturating_sub(span_w(&content));
+                let (left, right) = match aligns.get(c).copied().unwrap_or(Align::Left) {
+                    Align::Left => (0, pad),
+                    Align::Right => (pad, 0),
+                    Align::Center => (pad / 2, pad - pad / 2),
+                };
+                spans.push(Span::raw(" ".repeat(1 + left)));
+                spans.extend(content);
+                spans.push(Span::raw(" ".repeat(right + 1)));
+                spans.push(Span::styled("│", dim()));
+            }
+            out.push(Line::from(spans));
+        }
+        if ri == 0 {
+            out.push(border("├", "┼", "┤"));
+        }
+    }
+    out.push(border("└", "┴", "┘"));
     out
 }
 
@@ -459,6 +671,141 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::ITALIC)
         );
+    }
+
+    #[test]
+    fn tables_are_drawn_as_aligned_boxes() {
+        let md = "| Name | Qty |\n|------|----:|\n| apple | 3 |\n| kiwi | 12 |";
+        assert_eq!(
+            plain(&render(md, 80)),
+            [
+                "┌───────┬─────┐",
+                "│ Name  │ Qty │",
+                "├───────┼─────┤",
+                "│ apple │   3 │",
+                "│ kiwi  │  12 │",
+                "└───────┴─────┘",
+            ]
+        );
+    }
+
+    #[test]
+    fn table_alignment_follows_the_delimiter_row() {
+        let md = "| l | c | r |\n|:--|:-:|--:|\n| a | b | c |\n| aaaa | bbbb | cccc |";
+        let rows = plain(&render(md, 80));
+        assert_eq!(rows[3], "│ a    │  b   │    c │");
+        assert_eq!(rows[4], "│ aaaa │ bbbb │ cccc │");
+    }
+
+    #[test]
+    fn table_cells_keep_inline_styles_and_escaped_pipes() {
+        let lines = render("| a | b |\n|---|---|\n| **bold** | `x \\| y` |", 80);
+        assert!(
+            style_of(&lines, "bold")
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        // The escaped pipe is a literal `|` inside the (yellow) code span; cell
+        // text is tokenized per word, so check the words rather than one span.
+        assert!(plain(&lines).iter().any(|r| r.contains("x | y")));
+        assert_eq!(style_of(&lines, "x").fg, Some(CODE_FG));
+        assert_eq!(style_of(&lines, "y").fg, Some(CODE_FG));
+        // The header is bold.
+        assert!(style_of(&lines, "a").add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn wide_tables_shrink_and_wrap_within_the_width() {
+        let md =
+            "| id | description |\n|--|--|\n| 1 | the quick brown fox jumps over the lazy dog |";
+        for width in [20, 30, 40] {
+            let rows = plain(&render(md, width));
+            for r in &rows {
+                assert!(r.width() <= width, "{r:?} at width {width}");
+            }
+            // No text is lost: every word still appears, in order.
+            let text = rows.join(" ");
+            let mut at = 0;
+            for word in ["quick", "brown", "fox", "jumps", "over", "lazy", "dog"] {
+                at += text[at..]
+                    .find(word)
+                    .unwrap_or_else(|| panic!("{word} lost at {width}"));
+            }
+        }
+    }
+
+    #[test]
+    fn tables_degrade_to_text_when_there_is_no_room_for_a_grid() {
+        let md = "| a | b | c |\n|--|--|--|\n| 1 | 2 | 3 |";
+        for width in 1..=12 {
+            for l in plain(&render(md, width)) {
+                assert!(l.width() <= width.max(2), "{l:?} at width {width}");
+            }
+        }
+        assert!(plain(&render(md, 6)).join("").contains('1'));
+    }
+
+    #[test]
+    fn only_a_header_plus_delimiter_makes_a_table() {
+        // No delimiter row: ordinary text.
+        assert_eq!(plain(&render("a | b | c", 80)), ["a | b | c"]);
+        assert_eq!(
+            plain(&render("| a | b |\nplain text", 80)),
+            ["| a | b |", "plain text"]
+        );
+        // Mismatched cell counts: not a table either.
+        let md = "| a | b |\n|---|\n| 1 | 2 |";
+        assert_eq!(plain(&render(md, 80))[0], "| a | b |");
+        // A rule under a line with a pipe is still a rule, not a table.
+        assert_eq!(plain(&render("a | b\n---", 80))[1], "─".repeat(60));
+    }
+
+    #[test]
+    fn a_table_ends_at_the_first_line_that_is_not_a_row() {
+        let md = "| a |\n|---|\n| 1 |\n\nafter | text";
+        let rows = plain(&render(md, 80));
+        assert_eq!(rows.last().unwrap(), "after | text");
+        assert!(rows.contains(&"└───┘".to_string()));
+    }
+
+    #[test]
+    fn tables_inside_code_fences_are_left_alone() {
+        let lines = render("```\n| a |\n|---|\n```", 80);
+        assert_eq!(plain(&lines)[1], "  │ | a |");
+        assert_eq!(plain(&lines)[2], "  │ |---|");
+    }
+
+    #[test]
+    fn partial_tables_render_while_streaming() {
+        let md = "intro\n\n| Name | Qty |\n|:--|--:|\n| apple | 3 |\n| kiwi | 12 |\n\ndone";
+        for end in (0..=md.len()).filter(|&i| md.is_char_boundary(i)) {
+            for width in [3, 12, 40] {
+                for l in plain(&render(&md[..end], width)) {
+                    assert!(l.width() <= width.max(2), "{l:?} at {width}, end {end}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_is_open_until_something_other_than_a_row_follows() {
+        let held = |md: &str| render_held(md, 80).1;
+        let table = "| a |\n|---|\n| 1 |";
+        // Open: nothing after it, or only the newline of a row still arriving.
+        assert_eq!(held(table), Some(0));
+        assert_eq!(held(&format!("{table}\n")), Some(0));
+        // The index is where the table's first line lands, after earlier text.
+        assert_eq!(held(&format!("intro\n\n{table}")), Some(2));
+        // Closed: a blank line or text follows, or there was never a table.
+        assert_eq!(held(&format!("{table}\n\n")), None);
+        assert_eq!(held(&format!("{table}\nafter")), None);
+        assert_eq!(held("just text"), None);
+        assert_eq!(
+            held("| a |\n|---|"),
+            Some(0),
+            "header + delimiter is a table"
+        );
+        assert_eq!(held("| a |"), None, "a lone header row is still text");
     }
 
     #[test]

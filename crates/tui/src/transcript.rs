@@ -30,6 +30,8 @@ struct Cached {
     width: usize,
     frame: usize,
     lines: Vec<Line<'static>>,
+    /// Index in `lines` of a table that is still open at the end of the text.
+    open_table: Option<usize>,
 }
 
 impl Default for ViewCache {
@@ -112,7 +114,10 @@ fn block(
         .get(&entry.id)
         .is_some_and(|c| c.rev == entry.rev && c.width == width && c.frame == frame);
     if !fresh {
-        let lines = entry_lines(entry, width, frame, streaming);
+        let (lines, open_table) = match &entry.kind {
+            Kind::Assistant(text) => assistant_view(text, width),
+            _ => (entry_lines(entry, width, frame, streaming), None),
+        };
         cache.entries.insert(
             entry.id,
             Cached {
@@ -120,6 +125,7 @@ fn block(
                 width,
                 frame,
                 lines,
+                open_table,
             },
         );
     }
@@ -173,6 +179,8 @@ pub fn plan(
 
     let mut tail: Vec<Line<'static>> = Vec::new();
     let mut lens: Vec<usize> = Vec::new();
+    // Tail index where a table that is still streaming starts, if any.
+    let mut open_table: Option<usize> = None;
     for i in state.flushed..n {
         let skip = if i == state.flushed {
             state.flushed_lines
@@ -181,11 +189,26 @@ pub fn plan(
         };
         let lines = block(state, cache, i, width, frame_no);
         let before = tail.len();
+        if i + 1 == n
+            && let Some(cached) = cache.entries.get(&state.entries[i].id)
+            && let Some(at) = cached.open_table
+        {
+            // `block` may put a separator row ahead of the cached lines.
+            let separator = lines.len().saturating_sub(cached.lines.len());
+            open_table = (separator + at).checked_sub(skip).map(|at| before + at);
+        }
         tail.extend(lines.into_iter().skip(skip));
         lens.push(tail.len() - before);
     }
     if tail.len() > budget {
         let mut excess = tail.len() - budget;
+        // A table that is still streaming has no final layout: the next row can
+        // widen a column and change every row above it, and lines already in
+        // the scrollback can never be redrawn. So none of its rows may be
+        // flushed until it is closed; only what comes before it can be.
+        if let Some(at) = open_table {
+            excess = excess.min(at);
+        }
         scrollback.extend(tail.drain(..excess));
         for len in lens {
             if excess >= len {
@@ -197,12 +220,32 @@ pub fn plan(
                 break;
             }
         }
+        // Rows of an open table that still do not fit stay unflushed and out of
+        // sight: the live area shows its newest rows, like a window over it.
+        if tail.len() > budget {
+            tail.drain(..tail.len() - budget);
+        }
     }
 
     // Entries in scrollback never need their lines again.
     let keep_from = state.entries.get(state.flushed).map_or(u64::MAX, |e| e.id);
     cache.entries.retain(|id, _| *id >= keep_from);
     Plan { scrollback, tail }
+}
+
+/// An assistant answer as padded lines, plus where a table that is still open
+/// at the end of the text starts (see [`markdown::render_held`]).
+fn assistant_view(text: &str, width: usize) -> (Vec<Line<'static>>, Option<usize>) {
+    let pad = Span::raw("  ");
+    let (lines, open_table) = markdown::render_held(text, width.saturating_sub(2));
+    let lines = lines
+        .into_iter()
+        .map(|mut l| {
+            l.spans.insert(0, pad.clone());
+            l
+        })
+        .collect();
+    (lines, open_table)
 }
 
 /// Wrapped lines for one entry (no surrounding blank rows). Settled tool and
@@ -226,16 +269,7 @@ fn entry_lines(entry: &Entry, width: usize, frame: usize, streaming: bool) -> Ve
             }
             out
         }
-        Kind::Assistant(text) => {
-            let pad = Span::raw("  ");
-            markdown::render(text, width.saturating_sub(2))
-                .into_iter()
-                .map(|mut l| {
-                    l.spans.insert(0, pad.clone());
-                    l
-                })
-                .collect()
-        }
+        Kind::Assistant(text) => assistant_view(text, width).0,
         Kind::Thinking(text) => {
             let words = text.split_whitespace().count();
             let lead = if streaming { spinner(frame) } else { "✻" };
@@ -655,6 +689,77 @@ mod tests {
             assert_eq!(written, full(&s), "budget {budget}");
             assert_eq!(s.flushed, s.entries.len() - usize::from(!p.tail.is_empty()));
         }
+    }
+
+    #[test]
+    fn an_open_table_is_not_flushed_until_it_closes() {
+        let mut s = state();
+        let mut cache = ViewCache::default();
+        let mut written: Vec<String> = Vec::new();
+        let budget = 8;
+        s.apply(AgentEvent::TokenDelta(
+            "intro\n\n| id | text |\n|--:|:--|\n".into(),
+        ));
+        for i in 1..=30 {
+            // Each row is wider than the last, so every new row changes the
+            // layout of all the rows above it.
+            s.apply(AgentEvent::TokenDelta(format!(
+                "| {i} | {} |\n",
+                "x".repeat(i)
+            )));
+            let p = step(&mut s, &mut cache, budget);
+            assert!(p.tail.len() <= budget, "row {i}");
+            written.extend(text(&p.scrollback));
+            let all = full(&s);
+            assert_eq!(written[..], all[..written.len()], "row {i}: not a prefix");
+            assert!(
+                !written.iter().any(|l| l.contains('│') || l.contains('┌')),
+                "row {i}: part of the open table reached the scrollback: {written:?}"
+            );
+            // The live area is a window over the newest rows of the table (the
+            // trailing newline of the last row adds a blank line after it).
+            let tail = text(&p.tail);
+            let last = tail.iter().rev().find(|l| !l.trim().is_empty());
+            assert!(last.is_some_and(|l| l.starts_with("  └")), "{tail:?}");
+        }
+
+        // Text after the table closes it: now its rows may flush, in their
+        // final layout, continuing the same scrollback.
+        s.apply(AgentEvent::TokenDelta("\nafter the table\n".into()));
+        let p = step(&mut s, &mut cache, budget);
+        written.extend(text(&p.scrollback));
+        assert!(p.tail.len() <= budget);
+        assert_eq!(written[..], full(&s)[..written.len()]);
+        assert!(written.iter().any(|l| l.contains('│')), "{written:?}");
+
+        s.apply(AgentEvent::RunFinished);
+        let p = step(&mut s, &mut cache, budget);
+        written.extend(text(&p.scrollback));
+        written.extend(text(&p.tail));
+        assert_eq!(written, full(&s));
+    }
+
+    #[test]
+    fn a_table_that_ends_the_answer_flushes_whole_when_the_run_finishes() {
+        let mut s = state();
+        let mut cache = ViewCache::default();
+        let mut written: Vec<String> = Vec::new();
+        s.apply(AgentEvent::TokenDelta(
+            "intro\n\n| a | b |\n|--|--|\n".into(),
+        ));
+        for i in 0..20 {
+            s.apply(AgentEvent::TokenDelta(format!(
+                "| {i} | {} |\n",
+                "y".repeat(i)
+            )));
+            let p = step(&mut s, &mut cache, 6);
+            written.extend(text(&p.scrollback));
+        }
+        s.apply(AgentEvent::RunFinished);
+        let p = step(&mut s, &mut cache, 6);
+        written.extend(text(&p.scrollback));
+        written.extend(text(&p.tail));
+        assert_eq!(written, full(&s));
     }
 
     #[test]
