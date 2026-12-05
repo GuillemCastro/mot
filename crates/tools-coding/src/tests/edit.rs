@@ -64,6 +64,37 @@ async fn single_line_edit_defaults_end_anchor_to_start() {
 }
 
 #[tokio::test]
+async fn result_anchors_neighbours_with_post_edit_line_numbers() {
+    let dir = tree(&[("f.txt", "a\nb\nc\nd\ne\nf\n")]);
+    let out = edit(
+        &dir,
+        json!({"path": "f.txt", "start_anchor": a(2, "b"), "end_anchor": a(3, "c"), "replacement": "X"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_disk(&dir, "f.txt"), b"a\nX\nd\ne\nf\n");
+    // Before, new, and after lines carry their current numbers.
+    for (n, l) in [(1, "a"), (2, "X"), (3, "d"), (4, "e"), (5, "f")] {
+        assert!(
+            out.contains(&format!("{} | {l}", a(n, l))),
+            "{n} {l}:\n{out}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deleting_lines_still_returns_neighbour_anchors() {
+    let dir = tree(&[("f.txt", "a\nb\nc\n")]);
+    let out = edit(
+        &dir,
+        json!({"path": "f.txt", "start_anchor": a(2, "b"), "replacement": ""}),
+    )
+    .await
+    .unwrap();
+    assert!(out.contains(&format!("{} | c", a(2, "c"))), "{out}");
+}
+
+#[tokio::test]
 async fn stale_hash_is_rejected_without_touching_disk_and_returns_fresh_anchors() {
     let dir = tree(&[("f.txt", "alpha\nbeta\ngamma\n")]);
     let stale = a(2, "beta");

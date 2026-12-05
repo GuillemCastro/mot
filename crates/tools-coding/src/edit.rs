@@ -21,6 +21,8 @@ use crate::paths::Workspace;
 const STALE_CONTEXT: usize = 3;
 const DIFF_CONTEXT: usize = 2;
 const MAX_DIFF_LINES: usize = 40;
+/// Unchanged lines anchored on each side of the edit in the result.
+const ANCHOR_CONTEXT: usize = 3;
 const MAX_ANCHOR_LINES: usize = 20;
 
 pub struct EditTool {
@@ -170,7 +172,8 @@ impl Tool for EditTool {
                 `insert_after: true`, inserts `replacement` after end_anchor instead and removes \
                 nothing. Both anchors are verified against the file on disk first; if either is \
                 stale nothing is changed and the current lines with fresh anchors are returned. \
-                After an edit that changes the line count, anchors below it are stale."
+                After an edit the result lists current anchors for the new lines and their \
+                 neighbours; other lines below keep their hashes but shift by the line-count change."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -349,8 +352,17 @@ fn summary(
         out.push_str(&format!(" {}\n", ctx(i)));
     }
 
-    if !new_lines.is_empty() {
+    // Current anchors for the edited region and its neighbours, numbered as in
+    // the file now, so a follow-up edit needs no re-read.
+    let delta = new_lines.len() as isize - old_count as isize;
+    let a_before = first.min(ANCHOR_CONTEXT);
+    let a_after = (file_lines.len() - tail_from).min(ANCHOR_CONTEXT);
+    if !new_lines.is_empty() || a_before + a_after > 0 {
         out.push_str("New anchors:\n");
+        for (i, line) in file_lines[first - a_before..first].iter().enumerate() {
+            push_anchored(&mut out, first - a_before + i + 1, line.content(buf));
+            out.push('\n');
+        }
         for (n, line) in new_lines.iter().take(MAX_ANCHOR_LINES).enumerate() {
             push_anchored(&mut out, first + 1 + n, line.as_bytes());
             out.push('\n');
@@ -361,11 +373,19 @@ fn summary(
                 new_lines.len() - MAX_ANCHOR_LINES
             ));
         }
+        for k in 0..a_after {
+            let new_no = (tail_from + k) as isize + delta + 1;
+            push_anchored(
+                &mut out,
+                new_no as usize,
+                file_lines[tail_from + k].content(buf),
+            );
+            out.push('\n');
+        }
     }
-    let delta = new_lines.len() as isize - old_count as isize;
     if delta != 0 && tail_from < file_lines.len() {
         out.push_str(&format!(
-            "Lines after this edit moved by {delta:+}; their old anchors are stale.\n"
+            "Lines after this edit moved by {delta:+}: their hashes are unchanged, only the line number shifts by {delta:+}.\n"
         ));
     }
     out.trim_end().to_string()
