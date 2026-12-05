@@ -9,6 +9,7 @@ mod headless;
 mod interactive;
 mod models;
 mod tools;
+mod update;
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -88,6 +89,12 @@ enum Command {
         #[command(subcommand)]
         command: AuthCommand,
     },
+    /// Download and install the latest release over this binary
+    Update {
+        /// Only report whether a newer release exists
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -159,6 +166,10 @@ fn real_main() -> Result<ExitCode> {
                 auth::now_secs(),
                 &mut std::io::stdout(),
             )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        (Some(Command::Update { check }), _) => {
+            runtime()?.block_on(update::run(check, &mut std::io::stdout()))?;
             Ok(ExitCode::SUCCESS)
         }
         (None, Some(prompt)) => headless_mode(prompt, model, max_turns, thinking),

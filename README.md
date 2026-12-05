@@ -98,6 +98,8 @@ mot -p "explain crates/core/src/agent.rs"
 mot -p "add a --verbose flag" -m claude-sonnet-5-5 --max-turns 20
 mot models                           # list available models
 mot auth status                      # where each credential comes from (never prints secrets)
+mot update                           # install the latest release over this binary
+mot update --check                   # only report whether a newer release exists
 mot logout --all                     # remove every stored credential
 ```
 

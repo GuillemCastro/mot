@@ -62,6 +62,7 @@ keyring = { version = "3", default-features = false, features = ["apple-native",
 sha2 = "0.10"
 base64 = "0.22"
 rand = "0.9"
+minisign-verify = "0.3"
 rpassword = "7"
 
 [profile.release]
