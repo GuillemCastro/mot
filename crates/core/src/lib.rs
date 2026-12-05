@@ -13,7 +13,7 @@ pub mod tool;
 
 pub use agent::{AgentConfig, AgentError, AgentLoop, RunSummary};
 pub use event::{AgentEvent, EventSender};
-pub use message::{ContentBlock, Message, ProjectContextInfo, Role};
+pub use message::{ContentBlock, ImageData, Message, ProjectContextInfo, Role};
 pub use provider::{
     ChatRequest, ChunkStream, ModelInfo, Provider, ProviderError, StopReason, StreamChunk,
     ThinkingLevel, Usage,
@@ -21,4 +21,4 @@ pub use provider::{
 pub use registry::ToolRegistry;
 pub use session::{Session, SessionError, SessionHeader, SessionStore, SessionWriter};
 pub use tokio_util::sync::CancellationToken;
-pub use tool::{Tool, ToolContext, ToolError, ToolSpec};
+pub use tool::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};

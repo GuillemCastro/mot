@@ -8,7 +8,7 @@ pub struct CommandSpec {
     pub description: &'static str,
 }
 
-pub const COMMANDS: [CommandSpec; 9] = [
+pub const COMMANDS: [CommandSpec; 10] = [
     CommandSpec {
         name: "model",
         description: "Switch the active model",
@@ -28,6 +28,10 @@ pub const COMMANDS: [CommandSpec; 9] = [
     CommandSpec {
         name: "skills",
         description: "List skills (activate one with /skill:<name> [message])",
+    },
+    CommandSpec {
+        name: "mcp",
+        description: "List MCP servers; enable, disable or re-authenticate them",
     },
     CommandSpec {
         name: "login",
@@ -60,6 +64,7 @@ pub enum Command {
     Clear,
     Tools,
     Skills,
+    Mcp,
     /// `/skill:<name> [message]`: load the skill for the model, then send
     /// `args` (if any) as the user's message.
     Skill {
@@ -105,6 +110,7 @@ pub fn parse(line: &str) -> Input {
         "clear" => Input::Command(Command::Clear),
         "tools" => Input::Command(Command::Tools),
         "skills" => Input::Command(Command::Skills),
+        "mcp" => Input::Command(Command::Mcp),
         other if other.starts_with("skill:") => Input::Command(Command::Skill {
             name: other["skill:".len()..].to_string(),
             args: args.to_string(),
@@ -196,6 +202,11 @@ mod tests {
     }
 
     #[test]
+    fn mcp_parses() {
+        assert_eq!(parse("/mcp"), Input::Command(Command::Mcp));
+    }
+
+    #[test]
     fn login_and_logout_parse() {
         assert_eq!(parse("/login"), Input::Command(Command::Login));
         assert_eq!(parse(" /logout "), Input::Command(Command::Logout));
@@ -226,7 +237,8 @@ mod tests {
         assert_eq!(
             names(""),
             [
-                "model", "thinking", "clear", "tools", "skills", "login", "logout", "help", "quit"
+                "model", "thinking", "clear", "tools", "skills", "mcp", "login", "logout", "help",
+                "quit"
             ]
         );
         assert_eq!(names("mo"), ["model"]);

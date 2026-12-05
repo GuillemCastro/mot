@@ -13,16 +13,19 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use crate::inline::InlineRenderer;
 use crate::login::AuthReply;
+use crate::mcp::McpReply;
 use crate::render::Offscreen;
 use crate::state::{AppState, Effect};
 use crate::terminal::TerminalGuard;
 use crate::transcript::ViewCache;
-use crate::{TuiConfig, UiCommand};
+use crate::{McpEntry, TuiConfig, UiCommand};
 
 /// ~60 fps.
 const FRAME: Duration = Duration::from_millis(16);
 /// Agent events handled per wakeup before the loop gets a chance to draw.
 const EVENT_BATCH: usize = 256;
+/// How often the welcome line re-checks servers that are still connecting.
+const MCP_REFRESH: Duration = Duration::from_millis(400);
 
 type Reply<T> = Option<oneshot::Receiver<T>>;
 
@@ -36,15 +39,16 @@ async fn reply<T>(rx: &mut Reply<T>) -> Result<T, oneshot::error::RecvError> {
 
 /// Await a backend reply off the main loop and hand it back, tagged with the
 /// request it answers. A dropped channel becomes [`AuthReply::Dropped`].
-fn forward<T: Send + 'static>(
+fn forward<T: Send + 'static, R: Send + 'static>(
     rx: oneshot::Receiver<T>,
     req: u64,
-    tx: &UnboundedSender<(u64, AuthReply)>,
-    map: fn(T) -> AuthReply,
+    tx: &UnboundedSender<(u64, R)>,
+    dropped: R,
+    map: fn(T) -> R,
 ) {
     let tx = tx.clone();
     tokio::spawn(async move {
-        let reply = rx.await.map_or(AuthReply::Dropped, map);
+        let reply = rx.await.map_or(dropped, map);
         let _ = tx.send((req, reply));
     });
 }
@@ -90,6 +94,11 @@ pub async fn run(
     let mut tools_rx: Reply<Vec<ToolSpec>> = None;
     let (auth_tx, mut auth_rx) = unbounded_channel::<(u64, AuthReply)>();
     let mut clear_rx: Reply<String> = None;
+    // The welcome line's view of the MCP servers: asked for once at startup,
+    // then again while any server is still connecting.
+    let mut mcp_welcome_rx: Reply<Vec<McpEntry>> = None;
+    let mut mcp_welcome_next: Option<Instant> = Some(Instant::now());
+    let (mcp_tx, mut mcp_rx) = unbounded_channel::<(u64, McpReply)>();
 
     let mut dirty = true;
     let mut last_draw = Instant::now() - FRAME;
@@ -170,9 +179,30 @@ pub async fn run(
                 state.auth_reply(req, r);
                 dirty = true;
             }
+            r = reply(&mut mcp_welcome_rx) => {
+                mcp_welcome_rx = None;
+                if let Ok(entries) = r
+                    && state.mcp_loaded(entries)
+                {
+                    mcp_welcome_next = Some(Instant::now() + MCP_REFRESH);
+                }
+                dirty = true;
+            }
+            Some((req, r)) = mcp_rx.recv() => {
+                state.mcp_reply(req, r);
+                dirty = true;
+            }
             _ = tick.tick() => {
                 let now = Instant::now();
                 dirty |= state.tick(now);
+                effects.extend(state.mcp_poll(now));
+                if mcp_welcome_rx.is_none() && mcp_welcome_next.is_some_and(|t| now >= t) {
+                    mcp_welcome_next = None;
+                    let (tx, rx) = oneshot::channel();
+                    if commands.send(UiCommand::ListMcp { reply: tx }).is_ok() {
+                        mcp_welcome_rx = Some(rx);
+                    }
+                }
                 if state.is_animating() {
                     let frame = cache.frame(now);
                     if frame != last_spinner {
@@ -209,12 +239,12 @@ pub async fn run(
                 }
                 Effect::AuthStatus { req } => {
                     let (tx, rx) = oneshot::channel();
-                    forward(rx, req, &auth_tx, AuthReply::Status);
+                    forward(rx, req, &auth_tx, AuthReply::Dropped, AuthReply::Status);
                     commands.send(UiCommand::AuthStatus { reply: tx })
                 }
                 Effect::SaveApiKey { req, provider, key } => {
                     let (tx, rx) = oneshot::channel();
-                    forward(rx, req, &auth_tx, AuthReply::Entries);
+                    forward(rx, req, &auth_tx, AuthReply::Dropped, AuthReply::Entries);
                     commands.send(UiCommand::SaveApiKey {
                         provider,
                         key,
@@ -223,7 +253,7 @@ pub async fn run(
                 }
                 Effect::BeginOAuth { req, provider } => {
                     let (tx, rx) = oneshot::channel();
-                    forward(rx, req, &auth_tx, AuthReply::Oauth);
+                    forward(rx, req, &auth_tx, AuthReply::Dropped, AuthReply::Oauth);
                     commands.send(UiCommand::BeginOAuth {
                         provider,
                         reply: tx,
@@ -236,7 +266,7 @@ pub async fn run(
                     pasted,
                 } => {
                     let (tx, rx) = oneshot::channel();
-                    forward(rx, req, &auth_tx, AuthReply::Entries);
+                    forward(rx, req, &auth_tx, AuthReply::Dropped, AuthReply::Entries);
                     commands.send(UiCommand::CompleteOAuth {
                         provider,
                         start,
@@ -246,9 +276,23 @@ pub async fn run(
                 }
                 Effect::Logout { req, provider } => {
                     let (tx, rx) = oneshot::channel();
-                    forward(rx, req, &auth_tx, AuthReply::Entries);
+                    forward(rx, req, &auth_tx, AuthReply::Dropped, AuthReply::Entries);
                     commands.send(UiCommand::Logout {
                         provider,
+                        reply: tx,
+                    })
+                }
+                Effect::McpList { req } => {
+                    let (tx, rx) = oneshot::channel();
+                    forward(rx, req, &mcp_tx, McpReply::Dropped, McpReply::List);
+                    commands.send(UiCommand::ListMcp { reply: tx })
+                }
+                Effect::McpAction { req, name, action } => {
+                    let (tx, rx) = oneshot::channel();
+                    forward(rx, req, &mcp_tx, McpReply::Dropped, McpReply::Done);
+                    commands.send(UiCommand::McpAction {
+                        name,
+                        action,
                         reply: tx,
                     })
                 }

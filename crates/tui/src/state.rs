@@ -20,8 +20,11 @@ use crate::editor::Composer;
 use crate::fuzzy::{self, Match};
 use crate::keymap::{Action, Context, Keymap};
 use crate::login::{AuthDone, AuthReply, LoginModal, LogoutModal, ModalKey, ReqIds};
+use crate::mcp::{McpModal, McpReply};
 use crate::status;
-use crate::{AuthEntry, OAuthStart, Secret, SkillSummary, TuiConfig};
+use crate::{
+    AuthEntry, McpAction, McpEntry, McpStatus, OAuthStart, Secret, SkillSummary, TuiConfig,
+};
 
 /// Shown on startup when the active provider has no credential.
 const NOT_SIGNED_IN: &str = "Not signed in. Type /login to authenticate.";
@@ -125,6 +128,7 @@ pub enum Overlay {
     Approval(Approval),
     Login(LoginModal),
     Logout(LogoutModal),
+    Mcp(McpModal),
 }
 
 /// Something the backend must do. The event loop turns these into `UiCommand`s.
@@ -163,6 +167,15 @@ pub enum Effect {
     Logout {
         req: u64,
         provider: String,
+    },
+    /// Ask the backend for the MCP server list.
+    McpList {
+        req: u64,
+    },
+    McpAction {
+        req: u64,
+        name: String,
+        action: McpAction,
     },
     Quit,
 }
@@ -211,6 +224,8 @@ pub struct AppState {
     /// model; `None` when the session carries none.
     pub project_context: Option<String>,
     pub skills: Vec<SkillSummary>,
+    /// Last known state of the MCP servers, for the welcome line.
+    pub mcp: Vec<McpEntry>,
     auth_ids: ReqIds,
 }
 
@@ -220,6 +235,41 @@ pub fn skill_notice(name: &str) -> String {
 }
 
 /// One-line note on what the project context message carries.
+/// Most server names listed in the welcome line.
+const MCP_NAMES_SHOWN: usize = 3;
+
+/// One welcome line on the MCP servers: who is connected, and what is not
+/// (yet). `None` when nothing is configured or everything is disabled.
+pub fn mcp_notice(entries: &[McpEntry]) -> Option<String> {
+    let count = |f: fn(&McpStatus) -> bool| entries.iter().filter(|e| f(&e.status)).count();
+    let connected: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.status == McpStatus::Connected)
+        .map(|e| e.name.as_str())
+        .collect();
+    let connecting = count(|s| *s == McpStatus::Connecting);
+    let attention = count(|s| matches!(s, McpStatus::NeedsAuth | McpStatus::Failed(_)));
+    let mut parts = Vec::new();
+    if !connected.is_empty() {
+        let mut names = connected[..connected.len().min(MCP_NAMES_SHOWN)].join(", ");
+        if connected.len() > MCP_NAMES_SHOWN {
+            names.push_str(", …");
+        }
+        let n = connected.len();
+        parts.push(format!(
+            "{n} MCP{} connected ({names})",
+            if n == 1 { "" } else { "s" }
+        ));
+    }
+    if connecting > 0 {
+        parts.push(format!("{connecting} connecting…"));
+    }
+    if attention > 0 {
+        parts.push(format!("{attention} need attention (/mcp)"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 pub fn project_context_notice(info: ProjectContextInfo) -> String {
     let skills = match info.skills {
         0 => String::new(),
@@ -262,6 +312,7 @@ impl AppState {
             auth: config.auth.clone(),
             auth_provider: config.auth_provider.clone(),
             project_context: None,
+            mcp: Vec::new(),
             skills: config.skills.clone(),
             auth_ids: ReqIds::default(),
         };
@@ -359,6 +410,7 @@ impl AppState {
                             tool_use_id,
                             output,
                             is_error,
+                            ..
                         } = block
                             && let Some(&idx) = tools.get(tool_use_id)
                             && let Kind::Tool(t) = &mut self.entries[idx].kind
@@ -603,6 +655,31 @@ impl AppState {
         }
     }
 
+    /// Feed a backend reply to the open `/mcp` modal; stale replies are dropped.
+    pub fn mcp_reply(&mut self, req: u64, reply: McpReply) {
+        if let Overlay::Mcp(modal) = &mut self.overlay {
+            modal.reply(req, reply);
+            if let Some(entries) = &modal.entries {
+                self.mcp = entries.clone();
+            }
+        }
+    }
+
+    /// Server list for the welcome line. Returns whether any server is still
+    /// connecting, so the caller knows to ask again.
+    pub fn mcp_loaded(&mut self, entries: Vec<McpEntry>) -> bool {
+        self.mcp = entries;
+        self.mcp.iter().any(|e| e.status == McpStatus::Connecting)
+    }
+
+    /// A refresh request while `/mcp` shows servers that are still connecting.
+    pub fn mcp_poll(&mut self, now: Instant) -> Option<Effect> {
+        match &mut self.overlay {
+            Overlay::Mcp(modal) => modal.poll(now, &mut self.auth_ids),
+            _ => None,
+        }
+    }
+
     // ---- input ------------------------------------------------------------
 
     /// Command names being typed, when the composer holds only `/word`.
@@ -624,6 +701,8 @@ impl AppState {
             p.query.push_str(&text.replace(['\r', '\n'], " "));
             p.selected = 0;
         } else if let Overlay::Login(m) = &mut self.overlay {
+            m.paste(text);
+        } else if let Overlay::Mcp(m) = &mut self.overlay {
             m.paste(text);
         }
     }
@@ -719,6 +798,7 @@ impl AppState {
                         "clear" => Command::Clear,
                         "tools" => Command::Tools,
                         "skills" => Command::Skills,
+                        "mcp" => Command::Mcp,
                         "login" => Command::Login,
                         "logout" => Command::Logout,
                         "help" => Command::Help,
@@ -902,6 +982,11 @@ impl AppState {
                 Vec::new()
             }
             Command::Skill { name, args } => self.activate_skill(name, args),
+            Command::Mcp => {
+                let (modal, effect) = McpModal::open(&mut self.auth_ids, Instant::now());
+                self.overlay = Overlay::Mcp(modal);
+                vec![effect]
+            }
             Command::Login => {
                 self.overlay = Overlay::Login(LoginModal::new());
                 Vec::new()
@@ -1045,6 +1130,14 @@ impl AppState {
                 ModalKey::Send(effect) => vec![effect],
             },
             Overlay::Logout(modal) => match modal.key(key, &mut self.auth_ids) {
+                ModalKey::Stay => Vec::new(),
+                ModalKey::Close => {
+                    self.overlay = Overlay::None;
+                    Vec::new()
+                }
+                ModalKey::Send(effect) => vec![effect],
+            },
+            Overlay::Mcp(modal) => match modal.key(key, &mut self.auth_ids) {
                 ModalKey::Stay => Vec::new(),
                 ModalKey::Close => {
                     self.overlay = Overlay::None;
@@ -1278,6 +1371,7 @@ mod tests {
                     tool_use_id: "t1".into(),
                     output: "a.rs:1:abcd | foo".into(),
                     is_error: false,
+                    images: Vec::new(),
                 }],
             ),
             Message::assistant(vec![ContentBlock::Text {
@@ -1401,7 +1495,7 @@ mod tests {
         let mut s = state();
         assert!(s.popup().is_none());
         type_str(&mut s, "/");
-        assert_eq!(s.popup().unwrap().len(), 9);
+        assert_eq!(s.popup().unwrap().len(), 10);
         type_str(&mut s, "mo");
         let names: Vec<_> = s
             .popup()
@@ -1489,6 +1583,34 @@ mod tests {
             matches!(&s.entries[0].kind, Kind::Notice { text, error: true } if text.contains("/bogus"))
         );
         assert!(!s.busy);
+    }
+
+    #[test]
+    fn mcp_command_lists_servers_and_routes_replies_to_the_modal() {
+        let mut s = state();
+        type_str(&mut s, "/mcp");
+        let effects = s.handle_key(key(KeyCode::Enter));
+        let [Effect::McpList { req }] = effects[..] else {
+            panic!("{effects:?}")
+        };
+        assert!(matches!(s.overlay, Overlay::Mcp(_)));
+        s.mcp_reply(
+            req,
+            McpReply::List(vec![crate::McpEntry {
+                name: "gh".into(),
+                status: crate::McpStatus::Disabled,
+                tools: 0,
+                command: "gh-mcp".into(),
+                auth_env: None,
+            }]),
+        );
+        let effects = s.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            &effects[..],
+            [Effect::McpAction { name, action: McpAction::Enable, .. }] if name == "gh"
+        ));
+        s.handle_key(key(KeyCode::Esc)); // busy: Esc still closes
+        assert!(matches!(s.overlay, Overlay::None));
     }
 
     #[test]
@@ -2022,5 +2144,69 @@ mod tests {
         type_str(&mut s, "/skill:");
         s.handle_key(key(KeyCode::Tab));
         assert_eq!(s.composer.text(), "/skill:pdf ");
+    }
+}
+
+#[cfg(test)]
+mod mcp_notice_tests {
+    use super::*;
+
+    fn e(name: &str, status: McpStatus) -> McpEntry {
+        McpEntry {
+            name: name.into(),
+            status,
+            tools: 1,
+            command: String::new(),
+            auth_env: None,
+        }
+    }
+
+    #[test]
+    fn welcome_notice_lists_up_to_three_connected_servers() {
+        let c = |n: &str| e(n, McpStatus::Connected);
+        assert_eq!(mcp_notice(&[]), None);
+        assert_eq!(mcp_notice(&[e("a", McpStatus::Disabled)]), None);
+        assert_eq!(
+            mcp_notice(&[c("everything")]).as_deref(),
+            Some("1 MCP connected (everything)")
+        );
+        assert_eq!(
+            mcp_notice(&[c("a"), c("b"), c("c"), c("d")]).as_deref(),
+            Some("4 MCPs connected (a, b, c, …)")
+        );
+    }
+
+    #[test]
+    fn welcome_notice_mentions_servers_still_connecting_or_needing_attention() {
+        let notice = mcp_notice(&[
+            e("a", McpStatus::Connected),
+            e("b", McpStatus::Connecting),
+            e("c", McpStatus::NeedsAuth),
+            e("d", McpStatus::Failed("x".into())),
+        ]);
+        assert_eq!(
+            notice.as_deref(),
+            Some("1 MCP connected (a) · 1 connecting… · 2 need attention (/mcp)")
+        );
+        assert_eq!(
+            mcp_notice(&[e("b", McpStatus::Connecting)]).as_deref(),
+            Some("1 connecting…")
+        );
+    }
+
+    #[test]
+    fn loading_reports_whether_to_ask_again() {
+        let mut s = AppState::new(&crate::TuiConfig {
+            model: "m".into(),
+            thinking: Default::default(),
+            session_id: "s".into(),
+            cwd: ".".into(),
+            history: Vec::new(),
+            auth: Vec::new(),
+            auth_provider: "anthropic".into(),
+            skills: Vec::new(),
+        });
+        assert!(s.mcp_loaded(vec![e("a", McpStatus::Connecting)]));
+        assert!(!s.mcp_loaded(vec![e("a", McpStatus::Connected)]));
     }
 }

@@ -10,7 +10,7 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use crate::event::{AgentEvent, EventSender};
-use crate::message::{ContentBlock, Message, Role};
+use crate::message::{ContentBlock, ImageData, Message, Role};
 use crate::provider::{
     ChatRequest, ChunkStream, Provider, ProviderError, StopReason, StreamChunk, ThinkingLevel,
     Usage,
@@ -216,6 +216,7 @@ impl AgentLoop {
                     tool_use_id: call.id,
                     output: "cancelled".into(),
                     is_error: true,
+                    images: Vec::new(),
                 });
                 continue;
             }
@@ -224,7 +225,7 @@ impl AgentLoop {
                 name: call.name.clone(),
                 input: call.input.as_ref().cloned().unwrap_or(Value::Null),
             });
-            let (output, is_error) = self.execute_call(&call, cancel).await;
+            let (output, images, is_error) = self.execute_call(&call, cancel).await;
             self.emit(AgentEvent::ToolCallFinished {
                 id: call.id.clone(),
                 output: output.clone(),
@@ -235,21 +236,26 @@ impl AgentLoop {
                 tool_use_id: call.id,
                 output,
                 is_error,
+                images,
             });
         }
         (results, cancelled)
     }
 
     /// Never fails: every problem becomes an error result for the model.
-    async fn execute_call(&self, call: &Call, cancel: &CancellationToken) -> (String, bool) {
+    async fn execute_call(
+        &self,
+        call: &Call,
+        cancel: &CancellationToken,
+    ) -> (String, Vec<ImageData>, bool) {
         let input = match &call.input {
             Ok(v) => v.clone(),
-            Err(e) => return (format!("invalid tool arguments: {e}"), true),
+            Err(e) => return (format!("invalid tool arguments: {e}"), Vec::new(), true),
         };
         // Release the lock before executing; tools may write to the registry.
         let tool = self.registry.read().await.get(&call.name);
         let Some(tool) = tool else {
-            return (format!("unknown tool: {}", call.name), true);
+            return (format!("unknown tool: {}", call.name), Vec::new(), true);
         };
         let ctx = ToolContext {
             call_id: call.id.clone(),
@@ -260,10 +266,10 @@ impl AgentLoop {
         };
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => ("cancelled".to_string(), true),
-            r = tool.execute(input, &ctx) => match r {
-                Ok(out) => (out, false),
-                Err(e) => (e.to_string(), true),
+            _ = cancel.cancelled() => ("cancelled".to_string(), Vec::new(), true),
+            r = tool.execute_rich(input, &ctx) => match r {
+                Ok(out) => (out.text, out.images, false),
+                Err(e) => (e.to_string(), Vec::new(), true),
             },
         }
     }
@@ -619,6 +625,7 @@ mod tests {
                     tool_use_id,
                     output,
                     is_error,
+                    ..
                 } => (tool_use_id.as_str(), output.as_str(), *is_error),
                 other => panic!("expected tool result, got {other:?}"),
             })

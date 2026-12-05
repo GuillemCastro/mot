@@ -7,6 +7,7 @@ mod browser;
 mod config;
 mod headless;
 mod interactive;
+mod mcp;
 mod models;
 mod tools;
 mod update;
@@ -191,7 +192,27 @@ fn headless_mode(
     let cwd = std::env::current_dir().context("cannot determine working directory")?;
     let project = agents_md::load_project(&cwd);
     let registry = tools::build_registry(provider.clone(), &model, &web, project.read_roots)?;
+    let mcp = mcp::load()?;
     let status = runtime()?.block_on(async {
+        // Non-interactive runs wait for the servers so the model sees their tools.
+        let mut registry = registry;
+        if !mcp.is_empty() {
+            let shared = Arc::new(tokio::sync::RwLock::new(registry));
+            mcp.start(shared.clone());
+            mcp.wait_ready().await;
+            for s in mcp.list().await {
+                match s.status {
+                    mot_tools_mcp::ServerStatus::Failed(e) => {
+                        eprintln!("mcp: {} failed to start: {e}", s.name)
+                    }
+                    mot_tools_mcp::ServerStatus::NeedsAuth => {
+                        eprintln!("mcp: {} needs authentication (use /mcp in the TUI)", s.name)
+                    }
+                    _ => {}
+                }
+            }
+            registry = shared.read().await.clone();
+        }
         let cancel = CancellationToken::new();
         spawn_ctrl_c_handler(cancel.clone());
         headless::run(
@@ -238,6 +259,7 @@ fn interactive_mode(
         Arc::new(AuthFlow::new(CredentialStore::os())),
         provider.clone(),
     ));
+    let mcp = mcp::load()?;
     let store = SessionStore::default_location().context("cannot locate the session directory")?;
 
     // Two workers keep rendering responsive while the backend parses streams.
@@ -260,6 +282,7 @@ fn interactive_mode(
             resume,
             cwd,
             auth: Some(auth),
+            mcp: Some(mcp),
         },
     ));
     // Don't let a stray background task keep the process alive.

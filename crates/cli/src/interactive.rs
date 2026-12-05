@@ -12,7 +12,8 @@ use mot_core::{
     SessionWriter, ThinkingLevel, ToolRegistry,
 };
 use mot_skills::Skill;
-use mot_tui::{SkillSummary, TuiConfig, UiCommand};
+use mot_tools_mcp::{McpManager, ServerInfo, ServerStatus};
+use mot_tui::{McpAction, McpEntry, McpStatus, SkillSummary, TuiConfig, UiCommand};
 
 use crate::auth_service::AuthService;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -35,6 +36,24 @@ pub struct Options {
     pub cwd: PathBuf,
     /// Serves `/login` and `/logout`; `None` when credentials are not managed here.
     pub auth: Option<Arc<AuthService>>,
+    /// Serves `/mcp`; its tools are registered into the registry in the background.
+    pub mcp: Option<Arc<McpManager>>,
+}
+
+fn mcp_entry(info: ServerInfo) -> McpEntry {
+    McpEntry {
+        name: info.name,
+        status: match info.status {
+            ServerStatus::Disabled => McpStatus::Disabled,
+            ServerStatus::Connecting => McpStatus::Connecting,
+            ServerStatus::Connected => McpStatus::Connected,
+            ServerStatus::NeedsAuth => McpStatus::NeedsAuth,
+            ServerStatus::Failed(e) => McpStatus::Failed(e),
+        },
+        tools: info.tools,
+        command: info.command,
+        auth_env: info.auth_env,
+    }
 }
 
 /// Provider id whose credentials the status-bar badge reflects.
@@ -92,10 +111,15 @@ pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> 
             })
             .collect(),
     };
+    let registry = Arc::new(RwLock::new(opts.registry));
+    if let Some(mcp) = &opts.mcp {
+        mcp.start(registry.clone());
+    }
     let backend = Backend {
         provider,
         auth: opts.auth,
-        registry: Arc::new(RwLock::new(opts.registry)),
+        mcp: opts.mcp.clone(),
+        registry,
         skills: opts.skills,
         store: opts.store,
         saved,
@@ -117,6 +141,9 @@ pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> 
     // channel close, cancels any running turn and finishes.
     let ui = mot_tui::run(tui_config, event_rx, command_tx).await;
     let outcome = backend.await.context("backend task failed")?;
+    if let Some(mcp) = &opts.mcp {
+        mcp.shutdown().await;
+    }
     ui.context("terminal error")?;
     Ok(outcome)
 }
@@ -124,6 +151,7 @@ pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> 
 struct Backend {
     provider: Arc<dyn Provider>,
     auth: Option<Arc<AuthService>>,
+    mcp: Option<Arc<McpManager>>,
     registry: Arc<RwLock<ToolRegistry>>,
     skills: Vec<Skill>,
     store: SessionStore,
@@ -240,6 +268,42 @@ impl Backend {
             }
             UiCommand::ListTools { reply } => {
                 let _ = reply.send(self.registry.read().await.specs());
+            }
+            UiCommand::ListMcp { reply } => {
+                let mcp = self.mcp.clone();
+                tokio::spawn(async move {
+                    let entries = match mcp {
+                        Some(mcp) => mcp.list().await.into_iter().map(mcp_entry).collect(),
+                        None => Vec::new(),
+                    };
+                    let _ = reply.send(entries);
+                });
+            }
+            UiCommand::McpAction {
+                name,
+                action,
+                reply,
+            } => {
+                let mcp = self.mcp.clone();
+                tokio::spawn(async move {
+                    let Some(mcp) = mcp else {
+                        let _ = reply.send(Err("MCP is not available in this session".into()));
+                        return;
+                    };
+                    let done = match action {
+                        McpAction::Enable => mcp.enable(&name).await,
+                        McpAction::Disable => mcp.disable(&name).await,
+                        McpAction::Reconnect => mcp.reconnect(&name).await,
+                        McpAction::Authenticate(secret) => {
+                            mcp.authenticate(&name, secret.expose()).await
+                        }
+                    };
+                    let result = match done {
+                        Ok(()) => Ok(mcp.list().await.into_iter().map(mcp_entry).collect()),
+                        Err(e) => Err(e),
+                    };
+                    let _ = reply.send(result);
+                });
             }
             UiCommand::AuthStatus { reply } => {
                 let auth = self.auth.clone();
@@ -520,6 +584,7 @@ mod tests {
         let backend = Backend {
             provider,
             auth,
+            mcp: None,
             registry: Arc::new(RwLock::new(ToolRegistry::new())),
             skills,
             store: SessionStore::new(dir.path().join("sessions")),

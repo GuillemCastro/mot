@@ -260,6 +260,7 @@ mod tests {
                     tool_use_id: "t1".into(),
                     output: "a\nb".into(),
                     is_error: true,
+                    images: Vec::new(),
                 }],
             ),
         ]

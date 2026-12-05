@@ -80,6 +80,24 @@ fn config_path(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf>
     Some(base.join("mot").join("config.toml"))
 }
 
+/// `mcp.toml`, next to `config.toml`.
+pub fn mcp_config_path() -> Option<PathBuf> {
+    config_path(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+    .map(|p| p.with_file_name("mcp.toml"))
+}
+
+/// `$XDG_DATA_HOME/mot`, else `~/.local/share/mot`.
+pub fn data_dir() -> Option<PathBuf> {
+    let base = match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        Some(x) => PathBuf::from(x),
+        None => PathBuf::from(std::env::var_os("HOME")?).join(".local/share"),
+    };
+    Some(base.join("mot"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
