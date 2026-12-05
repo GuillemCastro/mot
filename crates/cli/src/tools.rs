@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use mot_tools_coding::{CodingConfig, register_coding_tools_with};
 use mot_tools_web::{WebProvider, register_web_tools};
 
-use crate::config::WebConfig;
+use crate::config::{WebConfig, data_dir};
 
 pub fn build_registry(
     active: Arc<dyn Provider>,
@@ -20,10 +20,15 @@ pub fn build_registry(
     read_roots: Vec<PathBuf>,
 ) -> Result<ToolRegistry> {
     let mut registry = ToolRegistry::new();
+    // `bash` saves oversized output here; `read` and `grep` may open it.
+    let spill_dir = data_dir().map(|d| d.join("spill"));
+    let mut read_roots = read_roots;
+    read_roots.extend(spill_dir.clone());
     register_coding_tools_with(
         &mut registry,
         CodingConfig {
             read_roots,
+            bash_spill_dir: spill_dir,
             ..CodingConfig::default()
         },
     );

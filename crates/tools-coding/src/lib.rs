@@ -40,6 +40,11 @@ pub use grep::GrepTool;
 pub use read::ReadTool;
 pub use write::WriteTool;
 
+/// Largest result `read`, `grep` and `glob` return, in bytes (about 8k
+/// tokens). Past it the output is cut with a note telling the model how to
+/// continue; every byte of a result is re-sent on each later turn.
+pub(crate) const MAX_RESULT_BYTES: usize = 32 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct CodingConfig {
     /// Let file tools reach outside the working directory (absolute paths,
@@ -50,8 +55,12 @@ pub struct CodingConfig {
     pub read_roots: Vec<PathBuf>,
     /// Default `bash` timeout.
     pub bash_timeout: Duration,
-    /// Bytes of `bash` output kept (first half and last half).
+    /// Bytes of `bash` output kept (the last part; the rest is dropped).
     pub bash_max_output: usize,
+    /// Where `bash` saves the full output once it outgrows `bash_max_output`,
+    /// so the model can read what the result dropped. `None` drops it for
+    /// good. The directory must be readable by `read` (see `read_roots`).
+    pub bash_spill_dir: Option<PathBuf>,
 }
 
 impl Default for CodingConfig {
@@ -60,7 +69,8 @@ impl Default for CodingConfig {
             allow_outside_cwd: false,
             read_roots: Vec::new(),
             bash_timeout: Duration::from_secs(30),
-            bash_max_output: 30_000,
+            bash_max_output: 16_000,
+            bash_spill_dir: None,
         }
     }
 }

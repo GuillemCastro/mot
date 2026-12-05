@@ -230,3 +230,37 @@ async fn read_roots_allow_reading_outside_the_workspace_but_edit_stays_confined(
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn output_is_cut_at_the_byte_cap_and_the_note_says_where_to_resume() {
+    let content: String = (0..100)
+        .map(|_| format!("{}\n", "x".repeat(1000)))
+        .collect();
+    let dir = tree(&[("wide.txt", &content)]);
+    let (ctx, _rx) = ctx(dir.path());
+    let tool = ReadTool::new(cfg());
+
+    let out = run(&tool, &ctx, json!({"path": "wide.txt"})).await.unwrap();
+    assert!(out.len() < 34 * 1024, "{} bytes", out.len());
+    let note = out.lines().last().unwrap();
+    let shown: usize = note
+        .strip_prefix("[showing lines 1-")
+        .and_then(|s| s.split(';').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("unexpected note {note:?}"));
+    assert!((20..100).contains(&shown), "{shown}");
+    assert!(
+        note.ends_with(&format!("use offset={}]", shown + 1)),
+        "{note}"
+    );
+
+    // Resuming at the advertised offset continues without a gap.
+    let next = run(
+        &tool,
+        &ctx,
+        json!({"path": "wide.txt", "offset": shown + 1, "limit": 1}),
+    )
+    .await
+    .unwrap();
+    assert!(next.starts_with(&format!("{}:", shown + 1)), "{next}");
+}

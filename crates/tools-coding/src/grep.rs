@@ -13,10 +13,10 @@ use mot_core::{CancellationToken, Tool, ToolContext, ToolError, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::CodingConfig;
 use crate::lines::{self, display, strip_eol};
 use crate::paths::Workspace;
 use crate::walk;
+use crate::{CodingConfig, MAX_RESULT_BYTES};
 
 const DEFAULT_MAX_RESULTS: usize = 100;
 const MAX_MAX_RESULTS: usize = 5000;
@@ -111,7 +111,7 @@ impl Tool for GrepTool {
         let input: Input = crate::parse_input(input)?;
         let ws = Workspace::new(&ctx.cwd, self.config.allow_outside_cwd).await?;
         let root = match &input.path {
-            Some(p) => ws.resolve(p).await?,
+            Some(p) => ws.resolve_for_read(p, &self.config.read_roots).await?,
             None => ws.root().to_path_buf(),
         };
         if tokio::fs::metadata(&root).await.is_err() {
@@ -149,14 +149,28 @@ impl Tool for GrepTool {
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let total_hits: usize = files.iter().map(|(_, hits)| hits.len()).sum();
+        let mut shown = 0;
         let mut out = String::new();
-        for (path, hits) in &files {
-            let shown = ws.display(path);
+        'files: for (path, hits) in &files {
+            let shown_path = ws.display(path);
             for h in hits {
-                out.push_str(&format!("{shown}:{}:{:04x} | {}\n", h.line, h.hash, h.text));
+                if out.len() >= MAX_RESULT_BYTES {
+                    break 'files;
+                }
+                out.push_str(&format!(
+                    "{shown_path}:{}:{:04x} | {}\n",
+                    h.line, h.hash, h.text
+                ));
+                shown += 1;
             }
         }
-        if truncated {
+        if shown < total_hits {
+            let more = if truncated { "+" } else { "" };
+            out.push_str(&format!(
+                "[size limit: showing {shown} of {total_hits}{more} matches; narrow the pattern, path or glob]"
+            ));
+        } else if truncated {
             out.push_str(&format!(
                 "[truncated at {max} matches; narrow the pattern, path or glob]"
             ));

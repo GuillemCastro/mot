@@ -10,9 +10,9 @@ use mot_core::{Tool, ToolContext, ToolError, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::CodingConfig;
 use crate::paths::Workspace;
 use crate::walk;
+use crate::{CodingConfig, MAX_RESULT_BYTES};
 
 const DEFAULT_MAX_RESULTS: usize = 200;
 const MAX_MAX_RESULTS: usize = 5000;
@@ -146,13 +146,18 @@ impl Tool for GlobTool {
         }
 
         let total = found.len();
+        let mut shown = 0;
         let mut out = String::new();
         for (path, _) in found.iter().take(max) {
+            if out.len() >= MAX_RESULT_BYTES {
+                break;
+            }
             out.push_str(&ws.display(path));
             out.push('\n');
+            shown += 1;
         }
-        if total > max {
-            out.push_str(&format!("[{} more files not shown]", total - max));
+        if total > shown {
+            out.push_str(&format!("[{} more files not shown]", total - shown));
         }
         Ok(out.trim_end().to_string())
     }
