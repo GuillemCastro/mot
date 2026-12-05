@@ -1794,6 +1794,7 @@ dependencies = [
  "mot-providers",
  "mot-skills",
  "mot-tools-coding",
+ "mot-tools-mcp",
  "mot-tools-web",
  "mot-tui",
  "reqwest",
@@ -1867,6 +1868,17 @@ dependencies = [
 [[package]]
 name = "mot-tools-mcp"
 version = "0.1.2"
+dependencies = [
+ "async-trait",
+ "mot-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml",
+]
 
 [[package]]
 name = "mot-tools-web"

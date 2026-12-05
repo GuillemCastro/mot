@@ -10,6 +10,7 @@ use tokio::sync::{RwLock, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::event::{AgentEvent, EventSender};
+use crate::message::ImageData;
 use crate::registry::ToolRegistry;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,6 +30,22 @@ pub enum ToolError {
     Failed(String),
     #[error("cancelled")]
     Cancelled,
+}
+
+/// What a tool hands back: text, plus any images for the model.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ToolOutput {
+    pub text: String,
+    pub images: Vec<ImageData>,
+}
+
+impl From<String> for ToolOutput {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -74,4 +91,10 @@ pub trait Tool: Send + Sync {
     /// model; only `Err` is flagged `is_error`. Implementations should honor
     /// `ctx.cancel`; the loop also drops the future on cancellation.
     async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError>;
+
+    /// Like [`Tool::execute`], for tools that can return images. The agent
+    /// loop calls this one; the default wraps `execute`.
+    async fn execute_rich(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.execute(input, ctx).await.map(ToolOutput::from)
+    }
 }

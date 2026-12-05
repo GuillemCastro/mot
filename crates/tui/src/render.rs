@@ -19,6 +19,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::commands::COMMANDS;
 use crate::login::{self, CUSTOM_ROW, LoginModal, LoginStep, LogoutModal, PROVIDERS};
 use crate::markdown::{dim, hard_wrap, wrap};
+use crate::mcp::{McpModal, McpStep};
 use crate::state::{AppState, ModelPicker, Overlay};
 use crate::transcript::{Plan, ViewCache, plan, spinner, truncate};
 
@@ -444,6 +445,7 @@ fn want_overlay(state: &AppState, width: u16) -> u16 {
         Overlay::Approval(_) => 8,
         Overlay::Login(m) => boxed(login_body(m, modal_inner(width)).lines.len()),
         Overlay::Logout(m) => boxed(logout_body(m, modal_inner(width)).lines.len()),
+        Overlay::Mcp(m) => boxed(mcp_body(m, modal_inner(width)).lines.len()),
     }
 }
 
@@ -507,6 +509,7 @@ fn draw_overlay(f: &mut Frame, state: &mut AppState, room: Rect, cursor: &mut Op
         }
         Overlay::Login(m) => draw_modal(f, room, " Login ", |w| login_body(m, w), cursor),
         Overlay::Logout(m) => draw_modal(f, room, " Logout ", |w| logout_body(m, w), cursor),
+        Overlay::Mcp(m) => draw_modal(f, room, " MCP servers ", |w| mcp_body(m, w), cursor),
     }
 }
 
@@ -875,6 +878,93 @@ fn logout_body(m: &LogoutModal, width: usize) -> ModalBody {
     ModalBody {
         lines,
         cursor: None,
+        hint,
+    }
+}
+
+fn mcp_body(m: &McpModal, width: usize) -> ModalBody {
+    use crate::McpStatus;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut cursor = None;
+    let mut hint = " Esc close ";
+    if let McpStep::Secret {
+        server,
+        env,
+        secret,
+    } = &m.step
+    {
+        lines.push(Line::from(Span::styled(
+            format!("New secret for {server} ({env})"),
+            dim(),
+        )));
+        lines.push(Line::default());
+        let (row, col) = input_row(&login::masked(secret), width);
+        cursor = Some((col, lines.len()));
+        lines.push(row);
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "Stored in the OS keyring; never shown.",
+            dim(),
+        )));
+        hint = " Enter save · Ctrl+U clear · Esc back ";
+    } else if let Some(entries) = &m.entries {
+        if entries.is_empty() {
+            lines.extend(wrap(
+                vec![Span::styled(
+                    "No MCP servers configured. Add them to mcp.toml next to config.toml.",
+                    dim(),
+                )],
+                width,
+                &[],
+                &[],
+            ));
+        }
+        for (i, e) in entries.iter().enumerate() {
+            let (label, color) = match &e.status {
+                McpStatus::Connected => (format!("connected, {} tools", e.tools), Color::Green),
+                McpStatus::Connecting => ("connecting…".to_string(), Color::Yellow),
+                McpStatus::Disabled => ("disabled".to_string(), Color::DarkGray),
+                McpStatus::NeedsAuth => ("needs authentication".to_string(), Color::Yellow),
+                McpStatus::Failed(_) => ("failed".to_string(), Color::Red),
+            };
+            let mut line = list_row(&e.name, m.selected == i);
+            line.spans
+                .push(Span::styled(format!("  {label}"), Style::new().fg(color)));
+            lines.push(line);
+        }
+        if let Some(e) = entries.get(m.selected) {
+            lines.push(Line::default());
+            lines.extend(wrap(
+                vec![Span::styled(e.command.clone(), dim())],
+                width,
+                &[],
+                &[],
+            ));
+            if let McpStatus::Failed(msg) = &e.status {
+                lines.extend(wrap(
+                    vec![Span::styled(msg.clone(), red())],
+                    width,
+                    &[],
+                    &[],
+                ));
+            }
+        }
+        if let Some(name) = &m.busy {
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                format!("Working on {name}…"),
+                dim(),
+            )));
+        } else if !entries.is_empty() {
+            hint = " ↑↓ move · Enter enable/disable · r reconnect · a re-auth · Esc close ";
+        }
+    } else {
+        lines.push(Line::from(Span::styled("Loading…", dim())));
+    }
+    lines.extend(error_lines(&m.error, width));
+    ModalBody {
+        lines,
+        cursor,
         hint,
     }
 }
@@ -1343,7 +1433,7 @@ mod tests {
         let idle = screen(&mut s, 90, 12);
         assert!(idle.iter().any(|l| l.contains("Ctrl+D quits")));
 
-        s.overlay = crate::state::Overlay::Help { scroll: 0 };
+        s.overlay = crate::state::Overlay::Help { scroll: 100 };
         let help = screen(&mut s, 100, 40);
         for needle in ["Ctrl+C", "cancel the running turn", "Ctrl+D", "quit"] {
             assert!(

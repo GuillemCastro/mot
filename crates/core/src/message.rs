@@ -33,7 +33,17 @@ pub enum ContentBlock {
         output: String,
         #[serde(default)]
         is_error: bool,
+        /// Images the tool returned, shown to the model next to `output`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageData>,
     },
+}
+
+/// An inline image: base64 `data` of the given MIME type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageData {
+    pub media_type: String,
+    pub data: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -169,6 +179,7 @@ mod tests {
             tool_use_id: "t1".into(),
             output: "ok".into(),
             is_error: false,
+            images: Vec::new(),
         })
         .unwrap();
         assert_eq!(

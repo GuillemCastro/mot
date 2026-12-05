@@ -84,11 +84,41 @@ enum WireBlock<'a> {
     },
     ToolResult {
         tool_use_id: &'a str,
-        #[serde(skip_serializing_if = "str::is_empty")]
-        content: &'a str,
+        #[serde(skip_serializing_if = "ResultContent::is_empty")]
+        content: ResultContent<'a>,
         #[serde(skip_serializing_if = "is_false")]
         is_error: bool,
     },
+}
+
+/// A tool result's content: a plain string, or text and image parts when the
+/// tool returned images.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ResultContent<'a> {
+    Text(&'a str),
+    Parts(Vec<ResultPart<'a>>),
+}
+
+impl ResultContent<'_> {
+    fn is_empty(&self) -> bool {
+        matches!(self, ResultContent::Text(t) if t.is_empty())
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ResultPart<'a> {
+    Text { text: &'a str },
+    Image { source: ImageSource<'a> },
+}
+
+#[derive(Serialize)]
+struct ImageSource<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    media_type: &'a str,
+    data: &'a str,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -118,11 +148,27 @@ fn wire_block(block: &ContentBlock, claude_code: bool) -> Option<WireBlock<'_>> 
             tool_use_id,
             output,
             is_error,
-        } => Some(WireBlock::ToolResult {
-            tool_use_id,
-            content: output,
-            is_error: *is_error,
-        }),
+            images,
+        } => {
+            let content = if images.is_empty() {
+                ResultContent::Text(output)
+            } else {
+                let text = (!output.is_empty()).then_some(ResultPart::Text { text: output });
+                let images = images.iter().map(|i| ResultPart::Image {
+                    source: ImageSource {
+                        kind: "base64",
+                        media_type: &i.media_type,
+                        data: &i.data,
+                    },
+                });
+                ResultContent::Parts(text.into_iter().chain(images).collect())
+            };
+            Some(WireBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error: *is_error,
+            })
+        }
     }
 }
 
@@ -299,6 +345,7 @@ mod tests {
             tool_use_id: id.into(),
             output: output.into(),
             is_error,
+            images: Vec::new(),
         }
     }
 
@@ -502,6 +549,30 @@ mod tests {
             json!([
                 {"type":"tool_result","tool_use_id":"a"},
                 {"type":"text","text":"note"},
+            ])
+        );
+    }
+
+    #[test]
+    fn tool_result_images_are_sent_as_base64_image_parts() {
+        let msgs = [Message::new(
+            Role::Tool,
+            vec![ContentBlock::ToolResult {
+                tool_use_id: "a".into(),
+                output: "logo".into(),
+                is_error: false,
+                images: vec![mot_core::ImageData {
+                    media_type: "image/png".into(),
+                    data: "QUJD".into(),
+                }],
+            }],
+        )];
+        let b = body(req(&msgs, &[]));
+        assert_eq!(
+            b["messages"][0]["content"][0]["content"],
+            json!([
+                {"type":"text","text":"logo"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}},
             ])
         );
     }

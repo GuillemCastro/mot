@@ -84,7 +84,8 @@ pub struct Plan {
 /// hint stays visible.
 fn welcome(state: &AppState, budget: usize) -> Vec<Line<'static>> {
     let mut lines = header::lines(&state.model_label(), &state.location());
-    let extra = usize::from(state.project_context.is_some());
+    let mcp = crate::state::mcp_notice(&state.mcp);
+    let extra = usize::from(state.project_context.is_some()) + usize::from(mcp.is_some());
     if lines.len() + 2 + extra > budget {
         lines = vec![header::compact()];
     }
@@ -95,6 +96,9 @@ fn welcome(state: &AppState, budget: usize) -> Vec<Line<'static>> {
     )));
     if let Some(notice) = &state.project_context {
         lines.push(Line::from(Span::styled(notice.clone(), dim())));
+    }
+    if let Some(notice) = mcp {
+        lines.push(Line::from(Span::styled(notice, dim())));
     }
     lines
 }
@@ -311,6 +315,36 @@ fn entry_lines(entry: &Entry, width: usize, frame: usize, streaming: bool) -> Ve
     }
 }
 
+/// `(server, tool)` of an `mcp__<server>__<tool>` tool name.
+fn mcp_parts(name: &str) -> Option<(&str, &str)> {
+    name.strip_prefix("mcp__")?.split_once("__")
+}
+
+/// Name shown in the transcript: `server:tool` for MCP tools, else as is.
+fn display_name(name: &str) -> String {
+    match mcp_parts(name) {
+        Some((server, tool)) => format!("{server}:{tool}"),
+        None => name.to_string(),
+    }
+}
+
+/// `key: value, ...` for an MCP call; strings are quoted, other values are JSON.
+fn summarize_mcp_call(input: &serde_json::Value, max: usize) -> String {
+    let Some(map) = input.as_object().filter(|m| !m.is_empty()) else {
+        return String::new();
+    };
+    let args: Vec<String> = map
+        .iter()
+        .map(|(k, v)| match v {
+            serde_json::Value::String(s) => {
+                format!("{k}: {:?}", s.lines().next().unwrap_or(""))
+            }
+            other => format!("{k}: {other}"),
+        })
+        .collect();
+    truncate(&args.join(", "), max)
+}
+
 /// One-line description of a call's most telling argument.
 fn summarize_call(input: &serde_json::Value) -> String {
     let text = |key: &str| input.get(key).and_then(|v| v.as_str());
@@ -492,11 +526,16 @@ fn tool_lines(t: &ToolEntry, width: usize, frame: usize) -> Vec<Line<'static>> {
         }
         _ => {}
     }
-    let header_budget = width.saturating_sub(name_style_len(&t.name) + meta.width() + 4);
-    let summary = truncate(&summarize_call(&t.input), header_budget.max(10));
+    let label = display_name(&t.name);
+    let header_budget = width.saturating_sub(name_style_len(&label) + meta.width() + 4);
+    let summary = if mcp_parts(&t.name).is_some() {
+        summarize_mcp_call(&t.input, header_budget.max(10))
+    } else {
+        truncate(&summarize_call(&t.input), header_budget.max(10))
+    };
     let mut out = vec![Line::from(vec![
         Span::styled(format!("{lead} "), lead_style),
-        Span::styled(format!("[{}]", t.name), name_style),
+        Span::styled(format!("[{label}]"), name_style),
         Span::raw(" "),
         Span::raw(summary),
         Span::styled(meta, dim()),
@@ -1049,5 +1088,17 @@ mod tests {
                 .count()
                 <= 80
         );
+    }
+
+    #[test]
+    fn mcp_calls_show_server_and_tool_with_readable_arguments() {
+        assert_eq!(display_name("mcp__everything__echo"), "everything:echo");
+        assert_eq!(display_name("mcp__my_srv__get__x"), "my_srv:get__x");
+        assert_eq!(display_name("read"), "read");
+        assert_eq!(
+            summarize_mcp_call(&json!({"message": "Hello", "n": 2}), 80),
+            r#"message: "Hello", n: 2"#
+        );
+        assert_eq!(summarize_mcp_call(&json!({}), 80), "");
     }
 }

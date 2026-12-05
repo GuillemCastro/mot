@@ -14,6 +14,7 @@ mod inline;
 mod keymap;
 mod login;
 mod markdown;
+mod mcp;
 mod render;
 mod state;
 mod status;
@@ -104,11 +105,54 @@ pub enum UiCommand {
         pasted: Secret,
         reply: oneshot::Sender<Result<Vec<AuthEntry>, String>>,
     },
+    /// Current state of every configured MCP server (backs `/mcp`).
+    ListMcp {
+        reply: oneshot::Sender<Vec<McpEntry>>,
+    },
+    /// Change an MCP server. Replies once it has settled (connected, failed, ...)
+    /// with the refreshed list.
+    McpAction {
+        name: String,
+        action: McpAction,
+        reply: oneshot::Sender<Result<Vec<McpEntry>, String>>,
+    },
     /// Remove the stored credential of a provider.
     Logout {
         provider: String,
         reply: oneshot::Sender<Result<Vec<AuthEntry>, String>>,
     },
+}
+
+/// Connection state of an MCP server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpStatus {
+    Disabled,
+    Connecting,
+    Connected,
+    /// Needs a (new) secret.
+    NeedsAuth,
+    Failed(String),
+}
+
+/// An MCP server as `/mcp` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpEntry {
+    pub name: String,
+    pub status: McpStatus,
+    pub tools: usize,
+    pub command: String,
+    /// Name of the secret's environment variable; `Some` when the server
+    /// can be re-authenticated.
+    pub auth_env: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpAction {
+    Enable,
+    Disable,
+    Reconnect,
+    /// Store this secret and reconnect.
+    Authenticate(Secret),
 }
 
 /// Secret text. Its `Debug` output never contains the content.
