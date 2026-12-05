@@ -13,7 +13,7 @@ pub mod tool;
 
 pub use agent::{AgentConfig, AgentError, AgentLoop, RunSummary};
 pub use event::{AgentEvent, EventSender};
-pub use message::{ContentBlock, Message, Role};
+pub use message::{ContentBlock, Message, ProjectContextInfo, Role};
 pub use provider::{
     ChatRequest, ChunkStream, ModelInfo, Provider, ProviderError, StopReason, StreamChunk,
     ThinkingLevel, Usage,

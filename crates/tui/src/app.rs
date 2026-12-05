@@ -186,6 +186,9 @@ pub async fn run(
         for effect in effects {
             let sent = match effect {
                 Effect::Submit(text) => commands.send(UiCommand::Submit(text)),
+                Effect::ActivateSkill { name, input } => {
+                    commands.send(UiCommand::ActivateSkill { name, input })
+                }
                 Effect::Cancel => commands.send(UiCommand::Cancel),
                 Effect::SetModel(id) => commands.send(UiCommand::SetModel(id)),
                 Effect::SetThinking(level) => commands.send(UiCommand::SetThinking(level)),

@@ -205,3 +205,28 @@ async fn bad_input_is_an_invalid_input_error() {
         "{msg}"
     );
 }
+
+#[tokio::test]
+async fn read_roots_allow_reading_outside_the_workspace_but_edit_stays_confined() {
+    let work = tree(&[("a.txt", "a\n")]);
+    let skills = tree(&[("pdf/SKILL.md", "---\ndescription: d\n---\n")]);
+    let (ctx, _rx) = ctx(work.path());
+    let target = skills.path().join("pdf/SKILL.md");
+    let target = target.to_str().unwrap();
+
+    let closed = ReadTool::new(cfg());
+    assert!(run(&closed, &ctx, json!({"path": target})).await.is_err());
+
+    let open = ReadTool::new(std::sync::Arc::new(CodingConfig {
+        read_roots: vec![skills.path().to_path_buf()],
+        ..CodingConfig::default()
+    }));
+    let out = run(&open, &ctx, json!({"path": target})).await.unwrap();
+    assert!(out.contains("description: d"), "{out}");
+    let elsewhere = skills.path().join("../nope");
+    assert!(
+        run(&open, &ctx, json!({"path": elsewhere.to_str().unwrap()}))
+            .await
+            .is_err()
+    );
+}

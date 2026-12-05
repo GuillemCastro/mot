@@ -35,13 +35,43 @@ impl Workspace {
     /// `allow_outside` is set. Missing trailing components are allowed so new
     /// files can be created.
     pub async fn resolve(&self, raw: &str) -> Result<PathBuf, ToolError> {
+        let resolved = self.resolve_unconfined(raw).await?;
+        self.confine(raw, resolved)
+    }
+
+    /// Like [`Workspace::resolve`], but a path inside any of `read_roots` is
+    /// accepted too. For read-only access (e.g. skill directories).
+    pub async fn resolve_for_read(
+        &self,
+        raw: &str,
+        read_roots: &[PathBuf],
+    ) -> Result<PathBuf, ToolError> {
+        let resolved = self.resolve_unconfined(raw).await?;
+        if self.allow_outside || resolved.starts_with(&self.root) {
+            return Ok(resolved);
+        }
+        for root in read_roots {
+            // Canonicalize so symlinked roots match the resolved path.
+            if let Ok(root) = tokio::fs::canonicalize(root).await
+                && resolved.starts_with(&root)
+            {
+                return Ok(resolved);
+            }
+        }
+        self.confine(raw, resolved)
+    }
+
+    async fn resolve_unconfined(&self, raw: &str) -> Result<PathBuf, ToolError> {
         if raw.trim().is_empty() {
             return Err(ToolError::InvalidInput("path must not be empty".into()));
         }
         let joined = lexical_normalize(&self.root.join(raw));
-        let resolved = canonicalize_lenient(&joined)
+        canonicalize_lenient(&joined)
             .await
-            .map_err(|e| ToolError::Failed(format!("cannot resolve {raw}: {e}")))?;
+            .map_err(|e| ToolError::Failed(format!("cannot resolve {raw}: {e}")))
+    }
+
+    fn confine(&self, raw: &str, resolved: PathBuf) -> Result<PathBuf, ToolError> {
         if !self.allow_outside && !resolved.starts_with(&self.root) {
             return Err(ToolError::Failed(format!(
                 "path {raw} is outside the working directory {}",
@@ -152,5 +182,37 @@ mod tests {
         assert!(w.resolve("link/secret").await.is_err());
         // Creating a file through the link would also land outside.
         assert!(w.resolve("link/new.txt").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_roots_open_a_read_only_window_outside_the_workspace() {
+        let inside = tempfile::tempdir().unwrap();
+        let skills = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(skills.path().join("SKILL.md"), "s").unwrap();
+        std::fs::write(other.path().join("x"), "x").unwrap();
+        let w = ws(inside.path(), false).await;
+        let roots = [skills.path().to_path_buf()];
+
+        let ok = skills.path().join("SKILL.md");
+        assert!(
+            w.resolve_for_read(ok.to_str().unwrap(), &roots)
+                .await
+                .is_ok()
+        );
+        assert!(w.resolve(ok.to_str().unwrap()).await.is_err());
+        let no = other.path().join("x");
+        assert!(
+            w.resolve_for_read(no.to_str().unwrap(), &roots)
+                .await
+                .is_err()
+        );
+        // `..` out of the root does not escape it.
+        let sneaky = skills.path().join("../x");
+        assert!(
+            w.resolve_for_read(sneaky.to_str().unwrap(), &roots)
+                .await
+                .is_err()
+        );
     }
 }

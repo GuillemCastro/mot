@@ -1792,6 +1792,7 @@ dependencies = [
  "minisign-verify",
  "mot-core",
  "mot-providers",
+ "mot-skills",
  "mot-tools-coding",
  "mot-tools-web",
  "mot-tui",
@@ -1841,6 +1842,9 @@ dependencies = [
 [[package]]
 name = "mot-skills"
 version = "0.1.2"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "mot-tools-coding"

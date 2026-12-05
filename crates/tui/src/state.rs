@@ -9,18 +9,19 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use mot_core::{
-    AgentEvent, ContentBlock, Message, ModelInfo, Role, ThinkingLevel, ToolSpec, Usage,
+    AgentEvent, ContentBlock, Message, ModelInfo, ProjectContextInfo, Role, ThinkingLevel,
+    ToolSpec, Usage,
 };
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use crate::commands::{self, Command, CommandSpec, Input};
+use crate::commands::{self, Command, Input, PopupItem};
 use crate::editor::Composer;
 use crate::fuzzy::{self, Match};
 use crate::keymap::{Action, Context, Keymap};
 use crate::login::{AuthDone, AuthReply, LoginModal, LogoutModal, ModalKey, ReqIds};
 use crate::status;
-use crate::{AuthEntry, OAuthStart, Secret, TuiConfig};
+use crate::{AuthEntry, OAuthStart, Secret, SkillSummary, TuiConfig};
 
 /// Shown on startup when the active provider has no credential.
 const NOT_SIGNED_IN: &str = "Not signed in. Type /login to authenticate.";
@@ -115,6 +116,9 @@ pub enum Overlay {
         specs: Option<Vec<ToolSpec>>,
         scroll: usize,
     },
+    Skills {
+        scroll: usize,
+    },
     Help {
         scroll: usize,
     },
@@ -133,6 +137,10 @@ pub enum Effect {
     Clear,
     RequestModels,
     RequestTools,
+    ActivateSkill {
+        name: String,
+        input: String,
+    },
     /// Ask the backend for the credential status (`req` identifies the reply).
     AuthStatus {
         req: u64,
@@ -199,13 +207,31 @@ pub struct AppState {
     pub auth: Vec<AuthEntry>,
     /// Provider serving this session; drives the status-bar badge.
     pub auth_provider: String,
-    /// The session carries project instructions (`AGENTS.md`).
-    pub project_context: bool,
+    /// One-line note on the project context (instructions, skills) sent to the
+    /// model; `None` when the session carries none.
+    pub project_context: Option<String>,
+    pub skills: Vec<SkillSummary>,
     auth_ids: ReqIds,
 }
 
-/// One-line note that `AGENTS.md` instructions were sent to the model.
-pub const PROJECT_CONTEXT_NOTICE: &str = "Loaded project instructions (AGENTS.md)";
+/// One-line note that a skill's instructions were handed to the model.
+pub fn skill_notice(name: &str) -> String {
+    format!("Activated skill {name}")
+}
+
+/// One-line note on what the project context message carries.
+pub fn project_context_notice(info: ProjectContextInfo) -> String {
+    let skills = match info.skills {
+        0 => String::new(),
+        1 => "1 skill".into(),
+        n => format!("{n} skills"),
+    };
+    match (info.instructions, skills.is_empty()) {
+        (true, true) => "Loaded project instructions (AGENTS.md)".into(),
+        (true, false) => format!("Loaded project instructions (AGENTS.md) and {skills}"),
+        (false, _) => format!("Loaded {skills}"),
+    }
+}
 
 impl AppState {
     pub fn new(config: &TuiConfig) -> Self {
@@ -235,7 +261,8 @@ impl AppState {
             approvals: VecDeque::new(),
             auth: config.auth.clone(),
             auth_provider: config.auth_provider.clone(),
-            project_context: false,
+            project_context: None,
+            skills: config.skills.clone(),
             auth_ids: ReqIds::default(),
         };
         state.load_history(&config.history);
@@ -277,14 +304,24 @@ impl AppState {
         let mut tools: HashMap<String, usize> = HashMap::new();
         // The header shows only over an empty transcript, so a lone instructions
         // message is noted next to it; with a conversation it is a notice line.
-        self.project_context = messages.iter().any(Message::is_project_context);
-        if self.project_context && messages.len() > 1 {
-            self.push_notice(PROJECT_CONTEXT_NOTICE, false);
+        self.project_context = messages
+            .iter()
+            .find_map(Message::project_context_info)
+            .map(project_context_notice);
+        if let Some(notice) = self.project_context.clone()
+            && messages.len() > 1
+        {
+            self.push_notice(&notice, false);
         }
         for message in messages {
             match message.role {
                 Role::System => {}
                 Role::User if message.is_project_context() => {}
+                Role::User if message.activated_skill_name().is_some() => {
+                    if let Some(name) = message.activated_skill_name() {
+                        self.push_notice(skill_notice(name), false);
+                    }
+                }
                 Role::User => {
                     let text = message.text_content();
                     if !text.is_empty() {
@@ -569,13 +606,13 @@ impl AppState {
     // ---- input ------------------------------------------------------------
 
     /// Command names being typed, when the composer holds only `/word`.
-    pub fn popup(&self) -> Option<Vec<(&'static CommandSpec, Match)>> {
+    pub fn popup(&self) -> Option<Vec<(PopupItem, Match)>> {
         let text = self.composer.text();
         let word = text.strip_prefix('/')?;
         if word.starts_with('/') || word.contains(char::is_whitespace) {
             return None;
         }
-        let items = commands::suggestions(word);
+        let items = commands::suggestions(word, &self.skills);
         (!items.is_empty()).then_some(items)
     }
 
@@ -659,7 +696,19 @@ impl AppState {
             KeyCode::Enter => {
                 if let Some(items) = &popup {
                     let idx = self.popup_selected.min(items.len() - 1);
-                    let name = items[idx].0.name;
+                    let item = &items[idx].0;
+                    let typed_in_full = self.composer.text().trim() == format!("/{}", item.name);
+                    if !item.builtin && !typed_in_full {
+                        // A skill takes a message: complete it and wait.
+                        let completed = format!("/{} ", item.name);
+                        self.composer.set_text(&completed);
+                        self.popup_selected = 0;
+                        return Vec::new();
+                    }
+                    if !item.builtin {
+                        return self.submit(); // the whole name is typed: activate it
+                    }
+                    let name = item.name.as_str();
                     self.composer.take();
                     self.popup_selected = 0;
                     return self.run_command(match name {
@@ -669,6 +718,7 @@ impl AppState {
                         "thinking" => Command::Thinking { arg: String::new() },
                         "clear" => Command::Clear,
                         "tools" => Command::Tools,
+                        "skills" => Command::Skills,
                         "login" => Command::Login,
                         "logout" => Command::Logout,
                         "help" => Command::Help,
@@ -847,6 +897,11 @@ impl AppState {
                 };
                 vec![Effect::RequestTools]
             }
+            Command::Skills => {
+                self.overlay = Overlay::Skills { scroll: 0 };
+                Vec::new()
+            }
+            Command::Skill { name, args } => self.activate_skill(name, args),
             Command::Login => {
                 self.overlay = Overlay::Login(LoginModal::new());
                 Vec::new()
@@ -862,6 +917,24 @@ impl AppState {
             }
             Command::Quit => self.quit(),
         }
+    }
+
+    fn activate_skill(&mut self, name: String, args: String) -> Vec<Effect> {
+        if self.busy {
+            self.set_hint("A turn is in progress. Esc cancels it.");
+            return Vec::new();
+        }
+        if !self.skills.iter().any(|s| s.name == name) {
+            self.push_notice(format!("Unknown skill {name}. Try /skills."), true);
+            return Vec::new();
+        }
+        // The instructions go to the model only; the user sees this one line.
+        self.push_notice(skill_notice(&name), false);
+        if !args.is_empty() {
+            self.push_user(args.clone());
+            self.busy = true;
+        }
+        vec![Effect::ActivateSkill { name, input: args }]
     }
 
     fn answer_approval(&mut self, allow: bool) {
@@ -886,7 +959,9 @@ impl AppState {
                 }
                 Vec::new()
             }
-            Overlay::Help { scroll } | Overlay::Tools { scroll, .. } => {
+            Overlay::Help { scroll }
+            | Overlay::Skills { scroll }
+            | Overlay::Tools { scroll, .. } => {
                 match key.code {
                     KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
                         self.overlay = Overlay::None;
@@ -999,6 +1074,7 @@ mod tests {
             }],
             auth_provider: "anthropic".into(),
             thinking: Default::default(),
+            skills: Vec::new(),
         })
     }
 
@@ -1219,6 +1295,7 @@ mod tests {
             }],
             auth_provider: "anthropic".into(),
             thinking: Default::default(),
+            skills: Vec::new(),
         });
         let kinds: Vec<&str> = s
             .entries
@@ -1255,6 +1332,7 @@ mod tests {
             }],
             auth_provider: "anthropic".into(),
             thinking: Default::default(),
+            skills: Vec::new(),
         });
         assert_eq!(s.entries.len(), 2);
         match &s.entries[0].kind {
@@ -1323,9 +1401,14 @@ mod tests {
         let mut s = state();
         assert!(s.popup().is_none());
         type_str(&mut s, "/");
-        assert_eq!(s.popup().unwrap().len(), 8);
+        assert_eq!(s.popup().unwrap().len(), 9);
         type_str(&mut s, "mo");
-        let names: Vec<_> = s.popup().unwrap().iter().map(|(c, _)| c.name).collect();
+        let names: Vec<_> = s
+            .popup()
+            .unwrap()
+            .into_iter()
+            .map(|(c, _)| c.name)
+            .collect();
         assert_eq!(names, ["model"]);
         type_str(&mut s, "zz");
         assert!(s.popup().is_none(), "no match, no popup");
@@ -1456,6 +1539,7 @@ mod tests {
             auth,
             auth_provider: "anthropic".into(),
             thinking: Default::default(),
+            skills: Vec::new(),
         })
     }
 
@@ -1819,5 +1903,124 @@ mod tests {
             model("claude-sonnet", "S"),
         ]));
         assert_eq!(picker(&s).selected_model().unwrap().id, "claude-sonnet");
+    }
+
+    #[test]
+    fn project_context_notice_names_what_was_loaded() {
+        let n = |instructions, skills| {
+            project_context_notice(ProjectContextInfo {
+                instructions,
+                skills,
+            })
+        };
+        assert_eq!(n(true, 0), "Loaded project instructions (AGENTS.md)");
+        assert_eq!(
+            n(true, 3),
+            "Loaded project instructions (AGENTS.md) and 3 skills"
+        );
+        assert_eq!(
+            n(true, 1),
+            "Loaded project instructions (AGENTS.md) and 1 skill"
+        );
+        assert_eq!(n(false, 2), "Loaded 2 skills");
+    }
+
+    fn skilled() -> AppState {
+        let mut s = state();
+        s.skills = vec![SkillSummary {
+            name: "pdf".into(),
+            description: "Work with PDFs".into(),
+            path: "/s/pdf/SKILL.md".into(),
+        }];
+        s
+    }
+
+    #[test]
+    fn skill_command_shows_one_notice_and_sends_the_message_to_the_backend() {
+        let mut s = skilled();
+        type_str(&mut s, "/skill:pdf merge a and b");
+        let effects = s.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            effects,
+            [Effect::ActivateSkill {
+                name: "pdf".into(),
+                input: "merge a and b".into()
+            }]
+        );
+        assert!(s.busy);
+        let kinds: Vec<_> = s.entries.iter().map(|e| &e.kind).collect();
+        assert!(
+            matches!(kinds[0], Kind::Notice { text, error: false } if text == "Activated skill pdf")
+        );
+        assert!(matches!(kinds[1], Kind::User(t) if t == "merge a and b"));
+    }
+
+    #[test]
+    fn a_bare_skill_command_activates_without_starting_a_turn() {
+        let mut s = skilled();
+        type_str(&mut s, "/skill:pdf");
+        let effects = s.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            effects,
+            [Effect::ActivateSkill {
+                name: "pdf".into(),
+                input: String::new()
+            }]
+        );
+        assert!(!s.busy);
+    }
+
+    #[test]
+    fn unknown_skills_are_an_error_and_send_nothing() {
+        let mut s = skilled();
+        type_str(&mut s, "/skill:nope hi");
+        assert!(s.handle_key(key(KeyCode::Enter)).is_empty());
+        assert!(matches!(
+            &s.entries[0].kind,
+            Kind::Notice { error: true, .. }
+        ));
+    }
+
+    #[test]
+    fn skills_command_opens_the_list_and_history_shows_activations_as_notices() {
+        let mut s = skilled();
+        type_str(&mut s, "/skills");
+        assert!(s.handle_key(key(KeyCode::Enter)).is_empty());
+        assert!(matches!(s.overlay, Overlay::Skills { .. }));
+
+        let mut s = state();
+        s.load_history(&[
+            Message::activated_skill("pdf", "secret instructions"),
+            Message::user("hello"),
+        ]);
+        match &s.entries[0].kind {
+            Kind::Notice { text, .. } => assert_eq!(text, "Activated skill pdf"),
+            _ => panic!("expected a notice"),
+        }
+        assert_eq!(s.entries.len(), 2);
+    }
+
+    #[test]
+    fn popup_offers_skill_names_and_completes_instead_of_running_them() {
+        let mut s = skilled();
+        type_str(&mut s, "/skill:p");
+        let names: Vec<_> = s
+            .popup()
+            .unwrap()
+            .into_iter()
+            .map(|(i, _)| i.name)
+            .collect();
+        assert_eq!(names, ["skill:pdf"]);
+
+        // Enter completes (a message usually follows) and sends nothing.
+        assert!(s.handle_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(s.composer.text(), "/skill:pdf ");
+        assert!(s.popup().is_none());
+        assert!(s.entries.is_empty());
+
+        let mut s = skilled();
+        type_str(&mut s, "/skill:");
+        s.handle_key(key(KeyCode::Tab));
+        assert_eq!(s.composer.text(), "/skill:pdf ");
     }
 }

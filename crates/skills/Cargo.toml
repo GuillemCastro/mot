@@ -1,8 +1,11 @@
 [package]
 name = "mot-skills"
-description = "SKILL.md loader, skill index and use_skill tool for mot"
+description = "SKILL.md discovery and skill index for mot"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

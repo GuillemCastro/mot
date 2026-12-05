@@ -12,7 +12,7 @@ Goals: sub-millisecond startup, minimal time-to-first-token, clean module bounda
 | `crates/tools-coding` | `mot-tools-coding` | `read`, `edit`, `write`, `bash`, `grep`, `glob` |
 | `crates/tools-web` | `mot-tools-web` | `web_search`, `web_fetch`: thin tools that delegate to the first configured `Provider` with native web support (no third-party search APIs, no HTML scraping) |
 | `crates/tools-mcp` | `mot-tools-mcp` | MCP client (stdio, then HTTP/SSE); tools named `mcp__<server>__<tool>` |
-| `crates/skills` | `mot-skills` | `SKILL.md` loader, skill index, `use_skill` tool, `SkillProfile` |
+| `crates/skills` | `mot-skills` | `SKILL.md` frontmatter loader and skill index (the model opens skills with `read`) |
 | `crates/tui` | `mot-tui` | `ratatui` + `crossterm` UI, driven only by `AgentEvent`s |
 | `crates/cli` | `mot` (bin `mot`) | Config (`~/.config/mot/config.toml`), `--prompt`, `--resume`, `--profile`, `login`/`logout`/`auth status`, TUI startup |
 

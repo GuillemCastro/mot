@@ -1,5 +1,6 @@
 //! Slash commands: parsing and the autocomplete list.
 
+use crate::SkillSummary;
 use crate::fuzzy::{Match, filter};
 
 pub struct CommandSpec {
@@ -7,7 +8,7 @@ pub struct CommandSpec {
     pub description: &'static str,
 }
 
-pub const COMMANDS: [CommandSpec; 8] = [
+pub const COMMANDS: [CommandSpec; 9] = [
     CommandSpec {
         name: "model",
         description: "Switch the active model",
@@ -23,6 +24,10 @@ pub const COMMANDS: [CommandSpec; 8] = [
     CommandSpec {
         name: "tools",
         description: "List the registered tools",
+    },
+    CommandSpec {
+        name: "skills",
+        description: "List skills (activate one with /skill:<name> [message])",
     },
     CommandSpec {
         name: "login",
@@ -54,6 +59,13 @@ pub enum Command {
     },
     Clear,
     Tools,
+    Skills,
+    /// `/skill:<name> [message]`: load the skill for the model, then send
+    /// `args` (if any) as the user's message.
+    Skill {
+        name: String,
+        args: String,
+    },
     Login,
     Logout,
     Help,
@@ -92,6 +104,11 @@ pub fn parse(line: &str) -> Input {
         }),
         "clear" => Input::Command(Command::Clear),
         "tools" => Input::Command(Command::Tools),
+        "skills" => Input::Command(Command::Skills),
+        other if other.starts_with("skill:") => Input::Command(Command::Skill {
+            name: other["skill:".len()..].to_string(),
+            args: args.to_string(),
+        }),
         "login" => Input::Command(Command::Login),
         "logout" => Input::Command(Command::Logout),
         "help" | "?" => Input::Command(Command::Help),
@@ -100,11 +117,35 @@ pub fn parse(line: &str) -> Input {
     }
 }
 
-/// Commands matching what is typed after the `/`, best first.
-pub fn suggestions(query: &str) -> Vec<(&'static CommandSpec, Match)> {
-    filter(query, &COMMANDS, |c| c.name.to_string())
+/// One row of the slash popup: a built-in command or a `skill:<name>` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopupItem {
+    /// What follows the `/`: `model`, `skill:pdf`, ...
+    pub name: String,
+    pub description: String,
+    /// Built-in commands run on Enter; skills are completed so a message can follow.
+    pub builtin: bool,
+}
+
+/// Commands and `skill:<name>` entries matching what is typed after the `/`,
+/// best first.
+pub fn suggestions(query: &str, skills: &[SkillSummary]) -> Vec<(PopupItem, Match)> {
+    let items: Vec<PopupItem> = COMMANDS
+        .iter()
+        .map(|c| PopupItem {
+            name: c.name.to_string(),
+            description: c.description.to_string(),
+            builtin: true,
+        })
+        .chain(skills.iter().map(|s| PopupItem {
+            name: format!("skill:{}", s.name),
+            description: s.description.lines().next().unwrap_or("").to_string(),
+            builtin: false,
+        }))
+        .collect();
+    filter(query, &items, |i| i.name.clone())
         .into_iter()
-        .map(|(i, m)| (&COMMANDS[i], m))
+        .map(|(i, m)| (items[i].clone(), m))
         .collect()
 }
 
@@ -176,11 +217,16 @@ mod tests {
 
     #[test]
     fn suggestions_fuzzy_filter_and_rank() {
-        let names = |q: &str| -> Vec<&str> { suggestions(q).iter().map(|(c, _)| c.name).collect() };
+        let names = |q: &str| -> Vec<String> {
+            suggestions(q, &[])
+                .into_iter()
+                .map(|(c, _)| c.name)
+                .collect()
+        };
         assert_eq!(
             names(""),
             [
-                "model", "thinking", "clear", "tools", "login", "logout", "help", "quit"
+                "model", "thinking", "clear", "tools", "skills", "login", "logout", "help", "quit"
             ]
         );
         assert_eq!(names("mo"), ["model"]);
@@ -190,9 +236,29 @@ mod tests {
         assert_eq!(names("logo"), ["logout"]);
         // "t" prefixes thinking and tools; it also occurs inside logout and quit, but ranks lower.
         let t = names("t");
-        assert!(t[..2].contains(&"thinking") && t[..2].contains(&"tools"));
+        let has = |range: &[String], n: &str| range.iter().any(|x| x == n);
+        assert!(has(&t[..2], "thinking") && has(&t[..2], "tools"));
         assert_eq!(t.len(), 4);
-        assert!(t.contains(&"quit") && t.contains(&"logout"));
+        assert!(has(&t, "quit") && has(&t, "logout"));
         assert!(names("zzz").is_empty());
+    }
+
+    #[test]
+    fn skill_commands_carry_the_name_and_the_message() {
+        assert_eq!(parse("/skills"), Input::Command(Command::Skills));
+        assert_eq!(
+            parse("/skill:pdf"),
+            Input::Command(Command::Skill {
+                name: "pdf".into(),
+                args: "".into()
+            })
+        );
+        assert_eq!(
+            parse("/skill:pdf  merge a and b\nplease"),
+            Input::Command(Command::Skill {
+                name: "pdf".into(),
+                args: "merge a and b\nplease".into()
+            })
+        );
     }
 }

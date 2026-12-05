@@ -42,8 +42,21 @@ pub struct Message {
     pub content: Vec<ContentBlock>,
 }
 
+const PROJECT_CONTEXT_TAG: &str = "<project-context";
 const PROJECT_CONTEXT_OPEN: &str = "<project-context>";
 const PROJECT_CONTEXT_CLOSE: &str = "</project-context>";
+const SKILL_OPEN: &str = "<activated-skill name=\"";
+const SKILL_CLOSE: &str = "</activated-skill>";
+
+/// What a project-context message carries, for front ends to summarise
+/// without parsing its body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectContextInfo {
+    /// `AGENTS.md` instructions are included.
+    pub instructions: bool,
+    /// Number of skills in the index.
+    pub skills: usize,
+}
 
 impl Message {
     pub fn new(role: Role, content: Vec<ContentBlock>) -> Self {
@@ -82,13 +95,67 @@ impl Message {
         ))
     }
 
+    /// Like [`Message::project_context`], recording what the body holds so
+    /// [`Message::project_context_info`] can report it.
+    pub fn project_context_with(body: &str, info: ProjectContextInfo) -> Self {
+        Self::user(format!(
+            "{PROJECT_CONTEXT_TAG} instructions=\"{}\" skills=\"{}\">\n{body}\n{PROJECT_CONTEXT_CLOSE}",
+            info.instructions, info.skills
+        ))
+    }
+
+    /// User message carrying an activated skill's instructions (`/skill:<name>`).
+    /// Front ends hide its body and show only that the skill was activated.
+    pub fn activated_skill(name: &str, body: &str) -> Self {
+        let name = name.replace('"', "'");
+        Self::user(format!("{SKILL_OPEN}{name}\">\n{body}\n{SKILL_CLOSE}"))
+    }
+
+    /// Name of the skill when this is a message built by [`Message::activated_skill`].
+    pub fn activated_skill_name(&self) -> Option<&str> {
+        if self.role != Role::User {
+            return None;
+        }
+        let Some(ContentBlock::Text { text }) = self.content.first() else {
+            return None;
+        };
+        text.strip_prefix(SKILL_OPEN)?.split_once("\">")?.0.into()
+    }
+
     /// Whether this is a message built by [`Message::project_context`].
     pub fn is_project_context(&self) -> bool {
-        self.role == Role::User
-            && matches!(
-                self.content.first(),
-                Some(ContentBlock::Text { text }) if text.starts_with(PROJECT_CONTEXT_OPEN)
-            )
+        self.project_context_info().is_some()
+    }
+
+    /// The contents of a project-context message, `None` for any other message.
+    /// A plain [`Message::project_context`] (including older saved sessions)
+    /// counts as instructions with no skills.
+    pub fn project_context_info(&self) -> Option<ProjectContextInfo> {
+        if self.role != Role::User {
+            return None;
+        }
+        let Some(ContentBlock::Text { text }) = self.content.first() else {
+            return None;
+        };
+        let rest = text.strip_prefix(PROJECT_CONTEXT_TAG)?;
+        let (attrs, _) = rest.split_once('>')?;
+        if attrs.is_empty() {
+            return Some(ProjectContextInfo {
+                instructions: true,
+                skills: 0,
+            });
+        }
+        if !attrs.starts_with(' ') {
+            return None; // e.g. `<project-contextual>`
+        }
+        let attr = |key: &str| {
+            let (_, v) = attrs.split_once(&format!("{key}=\""))?;
+            Some(v.split_once('"')?.0)
+        };
+        Some(ProjectContextInfo {
+            instructions: attr("instructions") != Some("false"),
+            skills: attr("skills").and_then(|v| v.parse().ok()).unwrap_or(0),
+        })
     }
 }
 
@@ -133,5 +200,36 @@ mod tests {
         let mut assistant = m.clone();
         assistant.role = Role::Assistant;
         assert!(!assistant.is_project_context());
+    }
+
+    #[test]
+    fn project_context_info_round_trips_and_defaults_for_plain_messages() {
+        let info = ProjectContextInfo {
+            instructions: false,
+            skills: 3,
+        };
+        let m = Message::project_context_with("body", info);
+        assert!(m.is_project_context());
+        assert_eq!(m.project_context_info(), Some(info));
+        assert_eq!(
+            Message::project_context("x").project_context_info(),
+            Some(ProjectContextInfo {
+                instructions: true,
+                skills: 0
+            })
+        );
+        assert_eq!(
+            Message::user("<project-contextual>").project_context_info(),
+            None
+        );
+    }
+
+    #[test]
+    fn activated_skill_messages_are_recognised_by_name() {
+        let m = Message::activated_skill("pdf", "do things");
+        assert_eq!(m.activated_skill_name(), Some("pdf"));
+        assert!(!m.is_project_context());
+        assert_eq!(Message::user("hi").activated_skill_name(), None);
+        assert_eq!(Message::project_context("x").activated_skill_name(), None);
     }
 }

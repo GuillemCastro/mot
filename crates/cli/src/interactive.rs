@@ -11,7 +11,8 @@ use mot_core::{
     AgentConfig, AgentEvent, AgentLoop, CancellationToken, Message, Provider, SessionStore,
     SessionWriter, ThinkingLevel, ToolRegistry,
 };
-use mot_tui::{TuiConfig, UiCommand};
+use mot_skills::Skill;
+use mot_tui::{SkillSummary, TuiConfig, UiCommand};
 
 use crate::auth_service::AuthService;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -25,6 +26,8 @@ pub struct Options {
     pub system: Option<String>,
     /// Project instructions seeding every new session, right after the system prompt.
     pub context: Option<Message>,
+    /// Skills `/skill:<name>` can activate.
+    pub skills: Vec<Skill>,
     pub registry: ToolRegistry,
     pub store: SessionStore,
     /// Session to continue instead of starting a new one.
@@ -79,11 +82,21 @@ pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> 
         history: history.clone(),
         auth: auth_entries,
         auth_provider: ACTIVE_PROVIDER.to_string(),
+        skills: opts
+            .skills
+            .iter()
+            .map(|s| SkillSummary {
+                name: s.name.clone(),
+                description: s.description.clone(),
+                path: s.path.clone(),
+            })
+            .collect(),
     };
     let backend = Backend {
         provider,
         auth: opts.auth,
         registry: Arc::new(RwLock::new(opts.registry)),
+        skills: opts.skills,
         store: opts.store,
         saved,
         writer,
@@ -112,6 +125,7 @@ struct Backend {
     provider: Arc<dyn Provider>,
     auth: Option<Arc<AuthService>>,
     registry: Arc<RwLock<ToolRegistry>>,
+    skills: Vec<Skill>,
     store: SessionStore,
     writer: SessionWriter,
     /// Messages in the session file.
@@ -173,15 +187,31 @@ impl Backend {
                 if run.is_some() {
                     return; // the UI does not send this mid-run
                 }
-                if self.saved == 0 {
-                    // Only the seed is in `history`: write it ahead of the first message.
-                    let seed = self.history.clone();
-                    self.save(&seed);
-                }
-                let message = Message::user(text);
-                self.save(std::slice::from_ref(&message));
-                self.history.push(message);
+                self.append(vec![Message::user(text)]);
                 *run = Some(self.start_run());
+            }
+            UiCommand::ActivateSkill { name, input } => {
+                if run.is_some() {
+                    return; // the UI does not send this mid-run
+                }
+                match self.skill_message(&name).await {
+                    Ok(skill) => {
+                        let start = !input.trim().is_empty();
+                        let mut new = vec![skill];
+                        if start {
+                            new.push(Message::user(input));
+                        }
+                        self.append(new);
+                        if start {
+                            *run = Some(self.start_run());
+                        }
+                    }
+                    Err(e) => {
+                        self.error(e);
+                        // The UI waits for a run only when it sent a message.
+                        let _ = self.events.send(AgentEvent::RunFinished);
+                    }
+                }
             }
             UiCommand::Cancel => self.cancel.cancel(),
             UiCommand::SetModel(model) => self.model = model,
@@ -317,6 +347,37 @@ impl Backend {
         }
     }
 
+    /// Add messages to the conversation and the session file.
+    fn append(&mut self, messages: Vec<Message>) {
+        if self.saved == 0 {
+            // Only the seed is in `history`: write it ahead of the first message.
+            let seed = self.history.clone();
+            self.save(&seed);
+        }
+        self.save(&messages);
+        self.history.extend(messages);
+    }
+
+    /// The hidden message that hands a skill's instructions to the model.
+    async fn skill_message(&self, name: &str) -> Result<Message, String> {
+        let skill = self
+            .skills
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| format!("unknown skill {name}"))?;
+        let text = tokio::fs::read_to_string(&skill.path)
+            .await
+            .map_err(|e| format!("cannot read {}: {e}", skill.path.display()))?;
+        let dir = skill.path.parent().unwrap_or(&skill.path);
+        let body = format!(
+            "The user activated the skill \"{name}\". Follow its instructions. \
+             Relative paths in it resolve against {}.\n\n{}",
+            dir.display(),
+            mot_skills::body(&text).trim_end()
+        );
+        Ok(Message::activated_skill(name, &body))
+    }
+
     fn error(&self, message: String) {
         let _ = self.events.send(AgentEvent::Error(message));
     }
@@ -429,6 +490,16 @@ mod tests {
         auth: Option<Arc<AuthService>>,
         context: Option<Message>,
     ) -> Harness {
+        harness_full(provider, resume_messages, auth, context, Vec::new())
+    }
+
+    fn harness_full(
+        provider: Arc<dyn Provider>,
+        resume_messages: Option<&[Message]>,
+        auth: Option<Arc<AuthService>>,
+        context: Option<Message>,
+        skills: Vec<Skill>,
+    ) -> Harness {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path().join("sessions"));
         let mut writer = store.create(dir.path()).unwrap();
@@ -450,6 +521,7 @@ mod tests {
             provider,
             auth,
             registry: Arc::new(RwLock::new(ToolRegistry::new())),
+            skills,
             store: SessionStore::new(dir.path().join("sessions")),
             saved,
             writer,
@@ -548,6 +620,94 @@ mod tests {
         // Second request carries user, assistant, user.
         let texts: Vec<String> = seen[1].1.iter().map(|m| m.text_content()).collect();
         assert_eq!(texts, ["first", "one", "second"]);
+    }
+
+    fn skill_on_disk(dir: &std::path::Path) -> Skill {
+        let path = dir.join("pdf/SKILL.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "---\nname: pdf\ndescription: d\n---\n# PDF steps\nuse pdftk\n",
+        )
+        .unwrap();
+        Skill {
+            name: "pdf".into(),
+            description: "d".into(),
+            path,
+        }
+    }
+
+    #[tokio::test]
+    async fn activating_a_skill_with_a_message_sends_both_and_persists_them() {
+        let skills_dir = tempfile::tempdir().unwrap();
+        let provider = Fake::new(&["done"]);
+        let mut h = harness_full(
+            provider.clone(),
+            None,
+            None,
+            None,
+            vec![skill_on_disk(skills_dir.path())],
+        );
+        h.send(UiCommand::ActivateSkill {
+            name: "pdf".into(),
+            input: "merge them".into(),
+        });
+        h.until_finished().await;
+        let id = h.session_id.clone();
+        let (_, store, _dir) = h.finish().await;
+
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen[0].1.len(), 2);
+        assert_eq!(seen[0].1[0].activated_skill_name(), Some("pdf"));
+        let text = seen[0].1[0].text_content();
+        assert!(
+            text.contains("use pdftk") && !text.contains("description: d"),
+            "{text}"
+        );
+        assert_eq!(seen[0].1[1].text_content(), "merge them");
+        let saved = store.load(&id).unwrap().messages;
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved[0].activated_skill_name(), Some("pdf"));
+    }
+
+    #[tokio::test]
+    async fn activating_a_skill_alone_runs_nothing_until_the_next_message() {
+        let skills_dir = tempfile::tempdir().unwrap();
+        let provider = Fake::new(&["ok"]);
+        let mut h = harness_full(
+            provider.clone(),
+            None,
+            None,
+            None,
+            vec![skill_on_disk(skills_dir.path())],
+        );
+        h.send(UiCommand::ActivateSkill {
+            name: "pdf".into(),
+            input: String::new(),
+        });
+        h.send(UiCommand::Submit("go".into()));
+        h.until_finished().await;
+        h.finish().await;
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "no turn for the bare activation");
+        assert_eq!(seen[0].1.len(), 2);
+        assert_eq!(seen[0].1[0].activated_skill_name(), Some("pdf"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_skill_reports_an_error_and_finishes() {
+        let mut h = harness(Fake::new(&[]), None);
+        h.send(UiCommand::ActivateSkill {
+            name: "nope".into(),
+            input: "x".into(),
+        });
+        let events = h.until_finished().await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Error(m) if m.contains("unknown skill")))
+        );
+        h.finish().await;
     }
 
     #[tokio::test]

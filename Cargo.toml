@@ -24,6 +24,7 @@ mot-core = { path = "crates/core" }
 mot-providers = { path = "crates/providers", default-features = false }
 mot-tools-coding = { path = "crates/tools-coding" }
 mot-tools-web = { path = "crates/tools-web" }
+mot-skills = { path = "crates/skills" }
 mot-tui = { path = "crates/tui" }
 
 # Shared external crates

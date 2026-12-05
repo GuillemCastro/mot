@@ -6,7 +6,9 @@ use anyhow::{Result, bail};
 use mot_core::{Provider, ToolRegistry};
 use mot_providers::CredentialStore;
 use mot_providers::anthropic::{AnthropicProvider, Credentials};
-use mot_tools_coding::register_coding_tools;
+use std::path::PathBuf;
+
+use mot_tools_coding::{CodingConfig, register_coding_tools_with};
 use mot_tools_web::{WebProvider, register_web_tools};
 
 use crate::config::WebConfig;
@@ -15,9 +17,16 @@ pub fn build_registry(
     active: Arc<dyn Provider>,
     session_model: &str,
     web: &WebConfig,
+    read_roots: Vec<PathBuf>,
 ) -> Result<ToolRegistry> {
     let mut registry = ToolRegistry::new();
-    register_coding_tools(&mut registry);
+    register_coding_tools_with(
+        &mut registry,
+        CodingConfig {
+            read_roots,
+            ..CodingConfig::default()
+        },
+    );
     let providers = web_providers(active, session_model, web, &|k| std::env::var(k).ok())?;
     register_web_tools(&mut registry, providers);
     Ok(registry)
@@ -174,7 +183,7 @@ mod tests {
 
     #[test]
     fn the_registry_has_coding_and_web_tools() {
-        let registry = build_registry(active(), "m", &WebConfig::default()).unwrap();
+        let registry = build_registry(active(), "m", &WebConfig::default(), Vec::new()).unwrap();
         let names: Vec<String> = registry.specs().into_iter().map(|s| s.name).collect();
         assert_eq!(
             names,

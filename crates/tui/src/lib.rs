@@ -43,6 +43,18 @@ pub struct TuiConfig {
     /// Id of the provider serving this session (e.g. `anthropic`); its entry
     /// in `auth` drives the status-bar badge.
     pub auth_provider: String,
+    /// Skills found at startup, listed by `/skills` and activated by
+    /// `/skill:<name>`.
+    pub skills: Vec<SkillSummary>,
+}
+
+/// A skill as the UI knows it: enough to list and to validate `/skill:<name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillSummary {
+    pub name: String,
+    pub description: String,
+    /// Path to the `SKILL.md` file.
+    pub path: PathBuf,
 }
 
 /// Requests from the UI to the backend that owns the agent loop.
@@ -50,6 +62,10 @@ pub struct TuiConfig {
 pub enum UiCommand {
     /// Start a turn with this user message.
     Submit(String),
+    /// Load a skill's instructions into the conversation, hidden from the
+    /// user. A non-empty `input` is then sent as the user's message and starts
+    /// a turn; otherwise nothing runs and the skill applies to the next message.
+    ActivateSkill { name: String, input: String },
     /// Cancel the turn in flight, if any.
     Cancel,
     /// Use this model for subsequent turns.

@@ -24,6 +24,7 @@ mod bash;
 #[cfg(test)]
 mod tests;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,6 +45,9 @@ pub struct CodingConfig {
     /// Let file tools reach outside the working directory (absolute paths,
     /// `..`, symlinks). Off by default. `bash` is not confined either way.
     pub allow_outside_cwd: bool,
+    /// Extra directories `read` (only) may reach outside the working
+    /// directory, e.g. skill directories.
+    pub read_roots: Vec<PathBuf>,
     /// Default `bash` timeout.
     pub bash_timeout: Duration,
     /// Bytes of `bash` output kept (first half and last half).
@@ -54,6 +58,7 @@ impl Default for CodingConfig {
     fn default() -> Self {
         Self {
             allow_outside_cwd: false,
+            read_roots: Vec::new(),
             bash_timeout: Duration::from_secs(30),
             bash_max_output: 30_000,
         }

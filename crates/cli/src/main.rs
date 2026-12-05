@@ -188,8 +188,9 @@ fn headless_mode(
     let web = std::mem::take(&mut config.web);
     let (model, max_turns, thinking) = resolve(model, max_turns, thinking, config)?;
     let provider = Arc::new(AnthropicProvider::from_env());
-    let registry = tools::build_registry(provider.clone(), &model, &web)?;
     let cwd = std::env::current_dir().context("cannot determine working directory")?;
+    let project = agents_md::load_project(&cwd);
+    let registry = tools::build_registry(provider.clone(), &model, &web, project.read_roots)?;
     let status = runtime()?.block_on(async {
         let cancel = CancellationToken::new();
         spawn_ctrl_c_handler(cancel.clone());
@@ -201,7 +202,7 @@ fn headless_mode(
                 max_turns,
                 thinking,
                 system: Some(system_prompt(&cwd)),
-                context: agents_md::project_message(&cwd),
+                context: project.message,
                 registry,
             },
             cancel,
@@ -230,12 +231,13 @@ fn interactive_mode(
     let web = std::mem::take(&mut config.web);
     let (model, max_turns, thinking) = resolve(model, max_turns, thinking, config)?;
     let provider = Arc::new(AnthropicProvider::from_env());
-    let registry = tools::build_registry(provider.clone(), &model, &web)?;
+    let cwd = std::env::current_dir().context("cannot determine working directory")?;
+    let project = agents_md::load_project(&cwd);
+    let registry = tools::build_registry(provider.clone(), &model, &web, project.read_roots)?;
     let auth = Arc::new(AuthService::new(
         Arc::new(AuthFlow::new(CredentialStore::os())),
         provider.clone(),
     ));
-    let cwd = std::env::current_dir().context("cannot determine working directory")?;
     let store = SessionStore::default_location().context("cannot locate the session directory")?;
 
     // Two workers keep rendering responsive while the backend parses streams.
@@ -251,7 +253,8 @@ fn interactive_mode(
             max_turns,
             thinking,
             system: Some(system_prompt(&cwd)),
-            context: agents_md::project_message(&cwd),
+            context: project.message,
+            skills: project.skills,
             registry,
             store,
             resume,

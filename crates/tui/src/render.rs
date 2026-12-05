@@ -292,6 +292,13 @@ fn draw_popup(f: &mut Frame, state: &AppState, room: Rect) {
     let selected = state.popup_selected.min(items.len() - 1);
     let first = selected.saturating_sub(shown - 1);
     let hl = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let name_width = items
+        .iter()
+        .map(|(i, _)| i.name.len())
+        .max()
+        .unwrap_or(0)
+        .max(9)
+        + 1;
     let lines: Vec<Line<'static>> = items
         .iter()
         .enumerate()
@@ -300,15 +307,15 @@ fn draw_popup(f: &mut Frame, state: &AppState, room: Rect) {
         .map(|(i, (cmd, m))| {
             let mut spans = vec![Span::raw(" /")];
             spans.extend(highlight(
-                cmd.name,
+                &cmd.name,
                 &m.indices,
                 0,
                 Style::new().add_modifier(Modifier::BOLD),
                 hl,
             ));
-            let pad = 10usize.saturating_sub(cmd.name.len());
+            let pad = name_width.saturating_sub(cmd.name.len());
             spans.push(Span::raw(" ".repeat(pad)));
-            spans.push(Span::styled(cmd.description, dim()));
+            spans.push(Span::styled(cmd.description.clone(), dim()));
             let line = Line::from(spans);
             if i == selected {
                 line.style(Style::new().bg(SELECTED_BG))
@@ -355,6 +362,33 @@ fn tools_lines(specs: &Option<Vec<mot_core::ToolSpec>>) -> Vec<Line<'static>> {
     }
 }
 
+fn skills_lines(skills: &[crate::SkillSummary]) -> Vec<Line<'static>> {
+    if skills.is_empty() {
+        return vec![Line::from(Span::styled(
+            "No skills found. Skills live in .agents/skills/<name>/SKILL.md.",
+            dim(),
+        ))];
+    }
+    let width = skills
+        .iter()
+        .map(|s| s.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    skills
+        .iter()
+        .map(|s| {
+            Line::from(vec![
+                Span::styled(
+                    format!("{:<width$}", s.name),
+                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(truncate(&s.description, 90)),
+            ])
+        })
+        .collect()
+}
+
 fn help_lines(state: &AppState) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let head = |s: &str| {
@@ -378,6 +412,7 @@ fn help_lines(state: &AppState) -> Vec<Line<'static>> {
         ("Up / Down", "input history (on first / last line)"),
         ("Esc", "cancel the running turn"),
         ("Tab", "complete a slash command"),
+        ("/skill:<name> [text]", "activate a skill, then send text"),
         ("//text", "send a message that starts with /"),
     ]
     .into_iter()
@@ -404,6 +439,7 @@ fn want_overlay(state: &AppState, width: u16) -> u16 {
         Overlay::None => 0,
         Overlay::Models(_) => 18,
         Overlay::Tools { specs, .. } => boxed(tools_lines(specs).len()),
+        Overlay::Skills { .. } => boxed(skills_lines(&state.skills).len()),
         Overlay::Help { .. } => boxed(help_lines(state).len()),
         Overlay::Approval(_) => 8,
         Overlay::Login(m) => boxed(login_body(m, modal_inner(width)).lines.len()),
@@ -427,6 +463,11 @@ fn draw_overlay(f: &mut Frame, state: &mut AppState, room: Rect, cursor: &mut Op
         Overlay::Tools { specs, scroll } => {
             let lines = tools_lines(specs);
             let rows = draw_scroll_box(f, room, " Tools ", lines, scroll, " Esc close ");
+            state.view.overlay_rows = rows;
+        }
+        Overlay::Skills { scroll } => {
+            let lines = skills_lines(&state.skills);
+            let rows = draw_scroll_box(f, room, " Skills ", lines, scroll, " Esc close ");
             state.view.overlay_rows = rows;
         }
         Overlay::Help { scroll } => {
@@ -889,6 +930,7 @@ mod tests {
             }],
             auth_provider: "anthropic".into(),
             thinking: Default::default(),
+            skills: Vec::new(),
         })
     }
 
@@ -1086,6 +1128,7 @@ mod tests {
             )],
             auth_provider: "anthropic".into(),
             thinking: Default::default(),
+            skills: Vec::new(),
         });
         let out = screen(&mut s, 80, 20);
         let version = format!("mot v{}", env!("CARGO_PKG_VERSION"));
@@ -1110,6 +1153,7 @@ mod tests {
             auth,
             auth_provider: "anthropic".into(),
             thinking: Default::default(),
+            skills: Vec::new(),
         })
     }
 
@@ -1352,7 +1396,7 @@ mod tests {
         settle(&mut s);
         s.composer.insert_str("/");
         let out = live(&mut s, 70, 30);
-        let items = crate::commands::suggestions("").len().min(POPUP_ITEMS);
+        let items = crate::commands::suggestions("", &[]).len().min(POPUP_ITEMS);
         assert_eq!(out.len(), 1 + items + 2 + 3 + 1, "{out:#?}");
         assert!(out[0].is_empty() && out[1].starts_with('╭') && out[2].contains('/'));
         assert!(out[items + 3].starts_with('╭'), "composer below the popup");

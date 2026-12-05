@@ -63,7 +63,9 @@ impl Tool for ReadTool {
     async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {
         let input: Input = crate::parse_input(input)?;
         let ws = Workspace::new(&ctx.cwd, self.config.allow_outside_cwd).await?;
-        let path = ws.resolve(&input.path).await?;
+        let path = ws
+            .resolve_for_read(&input.path, &self.config.read_roots)
+            .await?;
         let shown = ws.display(&path);
 
         let offset = input.offset.unwrap_or(1).max(1);
