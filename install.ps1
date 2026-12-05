@@ -1,6 +1,6 @@
 # mot installer for Windows (PowerShell 5.1+).
 #
-# Downloads the pre-built release archive from GitHub, verifies it against the
+# Downloads the pre-built release binary from GitHub, verifies it against the
 # SHA-256 checksum published next to it, and installs mot.exe into ~\.local\bin.
 #
 # Environment:
@@ -102,35 +102,30 @@ Confirm-Install
 
 $target = Get-Target
 $Version = Resolve-Version $Version
-$name = "mot-$Version-$target"
-$archive = "$name.zip"
+$asset = "mot-$Version-$target.exe"
 $base = "$GitHub/releases/download/$Version"
 
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("mot-install-" + [System.Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
-    Write-Host "Downloading $archive ($Version)..."
-    $archivePath = Join-Path $tmp $archive
-    $sumPath = "$archivePath.sha256"
+    Write-Host "Downloading $asset ($Version)..."
+    $assetPath = Join-Path $tmp $asset
+    $sumPath = "$assetPath.sha256"
     try {
-        Invoke-WebRequest -UseBasicParsing -Uri "$base/$archive" -OutFile $archivePath
-    } catch { Fail "download failed: $base/$archive" }
+        Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $assetPath
+    } catch { Fail "download failed: $base/$asset" }
     try {
-        Invoke-WebRequest -UseBasicParsing -Uri "$base/$archive.sha256" -OutFile $sumPath
-    } catch { Fail "could not download checksum: $base/$archive.sha256" }
+        Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset.sha256" -OutFile $sumPath
+    } catch { Fail "could not download checksum: $base/$asset.sha256" }
 
     $expected = ((Get-Content -LiteralPath $sumPath -TotalCount 1) -split '\s+')[0].ToLowerInvariant()
     if ($expected -notmatch '^[0-9a-f]{64}$') { Fail 'malformed checksum file' }
 
-    $actual = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actual = (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actual -ne $expected) {
-        Fail "checksum mismatch for $archive`n  expected: $expected`n  actual:   $actual"
+        Fail "checksum mismatch for $asset`n  expected: $expected`n  actual:   $actual"
     }
     Write-Host "Checksum OK (sha256 $actual)"
-
-    Expand-Archive -LiteralPath $archivePath -DestinationPath $tmp -Force
-    $exe = Join-Path $tmp "$name\mot.exe"
-    if (-not (Test-Path -LiteralPath $exe)) { Fail "mot.exe not found in $archive" }
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     $dest = Join-Path $InstallDir 'mot.exe'
@@ -140,7 +135,7 @@ try {
         Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
         Move-Item -LiteralPath $dest -Destination $old -Force
     }
-    Move-Item -LiteralPath $exe -Destination $dest -Force
+    Move-Item -LiteralPath $assetPath -Destination $dest -Force
     Remove-Item -LiteralPath "$dest.old" -Force -ErrorAction SilentlyContinue
 
     Write-Host "Installed mot $Version to $dest"

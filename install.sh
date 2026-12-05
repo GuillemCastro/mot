@@ -1,7 +1,7 @@
 #!/bin/sh
 # mot installer for Linux and macOS.
 #
-# Downloads the pre-built release archive from GitHub, verifies it against the
+# Downloads the pre-built release binary from GitHub, verifies it against the
 # SHA-256 checksum published next to it, and installs `mot` into ~/.local/bin.
 #
 # Environment:
@@ -139,7 +139,6 @@ sha256_of() {
 
 main() {
   need curl
-  need tar
   need uname
   need mktemp
 
@@ -147,38 +146,35 @@ main() {
   detect_target
   resolve_version
 
-  name="mot-${VERSION}-${TARGET}"
-  archive="${name}.tar.gz"
+  asset="mot-${VERSION}-${TARGET}"
   base="${GITHUB}/releases/download/${VERSION}"
 
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT INT TERM HUP
 
-  printf 'Downloading %s (%s)...\n' "$archive" "$VERSION" >&2
-  curl -fSL --progress-bar --proto '=https' --tlsv1.2 -o "${tmp}/${archive}" "${base}/${archive}" \
-    || die "download failed: ${base}/${archive}"
-  curl -fsSL --proto '=https' --tlsv1.2 -o "${tmp}/${archive}.sha256" "${base}/${archive}.sha256" \
-    || die "could not download checksum: ${base}/${archive}.sha256"
+  printf 'Downloading %s...\n' "$asset" >&2
+  curl -fSL --progress-bar --proto '=https' --tlsv1.2 -o "${tmp}/${asset}" "${base}/${asset}" \
+    || die "download failed: ${base}/${asset}"
+  curl -fsSL --proto '=https' --tlsv1.2 -o "${tmp}/${asset}.sha256" "${base}/${asset}.sha256" \
+    || die "could not download checksum: ${base}/${asset}.sha256"
 
-  expected=$(cut -d ' ' -f 1 "${tmp}/${archive}.sha256" | head -n 1 | tr 'A-F' 'a-f')
+  expected=$(cut -d ' ' -f 1 "${tmp}/${asset}.sha256" | head -n 1 | tr 'A-F' 'a-f')
   case "$expected" in
     *[!0-9a-f]* | '') die "malformed checksum file" ;;
   esac
   [ "${#expected}" -eq 64 ] || die "malformed checksum file"
 
-  actual=$(sha256_of "${tmp}/${archive}" | tr 'A-F' 'a-f')
+  actual=$(sha256_of "${tmp}/${asset}" | tr 'A-F' 'a-f')
   if [ "$actual" != "$expected" ]; then
-    die "checksum mismatch for ${archive}
+    die "checksum mismatch for ${asset}
   expected: ${expected}
   actual:   ${actual}"
   fi
   printf 'Checksum OK (sha256 %s)\n' "$actual" >&2
 
-  tar -xzf "${tmp}/${archive}" -C "$tmp" "${name}/mot" || die "could not extract ${archive}"
-
   mkdir -p "$INSTALL_DIR"
   # Stage next to the destination, then rename: atomic, and safe if mot is running.
-  cp "${tmp}/${name}/mot" "${INSTALL_DIR}/.mot.new.$$"
+  cp "${tmp}/${asset}" "${INSTALL_DIR}/.mot.new.$$"
   chmod 755 "${INSTALL_DIR}/.mot.new.$$"
   mv -f "${INSTALL_DIR}/.mot.new.$$" "${INSTALL_DIR}/mot"
 

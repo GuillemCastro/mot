@@ -44,17 +44,17 @@ irm https://raw.githubusercontent.com/GuillemCastro/mot/main/install.ps1 | iex
 
 ### Option 2: download the binary (recommended)
 
-Download the archive for your platform from the [releases page](https://github.com/GuillemCastro/mot/releases), along with its `.sha256` file, and verify the checksum before extracting.
+Download the binary for your platform from the [releases page](https://github.com/GuillemCastro/mot/releases), along with its `.sha256` file, and verify the checksum before running it.
 
 ```bash
 # Linux / macOS (use `shasum -a 256 -c` if `sha256sum` is missing)
-sha256sum -c mot-v0.1.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c mot-v0.1.0-x86_64-unknown-linux-gnu.sha256
 ```
 
 ```powershell
 # Windows (PowerShell): the two hashes must match
-(Get-FileHash mot-v0.1.0-x86_64-pc-windows-msvc.zip).Hash
-Get-Content mot-v0.1.0-x86_64-pc-windows-msvc.zip.sha256
+(Get-FileHash mot-v0.1.0-x86_64-pc-windows-msvc.exe).Hash
+Get-Content mot-v0.1.0-x86_64-pc-windows-msvc.exe.sha256
 ```
 
 Then put the `mot` binary somewhere on your `PATH`.
