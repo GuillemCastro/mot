@@ -7,6 +7,20 @@ name: Release
 #  * push of a vX.Y.Z tag (e.g. from a local `cargo release`): build and publish.
 # A tag pushed with GITHUB_TOKEN does not trigger workflows, so the dispatch
 # path never runs twice.
+#
+# Release binaries are signed (minisign / Ed25519) so `mot update` can verify
+# them. One-time setup (make the key pair with `rsign generate -W`):
+#  * repository variable MOT_UPDATE_PUBLIC_KEY: the base64 line of the public
+#    key file. It is built into the binaries, and used to check each signature
+#    right after signing, so a mismatched pair fails the release;
+#  * environment `release` (Settings > Environments), holding the secret
+#    MOT_SIGNING_KEY: the contents of the secret key file. Add required
+#    reviewers and limit deployments to `v*` tags. Only the `sign` job uses
+#    this environment, so only it can read the key.
+#
+# Every action is pinned to a commit SHA (the comment names the release); bump
+# them deliberately. dtolnay/rust-toolchain selects the toolchain by branch
+# name, so with a SHA the toolchain is passed explicitly.
 on:
   workflow_dispatch:
     inputs:
@@ -34,13 +48,15 @@ jobs:
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
         if: github.event_name == 'workflow_dispatch'
         with:
           tool: cargo-release,git-cliff
@@ -86,20 +102,27 @@ jobs:
           - { target: aarch64-apple-darwin, os: macos-latest }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: refs/tags/${{ needs.prepare.outputs.tag }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
 
       - name: Build
-        run: cargo build --release --locked -p mot --target ${{ matrix.target }}
+        shell: bash
+        env:
+          MOT_UPDATE_PUBLIC_KEY: ${{ vars.MOT_UPDATE_PUBLIC_KEY }}
+        run: |
+          [ -n "${MOT_UPDATE_PUBLIC_KEY}" ] \
+            || { echo "::error::repository variable MOT_UPDATE_PUBLIC_KEY is not set"; exit 1; }
+          cargo build --release --locked -p mot --target ${{ matrix.target }}
 
       - name: Package
         shell: bash
@@ -120,7 +143,7 @@ jobs:
           fi
           echo "ASSET=${asset}" >> "$GITHUB_ENV"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.target }}
           path: |
@@ -128,23 +151,65 @@ jobs:
             dist/${{ env.ASSET }}.sha256
           if-no-files-found: error
 
+  # The only job that can read the signing key. It runs no repository code and
+  # no third-party action beyond artifact transfer, so little can interfere.
+  sign:
+    name: Sign binaries
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      # Built before the key is available, so no build script can see it.
+      - name: Install rsign2
+        run: cargo install rsign2 --locked --version 0.6.7
+
+      - name: Sign
+        env:
+          MOT_SIGNING_KEY: ${{ secrets.MOT_SIGNING_KEY }}
+          MOT_UPDATE_PUBLIC_KEY: ${{ vars.MOT_UPDATE_PUBLIC_KEY }}
+        run: |
+          [ -n "${MOT_SIGNING_KEY}" ] \
+            || { echo "::error::secret MOT_SIGNING_KEY is not set in the release environment"; exit 1; }
+          key="${RUNNER_TEMP}/mot-signing.key"
+          (umask 077; printf '%s\n' "${MOT_SIGNING_KEY}" > "${key}")
+          # The signed comment is the asset name: it ties a signature to one
+          # version and platform, so `mot update` rejects a replayed signature.
+          for file in artifacts/mot-v*; do
+            case "${file}" in *.sha256) continue ;; esac
+            rsign sign -W -s "${key}" -x "${file}.minisig" -t "$(basename "${file}")" "${file}"
+            rsign verify -q -P "${MOT_UPDATE_PUBLIC_KEY}" -x "${file}.minisig" "${file}"
+          done
+          rm -f "${key}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signatures
+          path: artifacts/*.minisig
+          if-no-files-found: error
+
   release:
     name: Publish GitHub release
-    needs: [prepare, build]
+    needs: [prepare, build, sign]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: refs/tags/${{ needs.prepare.outputs.tag }}
           fetch-depth: 0
 
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
         with:
           tool: git-cliff
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: artifacts
           merge-multiple: true
