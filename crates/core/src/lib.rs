@@ -7,6 +7,7 @@ pub mod agent;
 pub mod event;
 pub mod message;
 pub mod provider;
+pub mod prune;
 pub mod registry;
 pub mod session;
 pub mod tool;
@@ -18,6 +19,7 @@ pub use provider::{
     ChatRequest, ChunkStream, ModelInfo, Provider, ProviderError, StopReason, StreamChunk,
     ThinkingLevel, Usage,
 };
+pub use prune::PrunePolicy;
 pub use registry::ToolRegistry;
 pub use session::{Session, SessionError, SessionHeader, SessionStore, SessionWriter};
 pub use tokio_util::sync::CancellationToken;

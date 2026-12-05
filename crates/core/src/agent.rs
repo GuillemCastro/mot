@@ -15,6 +15,7 @@ use crate::provider::{
     ChatRequest, ChunkStream, Provider, ProviderError, StopReason, StreamChunk, ThinkingLevel,
     Usage,
 };
+use crate::prune::{PrunePolicy, prune_stale_results};
 use crate::registry::ToolRegistry;
 use crate::tool::ToolContext;
 
@@ -28,6 +29,8 @@ pub struct AgentConfig {
     pub max_turns: u32,
     /// Working directory handed to tools.
     pub cwd: PathBuf,
+    /// When old tool results are elided from the history sent to the model.
+    pub prune: PrunePolicy,
 }
 
 impl AgentConfig {
@@ -39,6 +42,7 @@ impl AgentConfig {
             thinking: ThinkingLevel::Off,
             max_turns: 50,
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            prune: PrunePolicy::default(),
         }
     }
 }
@@ -132,6 +136,9 @@ impl AgentLoop {
             }
             turns += 1;
             self.emit(AgentEvent::TurnStarted { turn: turns });
+
+            // Old tool results the model no longer needs only cost tokens.
+            prune_stale_results(history, &self.config.prune);
 
             // Re-read each turn so tools registered mid-run become visible.
             let specs = self.registry.read().await.specs();
@@ -964,5 +971,48 @@ mod tests {
         // Receiver gone => denied rather than hanging.
         drop(rx);
         assert!(!ctx.request_approval("anything").await);
+    }
+
+    #[tokio::test]
+    async fn stale_tool_results_are_elided_from_later_requests() {
+        let input = json!({"text": "x".repeat(1000)}).to_string();
+        let call = |n: u32| {
+            let mut chunks = tool_use(0, &format!("c{n}"), "echo", &[&input]);
+            chunks.push(StreamChunk::StopReason(StopReason::ToolUse));
+            chunks
+        };
+        let provider = Scripted::new(vec![call(1), call(2), call(3), vec![text("done")]]);
+        let mut h = harness(provider.clone(), 10);
+        h.agent.config.prune = PrunePolicy {
+            protect_bytes: 1500,
+            min_savings_bytes: 1000,
+        };
+        let mut history = vec![Message::user("go")];
+
+        h.agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let sizes = |request: &[Message]| -> Vec<usize> {
+            request
+                .iter()
+                .filter(|m| m.role == Role::Tool)
+                .map(|m| results(m)[0].1.len())
+                .collect()
+        };
+        let seen = provider.seen.lock().unwrap();
+        // Two results fit the protection window: nothing elided yet.
+        assert_eq!(sizes(&seen[2]), [1000, 1000]);
+        // With a third, the oldest one is stale and goes; the others stay.
+        let last = sizes(&seen[3]);
+        assert_eq!(last.len(), 3);
+        assert!(last[0] < 512, "{last:?}");
+        assert_eq!(last[1..], [1000, 1000]);
+
+        // The history keeps the elided form and the pairing id.
+        let (id, output, _) = results(&history[2])[0];
+        assert_eq!(id, "c1");
+        assert!(output.starts_with("[output elided"), "{output}");
     }
 }
