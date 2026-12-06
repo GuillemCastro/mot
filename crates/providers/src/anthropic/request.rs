@@ -12,11 +12,22 @@ use super::tool_names;
 pub(super) const CLAUDE_CODE_IDENTITY: &str =
     "You are Claude Code, Anthropic's official CLI for Claude.";
 
+/// Opts the request into automatic prompt caching: the API puts a cache
+/// breakpoint on the last cacheable block and moves it forward as the
+/// conversation grows, so each turn reads the previous turn's prefix from the
+/// cache (about a tenth of the input price) instead of paying for it again.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum CacheControl {
+    Ephemeral,
+}
+
 #[derive(Serialize)]
 struct Body<'a> {
     model: &'a str,
     max_tokens: u32,
     stream: bool,
+    cache_control: CacheControl,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     system: Vec<TextBlock<'a>>,
     messages: Vec<WireMessage<'a>>,
@@ -307,6 +318,7 @@ pub(super) fn build_body(
         model: request.model,
         max_tokens,
         stream: true,
+        cache_control: CacheControl::Ephemeral,
         system,
         messages,
         tools,
@@ -359,6 +371,7 @@ mod tests {
                 "model": "claude-test",
                 "max_tokens": 1000,
                 "stream": true,
+                "cache_control": {"type": "ephemeral"},
                 "messages": [{"role":"user","content":[{"type":"text","text":"hi"}]}]
             })
         );
