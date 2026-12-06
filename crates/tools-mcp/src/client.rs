@@ -1,4 +1,5 @@
-//! JSON-RPC 2.0 over a child process's stdio (newline-delimited messages).
+//! JSON-RPC 2.0 client. The wire is an [`Outbound`]: a child process's stdio
+//! (newline-delimited messages) or an HTTP transport (see `http.rs`).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -7,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use mot_core::ImageData;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,7 +18,7 @@ use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-const PROTOCOL_VERSION: &str = "2025-06-18";
+pub(crate) const PROTOCOL_VERSION: &str = "2025-06-18";
 const STDERR_LINES: usize = 20;
 /// Image types models accept.
 const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -35,16 +37,93 @@ pub enum McpError {
     Cancelled,
     #[error("protocol error: {0}")]
     Protocol(String),
+    /// The server answered `401`; `challenge` is its `WWW-Authenticate` header.
+    #[error("unauthorized (HTTP 401)")]
+    Unauthorized { challenge: Option<String> },
+    #[error("HTTP {status}: {message}")]
+    Http { status: u16, message: String },
+    #[error("connection failed: {0}")]
+    Connect(String),
 }
 
 type Reply = Result<Value, McpError>;
-type Writer = Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>;
 
 #[derive(Default)]
-struct Pending {
+pub(crate) struct Pending {
     map: HashMap<u64, oneshot::Sender<Reply>>,
     /// Set when the server's output ended.
     closed: bool,
+}
+
+impl Pending {
+    pub(crate) fn contains(&self, id: u64) -> bool {
+        self.map.contains_key(&id)
+    }
+}
+
+/// Answer the request `id` with `error`, unless it was answered already.
+pub(crate) fn fail(pending: &StdMutex<Pending>, id: u64, error: McpError) {
+    if let Some(tx) = lock(pending).map.remove(&id) {
+        let _ = tx.send(Err(error));
+    }
+}
+
+/// The connection is gone: answer every waiting request with `error()`.
+pub(crate) fn close(pending: &StdMutex<Pending>, error: impl Fn() -> McpError) {
+    let waiting: Vec<_> = {
+        let mut p = lock(pending);
+        p.closed = true;
+        p.map.drain().collect()
+    };
+    for (_, tx) in waiting {
+        let _ = tx.send(Err(error()));
+    }
+}
+
+/// The sending half of a connection.
+#[async_trait]
+pub(crate) trait Outbound: Send + Sync {
+    /// Deliver one message to the server. Replies reach the client through
+    /// [`handle_incoming`], possibly before this returns.
+    async fn send(&self, message: &Value) -> Result<(), McpError>;
+
+    /// The protocol version the server picked in its `initialize` result.
+    fn negotiated(&self, _version: &str) {}
+}
+
+/// Route a message from the server: responses go to their waiting request;
+/// a request from the server yields the reply to send back.
+pub(crate) fn handle_incoming(msg: &Value, pending: &StdMutex<Pending>) -> Option<Value> {
+    let id = msg.get("id").cloned();
+    let method = msg.get("method").and_then(Value::as_str);
+    match (id, method) {
+        (Some(id), Some(method)) => {
+            // A request from the server; we support nothing but ping.
+            Some(if method == "ping" {
+                json!({"jsonrpc": "2.0", "id": id, "result": {}})
+            } else {
+                json!({"jsonrpc": "2.0", "id": id,
+                       "error": {"code": -32601, "message": "method not found"}})
+            })
+        }
+        (Some(id), None) => {
+            let tx = id.as_u64().and_then(|id| lock(pending).map.remove(&id))?;
+            let reply = match msg.get("error") {
+                Some(e) => Err(McpError::Rpc {
+                    code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
+                    message: e
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error")
+                        .to_string(),
+                }),
+                None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+            };
+            let _ = tx.send(reply);
+            None
+        }
+        _ => None, // notifications are ignored
+    }
 }
 
 /// How to launch a server.
@@ -75,7 +154,7 @@ pub struct CallOutput {
 }
 
 pub struct Client {
-    writer: Writer,
+    out: Arc<dyn Outbound>,
     pending: Arc<StdMutex<Pending>>,
     next_id: AtomicU64,
     stderr: Arc<StdMutex<VecDeque<String>>>,
@@ -92,7 +171,7 @@ impl Drop for Client {
     }
 }
 
-fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -145,17 +224,20 @@ impl Client {
         read: impl AsyncRead + Send + Unpin + 'static,
         write: impl AsyncWrite + Send + Unpin + 'static,
     ) -> Self {
-        let writer: Writer = Arc::new(Mutex::new(Box::new(write)));
         let pending = Arc::new(StdMutex::new(Pending::default()));
         let stderr = Arc::new(StdMutex::new(VecDeque::new()));
+        let out = Arc::new(PipeOut {
+            writer: Mutex::new(Box::new(write)),
+            stderr: stderr.clone(),
+        });
         let reader = tokio::spawn(read_loop(
             read,
-            writer.clone(),
+            out.clone(),
             pending.clone(),
             stderr.clone(),
         ));
         Self {
-            writer,
+            out,
             pending,
             next_id: AtomicU64::new(1),
             stderr,
@@ -164,14 +246,26 @@ impl Client {
         }
     }
 
-    async fn send(&self, message: &Value) -> Result<(), McpError> {
-        write_message(&self.writer, message)
-            .await
-            .map_err(|_| McpError::Closed(stderr_note(&self.stderr)))
+    /// A client over a transport that delivers server messages into `pending`
+    /// itself (HTTP); `tasks` are aborted with the client.
+    pub(crate) fn from_outbound(
+        out: Arc<dyn Outbound>,
+        pending: Arc<StdMutex<Pending>>,
+        tasks: Vec<JoinHandle<()>>,
+    ) -> Self {
+        Self {
+            out,
+            pending,
+            next_id: AtomicU64::new(1),
+            stderr: Arc::default(),
+            tasks,
+            _child: None,
+        }
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), McpError> {
-        self.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
+        self.out
+            .send(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
             .await
     }
 
@@ -191,13 +285,12 @@ impl Client {
             }
             p.map.insert(id, tx);
         }
-        let sent = self
-            .send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
-            .await;
-        if let Err(e) = sent {
-            lock(&self.pending).map.remove(&id);
-            return Err(e);
-        }
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let work = async {
+            self.out.send(&message).await?;
+            rx.await
+                .unwrap_or_else(|_| Err(McpError::Closed(stderr_note(&self.stderr))))
+        };
         let cancelled = async {
             match cancel {
                 Some(c) => c.cancelled().await,
@@ -205,7 +298,12 @@ impl Client {
             }
         };
         let outcome = tokio::select! {
-            r = rx => Some(r.unwrap_or_else(|_| Err(McpError::Closed(stderr_note(&self.stderr))))),
+            r = work => {
+                if r.is_err() {
+                    lock(&self.pending).map.remove(&id);
+                }
+                Some(r)
+            }
             _ = tokio::time::sleep(timeout) => None,
             _ = cancelled => {
                 lock(&self.pending).map.remove(&id);
@@ -242,11 +340,12 @@ impl Client {
                 None,
             )
             .await?;
-        if result.get("protocolVersion").is_none() {
+        let Some(version) = result.get("protocolVersion").and_then(Value::as_str) else {
             return Err(McpError::Protocol(
                 "initialize result has no protocolVersion".into(),
             ));
-        }
+        };
+        self.out.negotiated(version);
         self.notify("notifications/initialized", json!({})).await
     }
 
@@ -369,17 +468,31 @@ fn stderr_note(stderr: &StdMutex<VecDeque<String>>) -> String {
     }
 }
 
-async fn write_message(writer: &Writer, message: &Value) -> std::io::Result<()> {
-    let mut line = message.to_string();
-    line.push('\n');
-    let mut w = writer.lock().await;
-    w.write_all(line.as_bytes()).await?;
-    w.flush().await
+/// A child process's (or test pipe's) stdin.
+struct PipeOut {
+    writer: Mutex<Box<dyn AsyncWrite + Send + Unpin>>,
+    stderr: Arc<StdMutex<VecDeque<String>>>,
+}
+
+#[async_trait]
+impl Outbound for PipeOut {
+    async fn send(&self, message: &Value) -> Result<(), McpError> {
+        let mut line = message.to_string();
+        line.push('\n');
+        let mut w = self.writer.lock().await;
+        let written = async {
+            w.write_all(line.as_bytes()).await?;
+            w.flush().await
+        };
+        written
+            .await
+            .map_err(|_| McpError::Closed(stderr_note(&self.stderr)))
+    }
 }
 
 async fn read_loop(
     read: impl AsyncRead + Unpin,
-    writer: Writer,
+    out: Arc<PipeOut>,
     pending: Arc<StdMutex<Pending>>,
     stderr: Arc<StdMutex<VecDeque<String>>>,
 ) {
@@ -388,50 +501,13 @@ async fn read_loop(
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             continue; // not JSON-RPC (stray output); ignore
         };
-        let id = msg.get("id").cloned();
-        let method = msg.get("method").and_then(Value::as_str);
-        match (id, method) {
-            (Some(id), Some(method)) => {
-                // A request from the server; we support nothing but ping.
-                let reply = if method == "ping" {
-                    json!({"jsonrpc": "2.0", "id": id, "result": {}})
-                } else {
-                    json!({"jsonrpc": "2.0", "id": id,
-                           "error": {"code": -32601, "message": "method not found"}})
-                };
-                let _ = write_message(&writer, &reply).await;
-            }
-            (Some(id), None) => {
-                let Some(id) = id.as_u64() else { continue };
-                let Some(tx) = lock(&pending).map.remove(&id) else {
-                    continue;
-                };
-                let reply = match msg.get("error") {
-                    Some(e) => Err(McpError::Rpc {
-                        code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
-                        message: e
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown error")
-                            .to_string(),
-                    }),
-                    None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
-                };
-                let _ = tx.send(reply);
-            }
-            _ => {} // notifications are ignored
+        if let Some(reply) = handle_incoming(&msg, &pending) {
+            let _ = out.send(&reply).await;
         }
     }
     // Give the stderr task a moment to deliver the last lines.
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let waiting: Vec<_> = {
-        let mut p = lock(&pending);
-        p.closed = true;
-        p.map.drain().collect()
-    };
-    for (_, tx) in waiting {
-        let _ = tx.send(Err(McpError::Closed(stderr_note(&stderr))));
-    }
+    close(&pending, || McpError::Closed(stderr_note(&stderr)));
 }
 
 #[cfg(test)]

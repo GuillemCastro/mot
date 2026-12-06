@@ -90,11 +90,28 @@ enum Command {
         #[command(subcommand)]
         command: AuthCommand,
     },
+    /// Manage MCP servers
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
+    },
     /// Download and install the latest release over this binary
     Update {
         /// Only report whether a newer release exists
         #[arg(long)]
         check: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpCommand {
+    /// List the configured MCP servers and whether they connect
+    List,
+    /// Sign in to a remote MCP server (OAuth) in the browser
+    Login {
+        /// Server name from mcp.toml
+        #[arg(value_parser = NonEmptyStringValueParser::new())]
+        server: String,
     },
 }
 
@@ -169,6 +186,26 @@ fn real_main() -> Result<ExitCode> {
             )?;
             Ok(ExitCode::SUCCESS)
         }
+        (
+            Some(Command::Mcp {
+                command: McpCommand::List,
+            }),
+            _,
+        ) => {
+            let mcp = mcp::load()?;
+            runtime()?.block_on(mcp::list(&mcp, &mut std::io::stdout()))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        (
+            Some(Command::Mcp {
+                command: McpCommand::Login { server },
+            }),
+            _,
+        ) => {
+            let mcp = mcp::load()?;
+            runtime()?.block_on(mcp::login(&mcp, &server))?;
+            Ok(ExitCode::SUCCESS)
+        }
         (Some(Command::Update { check }), _) => {
             runtime()?.block_on(update::run(check, &mut std::io::stdout()))?;
             Ok(ExitCode::SUCCESS)
@@ -206,7 +243,10 @@ fn headless_mode(
                         eprintln!("mcp: {} failed to start: {e}", s.name)
                     }
                     mot_tools_mcp::ServerStatus::NeedsAuth => {
-                        eprintln!("mcp: {} needs authentication (use /mcp in the TUI)", s.name)
+                        eprintln!(
+                            "mcp: {} needs authentication (use /mcp in the TUI, or `mot mcp login {}` for OAuth servers)",
+                            s.name, s.name
+                        )
                     }
                     _ => {}
                 }

@@ -1870,9 +1870,15 @@ name = "mot-tools-mcp"
 version = "0.1.2"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
+ "eventsource-stream",
+ "futures-util",
  "mot-core",
+ "rand 0.9.5",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

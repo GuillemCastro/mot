@@ -129,8 +129,10 @@ pub enum McpStatus {
     Disabled,
     Connecting,
     Connected,
-    /// Needs a (new) secret.
+    /// Needs a (new) secret or a browser sign-in.
     NeedsAuth,
+    /// Waiting for the user to sign in at this URL.
+    Authorizing(String),
     Failed(String),
 }
 
@@ -144,6 +146,8 @@ pub struct McpEntry {
     /// Name of the secret's environment variable; `Some` when the server
     /// can be re-authenticated.
     pub auth_env: Option<String>,
+    /// The server signs in with OAuth in the browser (`McpAction::Authorize`).
+    pub oauth: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +155,10 @@ pub enum McpAction {
     Enable,
     Disable,
     Reconnect,
+    /// Start the browser sign-in; replies once its URL is known.
+    Authorize,
+    /// Finish the sign-in with the URL the browser was redirected to.
+    SubmitRedirect(Secret),
     /// Store this secret and reconnect.
     Authenticate(Secret),
 }
