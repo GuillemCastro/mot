@@ -2,17 +2,25 @@ name: Release
 
 # Two entry points:
 #  * workflow_dispatch: pick patch/minor/major; cargo-release bumps the version,
-#    regenerates CHANGELOG.md (git-cliff),
-#    commits, tags vX.Y.Z and pushes, then this same run builds and publishes.
-#  * push of a vX.Y.Z tag (e.g. from a local `cargo release`): build and publish.
-# A tag pushed with GITHUB_TOKEN does not trigger workflows, so the dispatch
-# path never runs twice.
+#    regenerates CHANGELOG.md (git-cliff), commits, tags vX.Y.Z and pushes, all
+#    as the GitHub App below. That tag push starts this workflow again through
+#    the second entry point, which builds and publishes. The dispatch run itself
+#    stops after the bump.
+#  * push of a vX.Y.Z tag (by the dispatch run, or a local `cargo release`):
+#    build and publish.
+# A tag pushed with GITHUB_TOKEN would not trigger workflows, which is why the
+# push is made with a GitHub App token instead.
 #
 # Release binaries are signed (minisign / Ed25519) so `mot update` can verify
 # them. One-time setup (make the key pair with `rsign generate -W`):
 #  * repository variable MOT_UPDATE_PUBLIC_KEY: the base64 line of the public
 #    key file. It is built into the binaries, and used to check each signature
 #    right after signing, so a mismatched pair fails the release;
+#  * GitHub App that pushes the release commit and tag (it must be installed on
+#    this repository with Contents: read & write, and be allowed to bypass any
+#    branch protection on the default branch): repository variable MOT_APP_CLIENT_ID
+#    holds its Client ID and repository secret MOT_APP_PRIVATE_KEY the contents of
+#    its private key (.pem);
 #  * environment `release` (Settings > Environments), holding the secret
 #    MOT_SIGNING_KEY: the contents of the secret key file. Add required
 #    reviewers and limit deployments to `v*` tags. Only the `sign` job uses
@@ -44,13 +52,22 @@ jobs:
     name: Prepare
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          client-id: ${{ vars.MOT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MOT_APP_PRIVATE_KEY }}
+          permission-contents: write
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || github.token }}
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -91,6 +108,8 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     needs: prepare
+    # A dispatch run only bumps and tags; the tag push it makes builds.
+    if: github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
