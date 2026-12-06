@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 pub type WebProvider = (Arc<dyn Provider>, String);
 
 /// Longest tool result returned to the model, in characters.
-const MAX_OUTPUT_CHARS: usize = 100_000;
+const MAX_OUTPUT_CHARS: usize = 30_000;
 
 /// Register `web_search` and/or `web_fetch`, each only if at least one of
 /// `providers` supports it, so the model is never offered a tool that cannot

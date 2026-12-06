@@ -143,3 +143,27 @@ async fn bad_arguments_and_escaping_paths_are_rejected() {
     let msg = err_text(glob(&dir, json!({"pattern": "*", "path": "missing"})).await);
     assert!(msg.contains("does not exist"), "{msg}");
 }
+
+#[tokio::test]
+async fn size_limit_cuts_the_listing_and_counts_the_rest() {
+    let names: Vec<String> = (0..250)
+        .map(|i| format!("{i:03}{}.txt", "n".repeat(200)))
+        .collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "")).collect();
+    let dir = tree(&files);
+    let out = glob(&dir, json!({"pattern": "*.txt", "sort": "name"}))
+        .await
+        .unwrap();
+
+    assert!(out.len() < 34 * 1024, "{} bytes", out.len());
+    let all = lines(&out);
+    let shown = all.len() - 1;
+    let hidden: usize = all[shown]
+        .trim_start_matches('[')
+        .split(' ')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("unexpected note {:?}", all[shown]));
+    assert!(shown < 200, "{shown}");
+    assert_eq!(shown + hidden, 250);
+}

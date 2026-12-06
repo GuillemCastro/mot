@@ -219,7 +219,7 @@ async fn background_children_holding_the_pipe_do_not_block_return() {
 }
 
 #[tokio::test]
-async fn oversized_output_keeps_head_and_tail_with_a_notice() {
+async fn oversized_output_keeps_the_tail_with_a_notice() {
     let dir = tempfile::tempdir().unwrap();
     let (ctx, _rx) = ctx(dir.path());
     let tool = tool_with(CodingConfig {
@@ -230,18 +230,62 @@ async fn oversized_output_keeps_head_and_tail_with_a_notice() {
         .await
         .unwrap();
 
-    assert!(out.starts_with("1\n2\n3\n"), "{out}");
+    let mut lines = out.lines();
+    let notice = lines.next().unwrap();
+    // Total seq output is 108,894 bytes.
+    assert!(
+        notice.starts_with("[output truncated: showing the last "),
+        "{notice}"
+    );
+    assert!(notice.ends_with(" of 108894 bytes]"), "{notice}");
+    // No spill dir configured: nothing to point at.
+    assert!(!notice.contains("full output"), "{notice}");
+    // The kept part starts on a whole line and ends with the command's end.
+    assert!(lines.next().unwrap().parse::<u32>().is_ok(), "{out}");
     assert!(out.trim_end().ends_with("19999\n20000"), "{out}");
-    assert!(out.contains("bytes of output truncated"), "{out}");
     assert!(out.len() < 400, "{} bytes", out.len());
-    // Total seq output is 108,894 bytes; the notice reports what was dropped.
-    let dropped: usize = out
-        .split("[... ")
-        .nth(1)
-        .and_then(|s| s.split(' ').next())
-        .and_then(|n| n.parse().ok())
+}
+
+#[tokio::test]
+async fn oversized_output_is_saved_in_full_to_the_spill_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let spill_dir = dir.path().join("spill");
+    let (ctx, _rx) = ctx(dir.path());
+    let tool = tool_with(CodingConfig {
+        bash_max_output: 200,
+        bash_spill_dir: Some(spill_dir.clone()),
+        ..CodingConfig::default()
+    });
+    let out = run(&tool, &ctx, json!({"command": "seq 1 20000"}))
+        .await
         .unwrap();
-    assert!(dropped > 108_000, "{dropped}");
+
+    let notice = out.lines().next().unwrap();
+    let path = notice
+        .split("full output: ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no spill path in {notice}"))
+        .trim_end_matches(']');
+    assert!(Path::new(path).starts_with(&spill_dir), "{path}");
+    let saved = std::fs::read_to_string(path).unwrap();
+    let expected: String = (1..=20000).map(|i| format!("{i}\n")).collect();
+    assert_eq!(saved, expected);
+}
+
+#[tokio::test]
+async fn output_under_the_cap_creates_no_spill_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let spill_dir = dir.path().join("spill");
+    let (ctx, _rx) = ctx(dir.path());
+    let tool = tool_with(CodingConfig {
+        bash_spill_dir: Some(spill_dir.clone()),
+        ..CodingConfig::default()
+    });
+    let out = run(&tool, &ctx, json!({"command": "seq 1 10"}))
+        .await
+        .unwrap();
+    assert_eq!(out.lines().count(), 10);
+    assert!(!spill_dir.exists());
 }
 
 #[tokio::test]

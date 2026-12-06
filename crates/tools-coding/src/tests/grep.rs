@@ -222,3 +222,36 @@ async fn cancelled_search_reports_cancellation() {
     let r = run(&GrepTool::new(cfg()), &ctx, json!({"pattern": "x"})).await;
     assert!(matches!(r, Err(mot_core::ToolError::Cancelled)), "{r:?}");
 }
+
+#[tokio::test]
+async fn size_limit_cuts_the_listing_and_counts_what_was_found() {
+    let many: String = (0..200)
+        .map(|_| format!("hit {}\n", "y".repeat(400)))
+        .collect();
+    let dir = tree(&[("a.txt", &many)]);
+    let out = grep(&dir, json!({"pattern": "hit"})).await.unwrap();
+
+    assert!(out.len() < 34 * 1024, "{} bytes", out.len());
+    let note = out.lines().last().unwrap();
+    assert!(note.starts_with("[size limit: showing "), "{note}");
+    // Default max_results (100) was also hit, hence the `+`.
+    assert!(note.contains("of 100+ matches"), "{note}");
+}
+
+#[tokio::test]
+async fn read_roots_can_be_searched() {
+    let work = tree(&[("a.txt", "a\n")]);
+    let spill = tree(&[("bash-1.log", "line one\nneedle here\n")]);
+    let (ctx, _rx) = ctx(work.path());
+    let tool = GrepTool::new(std::sync::Arc::new(crate::CodingConfig {
+        read_roots: vec![spill.path().to_path_buf()],
+        ..crate::CodingConfig::default()
+    }));
+    let target = spill.path().join("bash-1.log");
+    let input = json!({"pattern": "needle", "path": target.to_str().unwrap()});
+
+    let out = run(&tool, &ctx, input.clone()).await.unwrap();
+    assert!(out.contains("needle here"), "{out}");
+    // Without the read root the path is outside the workspace.
+    assert!(run(&GrepTool::new(cfg()), &ctx, input).await.is_err());
+}

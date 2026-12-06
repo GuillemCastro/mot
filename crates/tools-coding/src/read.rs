@@ -10,10 +10,10 @@ use serde_json::{Value, json};
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 
-use crate::CodingConfig;
 use crate::fsutil::{BINARY_PROBE_BYTES, io_error, looks_binary};
 use crate::lines::{push_anchored, spans};
 use crate::paths::Workspace;
+use crate::{CodingConfig, MAX_RESULT_BYTES};
 
 const DEFAULT_LIMIT: usize = 500;
 const MAX_LIMIT: usize = 10_000;
@@ -46,7 +46,8 @@ impl Tool for ReadTool {
             name: "read".into(),
             description: "Read a text file. Every line is prefixed `<line>:<hash> | `, e.g. \
                 `12:9a1f | fn main() {`; pass those `line:hash` anchors to `edit` to change lines. \
-                Reads up to `limit` lines (default 500) starting at 1-indexed `offset`."
+                Reads up to `limit` lines (default 500) starting at 1-indexed `offset`; output is \
+                cut at about 32 KB, and the trailing note gives the offset to continue from."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -135,13 +136,18 @@ impl Tool for ReadTool {
             )));
         }
 
-        let last = end_line.min(lines.len());
+        let end = end_line.min(lines.len());
         let mut out = String::new();
-        for (i, line) in lines[offset - 1..last].iter().enumerate() {
+        let mut last = offset - 1;
+        for (i, line) in lines[offset - 1..end].iter().enumerate() {
             if i > 0 {
+                if out.len() >= MAX_RESULT_BYTES {
+                    break;
+                }
                 out.push('\n');
             }
             push_anchored(&mut out, offset + i, line.content(&buf));
+            last = offset + i;
         }
         if lines.len() > last {
             out.push_str(&format!(
