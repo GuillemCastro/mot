@@ -28,6 +28,11 @@ pub enum McpStep {
         env: String,
         secret: Secret,
     },
+    /// Pasting the URL the browser was redirected to, for `server`'s sign-in.
+    Redirect {
+        server: String,
+        input: Secret,
+    },
 }
 
 pub struct McpModal {
@@ -62,9 +67,11 @@ impl McpModal {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if let McpStep::Secret { secret, .. } = &mut self.step {
+        if let McpStep::Secret { secret: input, .. } | McpStep::Redirect { input, .. } =
+            &mut self.step
+        {
             for c in text.chars().filter(|c| !c.is_control()) {
-                secret.push(c);
+                input.push(c);
             }
         }
     }
@@ -86,18 +93,19 @@ impl McpModal {
                     self.step = McpStep::List;
                     return self.act(ids, name, McpAction::Authenticate(secret));
                 }
-                KeyCode::Backspace => secret.pop(),
-                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    secret.clear();
+                _ => edit(secret, &key),
+            }
+            return ModalKey::Stay;
+        }
+        if let McpStep::Redirect { server, input } = &mut self.step {
+            match key.code {
+                KeyCode::Esc => self.step = McpStep::List,
+                KeyCode::Enter if !input.is_empty() => {
+                    let (name, pasted) = (server.clone(), input.take());
+                    self.step = McpStep::List;
+                    return self.act(ids, name, McpAction::SubmitRedirect(pasted));
                 }
-                KeyCode::Char(c)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    secret.push(c);
-                }
-                _ => {}
+                _ => edit(input, &key),
             }
             return ModalKey::Stay;
         }
@@ -117,6 +125,10 @@ impl McpModal {
         match key.code {
             KeyCode::Up => self.selected = (self.selected + n - 1) % n,
             KeyCode::Down => self.selected = (self.selected + 1) % n,
+            // While signing in, Enter gives up: reconnecting cancels the sign-in.
+            KeyCode::Enter if matches!(entry.status, McpStatus::Authorizing(_)) => {
+                return self.act(ids, entry.name, McpAction::Reconnect);
+            }
             KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('e') => {
                 let action = if entry.status == McpStatus::Disabled {
                     McpAction::Enable
@@ -127,6 +139,20 @@ impl McpModal {
             }
             KeyCode::Char('r') if entry.status != McpStatus::Disabled => {
                 return self.act(ids, entry.name, McpAction::Reconnect);
+            }
+            KeyCode::Char('p') => {
+                if matches!(entry.status, McpStatus::Authorizing(_)) {
+                    self.error = None;
+                    self.step = McpStep::Redirect {
+                        server: entry.name,
+                        input: Secret::new(""),
+                    };
+                } else {
+                    self.error = Some(format!("{} is not waiting for a sign-in.", entry.name));
+                }
+            }
+            KeyCode::Char('a') if entry.oauth => {
+                return self.act(ids, entry.name, McpAction::Authorize);
             }
             KeyCode::Char('a') => match entry.auth_env {
                 Some(env) => {
@@ -144,13 +170,13 @@ impl McpModal {
         ModalKey::Stay
     }
 
-    /// Ask for fresh state while any server is still connecting.
+    /// Ask for fresh state while any server is still connecting or signing in.
     pub fn poll(&mut self, now: Instant, ids: &mut ReqIds) -> Option<Effect> {
         let connecting = self
             .entries
             .iter()
             .flatten()
-            .any(|e| e.status == McpStatus::Connecting);
+            .any(|e| matches!(e.status, McpStatus::Connecting | McpStatus::Authorizing(_)));
         if self.pending.is_some() || !connecting || now.duration_since(self.last_poll) < POLL {
             return None;
         }
@@ -194,6 +220,22 @@ impl McpModal {
     }
 }
 
+/// Typing into a one-line input: backspace, Ctrl+U and plain characters.
+fn edit(input: &mut Secret, key: &KeyEvent) {
+    match key.code {
+        KeyCode::Backspace => input.pop(),
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => input.clear(),
+        KeyCode::Char(c)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            input.push(c);
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +247,7 @@ mod tests {
             tools: 0,
             command: "cmd".into(),
             auth_env: auth.then(|| "TOKEN".to_string()),
+            oauth: false,
         }
     }
 
@@ -287,6 +330,59 @@ mod tests {
         assert!(matches!(m.step, McpStep::Secret { .. }));
         assert_eq!(m.key(key(KeyCode::Esc), &mut ids), ModalKey::Stay);
         assert!(matches!(m.step, McpStep::List));
+    }
+
+    #[test]
+    fn oauth_servers_sign_in_with_a_for_a_url_and_enter_cancels_it() {
+        let mut e = entry("a", McpStatus::NeedsAuth, false);
+        e.oauth = true;
+        let (mut m, mut ids) = loaded(vec![e.clone()]);
+        let ModalKey::Send(Effect::McpAction { req, action, .. }) =
+            m.key(key(KeyCode::Char('a')), &mut ids)
+        else {
+            panic!()
+        };
+        assert_eq!(action, McpAction::Authorize);
+        e.status = McpStatus::Authorizing("https://as/authorize?x=1".into());
+        m.reply(req, McpReply::Done(Ok(vec![e])));
+        // The URL is shown until it settles, so the modal keeps asking.
+        let later = Instant::now() + Duration::from_secs(1);
+        let Some(Effect::McpList { req }) = m.poll(later, &mut ids) else {
+            panic!("polls while signing in")
+        };
+        m.reply(req, McpReply::List(m.entries.clone().unwrap()));
+        let ModalKey::Send(Effect::McpAction { action, .. }) = m.key(key(KeyCode::Enter), &mut ids)
+        else {
+            panic!()
+        };
+        assert_eq!(action, McpAction::Reconnect);
+    }
+
+    #[test]
+    fn a_redirect_can_be_pasted_while_signing_in_and_is_sent_on_enter() {
+        let mut e = entry(
+            "a",
+            McpStatus::Authorizing("https://as/authorize".into()),
+            false,
+        );
+        e.oauth = true;
+        let (mut m, mut ids) = loaded(vec![e]);
+        assert_eq!(m.key(key(KeyCode::Char('p')), &mut ids), ModalKey::Stay);
+        assert!(matches!(m.step, McpStep::Redirect { .. }));
+        m.paste("http://localhost:1/callback?code=c\n&state=s");
+        let ModalKey::Send(Effect::McpAction { action, .. }) = m.key(key(KeyCode::Enter), &mut ids)
+        else {
+            panic!()
+        };
+        assert_eq!(
+            action,
+            McpAction::SubmitRedirect(Secret::new("http://localhost:1/callback?code=c&state=s"))
+        );
+        assert!(!format!("{action:?}").contains("code=c"));
+
+        let (mut m, mut ids) = loaded(vec![entry("a", McpStatus::Connected, false)]);
+        m.key(key(KeyCode::Char('p')), &mut ids);
+        assert!(m.error.is_some() && matches!(m.step, McpStep::List));
     }
 
     #[test]

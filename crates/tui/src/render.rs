@@ -907,6 +907,21 @@ fn mcp_body(m: &McpModal, width: usize) -> ModalBody {
             dim(),
         )));
         hint = " Enter save · Ctrl+U clear · Esc back ";
+    } else if let McpStep::Redirect { server, input } = &m.step {
+        lines.extend(wrap(
+            vec![Span::raw(format!(
+                "Signing in to {server}. If the sign-in does not finish by itself, paste \
+                 the URL your browser was redirected to (or just its code=… part):"
+            ))],
+            width,
+            &[],
+            &[],
+        ));
+        lines.push(Line::default());
+        let (row, col) = input_row(input.expose(), width);
+        cursor = Some((col, lines.len()));
+        lines.push(row);
+        hint = " Enter send · Ctrl+U clear · Esc back ";
     } else if let Some(entries) = &m.entries {
         if entries.is_empty() {
             lines.extend(wrap(
@@ -925,6 +940,7 @@ fn mcp_body(m: &McpModal, width: usize) -> ModalBody {
                 McpStatus::Connecting => ("connecting…".to_string(), Color::Yellow),
                 McpStatus::Disabled => ("disabled".to_string(), Color::DarkGray),
                 McpStatus::NeedsAuth => ("needs authentication".to_string(), Color::Yellow),
+                McpStatus::Authorizing(_) => ("waiting for sign-in…".to_string(), Color::Yellow),
                 McpStatus::Failed(_) => ("failed".to_string(), Color::Red),
             };
             let mut line = list_row(&e.name, m.selected == i);
@@ -948,6 +964,21 @@ fn mcp_body(m: &McpModal, width: usize) -> ModalBody {
                     &[],
                 ));
             }
+            if let McpStatus::Authorizing(url) = &e.status {
+                lines.push(Line::default());
+                lines.extend(wrap(
+                    vec![Span::raw(
+                        "Your browser was opened. If it was not, open this URL to sign in:",
+                    )],
+                    width,
+                    &[],
+                    &[],
+                ));
+                lines.push(Line::default());
+                for part in hard_wrap(url, width) {
+                    lines.push(Line::from(Span::styled(part, Style::new().fg(Color::Cyan))));
+                }
+            }
         }
         if let Some(name) = &m.busy {
             lines.push(Line::default());
@@ -955,8 +986,13 @@ fn mcp_body(m: &McpModal, width: usize) -> ModalBody {
                 format!("Working on {name}…"),
                 dim(),
             )));
+        } else if entries
+            .get(m.selected)
+            .is_some_and(|e| matches!(e.status, McpStatus::Authorizing(_)))
+        {
+            hint = " p paste redirect · Enter cancel · Esc close ";
         } else if !entries.is_empty() {
-            hint = " ↑↓ move · Enter enable/disable · r reconnect · a re-auth · Esc close ";
+            hint = " ↑↓ move · Enter enable/disable · r reconnect · a sign in · Esc close ";
         }
     } else {
         lines.push(Line::from(Span::styled("Loading…", dim())));
@@ -1330,6 +1366,44 @@ mod tests {
         assert!(out.iter().any(|l| l.contains("> ••••••••••")), "{out:?}");
         let all = out.join("\n");
         assert!(!all.contains("hunter2") && !all.contains("sk-h"), "{all}");
+    }
+
+    #[test]
+    fn mcp_modal_shows_the_whole_sign_in_url_across_wrapped_rows() {
+        use crate::mcp::McpReply;
+        let mut s = state_with_auth(Vec::new());
+        s.composer.insert_str("/mcp");
+        let effects = s.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let [crate::state::Effect::McpList { req }] = effects[..] else {
+            panic!("{effects:?}")
+        };
+        let url = format!("https://as.example/authorize?state=1&{}", "a".repeat(150));
+        s.mcp_reply(
+            req,
+            McpReply::List(vec![crate::McpEntry {
+                name: "linear".into(),
+                status: crate::McpStatus::Authorizing(url.clone()),
+                tools: 0,
+                command: "https://mcp.example/mcp".into(),
+                auth_env: None,
+                oauth: true,
+            }]),
+        );
+        let out = screen(&mut s, 60, 30);
+        assert!(
+            out.iter().any(|l| l.contains("waiting for sign-in")),
+            "{out:?}"
+        );
+        let joined: String = out
+            .iter()
+            .filter(|l| l.contains("https://as") || l.contains("aaaa"))
+            .map(|l| row_text(l.trim_matches(|c| c == '│' || c == ' ')))
+            .collect();
+        assert!(joined.contains(&url), "{out:?}");
+        assert!(out.iter().all(|l| l.chars().count() <= 60));
     }
 
     #[test]

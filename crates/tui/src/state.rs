@@ -248,7 +248,12 @@ pub fn mcp_notice(entries: &[McpEntry]) -> Option<String> {
         .map(|e| e.name.as_str())
         .collect();
     let connecting = count(|s| *s == McpStatus::Connecting);
-    let attention = count(|s| matches!(s, McpStatus::NeedsAuth | McpStatus::Failed(_)));
+    let attention = count(|s| {
+        matches!(
+            s,
+            McpStatus::NeedsAuth | McpStatus::Authorizing(_) | McpStatus::Failed(_)
+        )
+    });
     let mut parts = Vec::new();
     if !connected.is_empty() {
         let mut names = connected[..connected.len().min(MCP_NAMES_SHOWN)].join(", ");
@@ -1602,6 +1607,7 @@ mod tests {
                 tools: 0,
                 command: "gh-mcp".into(),
                 auth_env: None,
+                oauth: false,
             }]),
         );
         let effects = s.handle_key(key(KeyCode::Enter));
@@ -2158,6 +2164,7 @@ mod mcp_notice_tests {
             tools: 1,
             command: String::new(),
             auth_env: None,
+            oauth: false,
         }
     }
 

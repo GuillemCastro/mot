@@ -48,11 +48,13 @@ fn mcp_entry(info: ServerInfo) -> McpEntry {
             ServerStatus::Connecting => McpStatus::Connecting,
             ServerStatus::Connected => McpStatus::Connected,
             ServerStatus::NeedsAuth => McpStatus::NeedsAuth,
+            ServerStatus::Authorizing { url } => McpStatus::Authorizing(url),
             ServerStatus::Failed(e) => McpStatus::Failed(e),
         },
         tools: info.tools,
         command: info.command,
         auth_env: info.auth_env,
+        oauth: info.oauth,
     }
 }
 
@@ -294,6 +296,10 @@ impl Backend {
                         McpAction::Enable => mcp.enable(&name).await,
                         McpAction::Disable => mcp.disable(&name).await,
                         McpAction::Reconnect => mcp.reconnect(&name).await,
+                        McpAction::Authorize => mcp.authorize(&name).await,
+                        McpAction::SubmitRedirect(pasted) => {
+                            mcp.submit_redirect(&name, pasted.expose()).await
+                        }
                         McpAction::Authenticate(secret) => {
                             mcp.authenticate(&name, secret.expose()).await
                         }

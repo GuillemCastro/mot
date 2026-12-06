@@ -1,16 +1,22 @@
 //! Owns the configured servers: connects them, keeps the shared
 //! `ToolRegistry` in sync and answers status queries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use mot_core::ToolRegistry;
-use tokio::sync::{Mutex, RwLock};
+use reqwest::Url;
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
-use crate::client::{Client, McpError, SpawnSpec};
-use crate::config::{McpConfig, ServerConfig};
+use crate::client::{Client, McpError, RemoteTool, SpawnSpec};
+use crate::config::{McpConfig, ServerConfig, Transport};
+use crate::http::{self, Bearer, HttpSpec, StaticBearer};
+use crate::oauth::{OAuthSession, Paste};
 use crate::tool::McpTool;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -23,13 +29,21 @@ pub trait SecretStore: Send + Sync {
     fn set(&self, server: &str, secret: &str) -> Result<(), String>;
 }
 
+/// Opens a URL in the user's browser; `false` if that was not possible.
+/// Called on the blocking pool.
+pub type UrlOpener = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerStatus {
     Disabled,
     Connecting,
     Connected,
-    /// Needs a secret (missing, or the server rejected it).
+    /// Needs a secret or an OAuth sign-in (missing, expired, or rejected).
     NeedsAuth,
+    /// Waiting for the user to sign in at `url` in a browser.
+    Authorizing {
+        url: String,
+    },
     Failed(String),
 }
 
@@ -38,16 +52,26 @@ pub struct ServerInfo {
     pub name: String,
     pub status: ServerStatus,
     pub tools: usize,
-    /// `command args...`, for display.
+    /// `command args...` or the URL, for display.
     pub command: String,
     /// Environment variable of the secret, when the server needs one.
     pub auth_env: Option<String>,
+    /// A remote server that signs in with OAuth in the browser ([`McpManager::authorize`]).
+    pub oauth: bool,
+}
+
+struct SignIn {
+    cancel: CancellationToken,
+    /// Redirect URLs pasted by the user.
+    paste: mpsc::UnboundedSender<Paste>,
 }
 
 struct Slot {
     status: ServerStatus,
     client: Option<Arc<Client>>,
     tool_names: Vec<String>,
+    /// The browser sign-in in progress.
+    auth: Option<SignIn>,
     /// Bumped on every (re)connect or disconnect; stale connects discard themselves.
     generation: u64,
 }
@@ -60,6 +84,10 @@ pub struct McpManager {
     overrides: StdMutex<BTreeMap<String, bool>>,
     registry: StdMutex<Option<Arc<RwLock<ToolRegistry>>>>,
     slots: Mutex<BTreeMap<String, Slot>>,
+    open_url: UrlOpener,
+    /// Shared by every remote server; built on first use.
+    http: OnceLock<reqwest::Client>,
+    sessions: StdMutex<HashMap<String, Arc<OAuthSession>>>,
 }
 
 impl McpManager {
@@ -68,6 +96,7 @@ impl McpManager {
         config: McpConfig,
         secrets: Arc<dyn SecretStore>,
         state_path: Option<PathBuf>,
+        open_url: UrlOpener,
     ) -> Arc<Self> {
         let overrides: BTreeMap<String, bool> = state_path
             .as_ref()
@@ -90,6 +119,7 @@ impl McpManager {
                         status,
                         client: None,
                         tool_names: Vec::new(),
+                        auth: None,
                         generation: 0,
                     },
                 )
@@ -102,6 +132,9 @@ impl McpManager {
             overrides: StdMutex::new(overrides),
             registry: StdMutex::new(None),
             slots: Mutex::new(slots),
+            open_url,
+            http: OnceLock::new(),
+            sessions: StdMutex::default(),
         })
     }
 
@@ -146,11 +179,9 @@ impl McpManager {
                     name: name.clone(),
                     status: slot.status.clone(),
                     tools: slot.tool_names.len(),
-                    command: std::iter::once(cfg.command.as_str())
-                        .chain(cfg.args.iter().map(String::as_str))
-                        .collect::<Vec<_>>()
-                        .join(" "),
+                    command: cfg.display(),
                     auth_env: cfg.auth.as_ref().map(|a| a.env.clone()),
+                    oauth: cfg.url.is_some() && cfg.auth.is_none(),
                 }
             })
             .collect()
@@ -169,6 +200,7 @@ impl McpManager {
         let mut slots = self.slots.lock().await;
         if let Some(slot) = slots.get_mut(name) {
             slot.generation += 1;
+            cancel_auth(slot);
             self.clear(slot).await;
             slot.status = ServerStatus::Disabled;
         }
@@ -207,11 +239,152 @@ impl McpManager {
         Ok(())
     }
 
+    /// Sign in to a remote server with OAuth in the user's browser. Returns
+    /// once the authorization URL is known (status [`ServerStatus::Authorizing`],
+    /// the browser is opened if possible); the sign-in then finishes in the
+    /// background, ending in `Connected` or `Failed`. Connecting, disabling or
+    /// authorizing again cancels it.
+    pub async fn authorize(self: &Arc<Self>, name: &str) -> Result<(), String> {
+        let cfg = self.known(name)?;
+        let Some(url) = &cfg.url else {
+            return Err(format!("{name} is a local server and has no sign-in"));
+        };
+        if cfg.auth.is_some() {
+            return Err(format!("{name} uses a stored secret, not an OAuth sign-in"));
+        }
+        let url = Url::parse(url).map_err(|e| e.to_string())?;
+        let session = self.oauth_session(name, cfg, &url)?;
+        self.set_override(name, true).await;
+        let cancel = CancellationToken::new();
+        let (paste_tx, paste_rx) = mpsc::unbounded_channel();
+        let generation = {
+            let mut slots = self.slots.lock().await;
+            let slot = slots
+                .get_mut(name)
+                .ok_or_else(|| format!("unknown MCP server {name}"))?;
+            slot.generation += 1;
+            cancel_auth(slot);
+            slot.auth = Some(SignIn {
+                cancel: cancel.clone(),
+                paste: paste_tx,
+            });
+            self.clear(slot).await;
+            slot.status = ServerStatus::Connecting;
+            slot.generation
+        };
+        let (started, started_rx) = oneshot::channel();
+        let this = self.clone();
+        let name = name.to_string();
+        tokio::spawn(async move {
+            this.run_authorization(&name, &session, (cancel, paste_rx), generation, started)
+                .await;
+        });
+        started_rx.await.unwrap_or_else(|_| Err("cancelled".into()))
+    }
+
+    /// Finish a sign-in with the URL the browser was redirected to (or just
+    /// its code), for when the browser cannot reach this machine's redirect
+    /// server. An error means the paste was not usable; the sign-in goes on.
+    pub async fn submit_redirect(&self, name: &str, pasted: &str) -> Result<(), String> {
+        self.known(name)?;
+        let paste = self
+            .slots
+            .lock()
+            .await
+            .get(name)
+            .and_then(|s| s.auth.as_ref())
+            .map(|a| a.paste.clone())
+            .ok_or_else(|| format!("no sign-in to {name} is in progress"))?;
+        let (ack, answer) = oneshot::channel();
+        let text = pasted.to_string();
+        paste
+            .send(Paste { text, ack })
+            .map_err(|_| format!("the sign-in to {name} has ended"))?;
+        answer
+            .await
+            .unwrap_or_else(|_| Err(format!("the sign-in to {name} has ended")))
+    }
+
+    async fn run_authorization(
+        self: &Arc<Self>,
+        name: &str,
+        session: &OAuthSession,
+        (cancel, mut paste): (CancellationToken, mpsc::UnboundedReceiver<Paste>),
+        generation: u64,
+        started: oneshot::Sender<Result<(), String>>,
+    ) {
+        let (url_tx, mut url_rx) = oneshot::channel();
+        let flow = session.authorize(url_tx, &mut paste, &cancel);
+        tokio::pin!(flow);
+        let (mut started, mut waiting_for_url) = (Some(started), true);
+        let result = loop {
+            tokio::select! {
+                r = &mut flow => break r,
+                url = &mut url_rx, if waiting_for_url => {
+                    waiting_for_url = false;
+                    if let Ok(url) = url {
+                        self.set_status(name, generation, ServerStatus::Authorizing { url: url.clone() })
+                            .await;
+                        let open = self.open_url.clone();
+                        tokio::task::spawn_blocking(move || open(&url));
+                        if let Some(started) = started.take() {
+                            let _ = started.send(Ok(()));
+                        }
+                    }
+                }
+            }
+        };
+        match result {
+            Ok(()) => {
+                if self.generation(name).await == Some(generation) {
+                    self.connect(name).await;
+                }
+            }
+            Err(e) => {
+                if !cancel.is_cancelled() {
+                    self.set_status(name, generation, ServerStatus::Failed(e.clone()))
+                        .await;
+                }
+                if let Some(started) = started.take() {
+                    let _ = started.send(Err(e));
+                }
+            }
+        }
+    }
+
+    async fn set_status(&self, name: &str, generation: u64, status: ServerStatus) {
+        if let Some(slot) = self.slots.lock().await.get_mut(name)
+            && slot.generation == generation
+        {
+            slot.status = status;
+        }
+    }
+
+    async fn generation(&self, name: &str) -> Option<u64> {
+        self.slots.lock().await.get(name).map(|s| s.generation)
+    }
+
+    /// Wait until `name` is neither connecting nor waiting for a sign-in;
+    /// its status then.
+    pub async fn wait_settled(&self, name: &str) -> Option<ServerStatus> {
+        loop {
+            let status = self.slots.lock().await.get(name)?.status.clone();
+            if !matches!(
+                status,
+                ServerStatus::Connecting | ServerStatus::Authorizing { .. }
+            ) {
+                return Some(status);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// Stop every server.
     pub async fn shutdown(&self) {
         let mut slots = self.slots.lock().await;
         for slot in slots.values_mut() {
             slot.generation += 1;
+            cancel_auth(slot);
             slot.client = None;
         }
     }
@@ -282,6 +455,7 @@ impl McpManager {
                 return;
             };
             slot.generation += 1;
+            cancel_auth(slot);
             self.clear(slot).await;
             slot.status = ServerStatus::Connecting;
             slot.generation
@@ -297,13 +471,16 @@ impl McpManager {
         }
         match outcome {
             Ok((client, tools)) => {
+                // Counted even without a registry (`mot mcp login` has none).
+                let tools: Vec<McpTool> = tools
+                    .into_iter()
+                    .map(|t| McpTool::new(name, t, client.clone(), tool_timeout(cfg)))
+                    .collect();
+                slot.tool_names = tools.iter().map(|t| mot_core::Tool::spec(t).name).collect();
                 if let Some(registry) = self.registry() {
                     let mut registry = registry.write().await;
-                    for t in tools {
-                        let tool = McpTool::new(name, t, client.clone(), tool_timeout(cfg));
-                        let spec_name = mot_core::Tool::spec(&tool).name;
+                    for tool in tools {
                         registry.register(Arc::new(tool));
-                        slot.tool_names.push(spec_name);
                     }
                 }
                 slot.client = Some(client);
@@ -317,7 +494,34 @@ impl McpManager {
         &self,
         name: &str,
         cfg: &ServerConfig,
-    ) -> Result<(Arc<Client>, Vec<crate::client::RemoteTool>), ServerStatus> {
+    ) -> Result<(Arc<Client>, Vec<RemoteTool>), ServerStatus> {
+        let timeout = cfg
+            .startup_timeout_secs
+            .map_or(STARTUP_TIMEOUT, Duration::from_secs);
+        let attempt = match &cfg.url {
+            Some(url) => self.remote_attempt(name, cfg, url, timeout).await?,
+            None => self.local_attempt(name, cfg, timeout).await?,
+        };
+        let failure = match tokio::time::timeout(timeout, attempt).await {
+            Ok(Ok(ok)) => return Ok(ok),
+            Ok(Err(McpError::Unauthorized { .. })) => return Err(ServerStatus::NeedsAuth),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => McpError::Timeout.to_string(),
+        };
+        if cfg.auth.is_some() && looks_like_auth_failure(&failure) {
+            Err(ServerStatus::NeedsAuth)
+        } else {
+            Err(ServerStatus::Failed(failure))
+        }
+    }
+
+    /// A stdio server: resolve its secret, then spawn it and run the handshake.
+    async fn local_attempt(
+        &self,
+        name: &str,
+        cfg: &ServerConfig,
+        timeout: Duration,
+    ) -> Result<Attempt, ServerStatus> {
         let mut env = cfg.env.clone();
         if let Some(auth) = &cfg.auth {
             match self.secret(name, &auth.env).await {
@@ -329,30 +533,96 @@ impl McpManager {
             }
         }
         let spec = SpawnSpec {
-            command: cfg.command.clone(),
+            command: cfg.command.clone().unwrap_or_default(),
             args: cfg.args.clone(),
             env,
             cwd: cfg.cwd.clone(),
         };
-        let timeout = cfg
-            .startup_timeout_secs
-            .map_or(STARTUP_TIMEOUT, Duration::from_secs);
-        let attempt = async {
+        Ok(Box::pin(async move {
             let client = Client::spawn(&spec)?;
-            client.initialize(timeout).await?;
-            let tools = client.list_tools(timeout).await?;
-            Ok::<_, McpError>((Arc::new(client), tools))
+            handshake(client, timeout).await
+        }))
+    }
+
+    /// A remote server: pick its credentials (a stored secret, else the OAuth
+    /// tokens), then connect, falling back from Streamable HTTP to legacy SSE
+    /// unless the transport is set.
+    async fn remote_attempt(
+        &self,
+        name: &str,
+        cfg: &ServerConfig,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<Attempt, ServerStatus> {
+        let failed = |e: String| ServerStatus::Failed(e);
+        let url = Url::parse(url).map_err(|e| failed(e.to_string()))?;
+        let client = self.http().map_err(|e| failed(e.to_string()))?;
+        let headers = http::header_map(&cfg.headers).map_err(|e| failed(e.to_string()))?;
+        let auth: Arc<dyn Bearer> = match &cfg.auth {
+            Some(auth) => match self.secret(name, &auth.env).await {
+                Ok(Some(secret)) => Arc::new(StaticBearer(secret)),
+                Ok(None) => return Err(ServerStatus::NeedsAuth),
+                Err(e) => return Err(failed(e)),
+            },
+            None => {
+                let session = self.oauth_session(name, cfg, &url).map_err(failed)?;
+                session.load().await;
+                session
+            }
         };
-        let failure = match tokio::time::timeout(timeout, attempt).await {
-            Ok(Ok(ok)) => return Ok(ok),
-            Ok(Err(e)) => e.to_string(),
-            Err(_) => McpError::Timeout.to_string(),
+        let spec = HttpSpec {
+            http: client,
+            url,
+            headers,
+            auth: Some(auth),
+            transport: cfg.transport.unwrap_or(Transport::Http),
         };
-        if cfg.auth.is_some() && looks_like_auth_failure(&failure) {
-            Err(ServerStatus::NeedsAuth)
-        } else {
-            Err(ServerStatus::Failed(failure))
+        let fallback = cfg.transport.is_none();
+        Ok(Box::pin(async move {
+            let first =
+                async { handshake(http::connect(spec.clone(), timeout).await?, timeout).await };
+            match first.await {
+                Err(McpError::Http {
+                    status: 400 | 404 | 405,
+                    ..
+                }) if fallback => {
+                    let spec = HttpSpec {
+                        transport: Transport::Sse,
+                        ..spec
+                    };
+                    handshake(http::connect(spec, timeout).await?, timeout).await
+                }
+                other => other,
+            }
+        }))
+    }
+
+    fn http(&self) -> Result<reqwest::Client, McpError> {
+        if let Some(client) = self.http.get() {
+            return Ok(client.clone());
         }
+        let client = http::http_client()?;
+        Ok(self.http.get_or_init(|| client).clone())
+    }
+
+    fn oauth_session(
+        &self,
+        name: &str,
+        cfg: &ServerConfig,
+        url: &Url,
+    ) -> Result<Arc<OAuthSession>, String> {
+        let client = self.http().map_err(|e| e.to_string())?;
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = sessions.entry(name.to_string()).or_insert_with(|| {
+            Arc::new(OAuthSession::new(
+                name,
+                url.clone(),
+                cfg.oauth.clone().unwrap_or_default(),
+                client,
+                self.secrets.clone(),
+            ))
+        });
+        Ok(session.clone())
     }
 
     /// Environment variable first, then the secret store.
@@ -367,6 +637,22 @@ impl McpManager {
         tokio::task::spawn_blocking(move || secrets.get(&n))
             .await
             .map_err(|e| e.to_string())?
+    }
+}
+
+type Connected = Result<(Arc<Client>, Vec<RemoteTool>), McpError>;
+type Attempt = Pin<Box<dyn Future<Output = Connected> + Send>>;
+
+/// MCP handshake, then the tool list.
+async fn handshake(client: Client, timeout: Duration) -> Connected {
+    client.initialize(timeout).await?;
+    let tools = client.list_tools(timeout).await?;
+    Ok((Arc::new(client), tools))
+}
+
+fn cancel_auth(slot: &mut Slot) {
+    if let Some(sign_in) = slot.auth.take() {
+        sign_in.cancel.cancel();
     }
 }
 
@@ -396,6 +682,10 @@ mod tests {
     use super::*;
     use mot_core::{ToolContext, ToolRegistry};
     use std::collections::HashMap;
+
+    fn no_browser() -> UrlOpener {
+        Arc::new(|_| false)
+    }
 
     #[derive(Default)]
     struct Mem(StdMutex<HashMap<String, String>>);
@@ -429,7 +719,7 @@ cat >/dev/null
 
     fn setup(extra: &str) -> (Arc<McpManager>, Arc<RwLock<ToolRegistry>>, Arc<Mem>) {
         let secrets = Arc::new(Mem::default());
-        let m = McpManager::new(config(extra), secrets.clone(), None);
+        let m = McpManager::new(config(extra), secrets.clone(), None, no_browser());
         let registry = Arc::new(RwLock::new(ToolRegistry::new()));
         m.start(registry.clone());
         (m, registry, secrets)
@@ -500,6 +790,7 @@ cat >/dev/null
             McpConfig::parse("[servers.bad]\ncommand = \"/definitely/not/here\"").unwrap(),
             Arc::new(Mem::default()),
             None,
+            no_browser(),
         );
         m.start(Arc::new(RwLock::new(ToolRegistry::new())));
         m.wait_ready().await;
@@ -510,11 +801,21 @@ cat >/dev/null
     async fn enable_state_persists_across_managers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state/mcp.json");
-        let m = McpManager::new(config(""), Arc::new(Mem::default()), Some(path.clone()));
+        let m = McpManager::new(
+            config(""),
+            Arc::new(Mem::default()),
+            Some(path.clone()),
+            no_browser(),
+        );
         m.start(Arc::new(RwLock::new(ToolRegistry::new())));
         m.wait_ready().await;
         m.disable("s").await.unwrap();
-        let again = McpManager::new(config(""), Arc::new(Mem::default()), Some(path));
+        let again = McpManager::new(
+            config(""),
+            Arc::new(Mem::default()),
+            Some(path),
+            no_browser(),
+        );
         assert_eq!(again.list().await[0].status, ServerStatus::Disabled);
     }
 }
