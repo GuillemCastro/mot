@@ -1923,10 +1923,21 @@ mod tests {
         assert_eq!(s.thinking, ThinkingLevel::High);
         assert_eq!(last_notice(&s), ("Thinking set to high".into(), false));
 
-        type_str(&mut s, "/thinking max");
+        type_str(&mut s, "/thinking ultra");
         assert!(s.handle_key(key(KeyCode::Enter)).is_empty());
         assert_eq!(s.thinking, ThinkingLevel::High, "unchanged on a bad level");
-        assert!(last_notice(&s).1);
+        let (text, error) = last_notice(&s);
+        assert!(
+            error && text.contains("xhigh") && text.contains("max"),
+            "{text}"
+        );
+
+        type_str(&mut s, "/thinking xhigh");
+        assert_eq!(
+            s.handle_key(key(KeyCode::Enter)),
+            [Effect::SetThinking(ThinkingLevel::XHigh)]
+        );
+        assert_eq!(last_notice(&s), ("Thinking set to xhigh".into(), false));
     }
 
     // ---- /model picker ----------------------------------------------------

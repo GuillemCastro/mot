@@ -25,6 +25,8 @@ pub struct AgentConfig {
     pub system: Option<String>,
     pub max_tokens: Option<u32>,
     pub thinking: ThinkingLevel,
+    /// Id of the persisted session this loop serves, forwarded on each request.
+    pub session_id: Option<String>,
     /// Maximum model requests per `run`. Hitting it yields `AgentError::MaxTurns`.
     pub max_turns: u32,
     /// Working directory handed to tools.
@@ -40,6 +42,7 @@ impl AgentConfig {
             system: None,
             max_tokens: None,
             thinking: ThinkingLevel::Off,
+            session_id: None,
             max_turns: 50,
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             prune: PrunePolicy::default(),
@@ -149,6 +152,7 @@ impl AgentLoop {
                 tools: &specs,
                 max_tokens: self.config.max_tokens,
                 thinking: self.config.thinking,
+                session_id: self.config.session_id.as_deref(),
             };
             let stream = tokio::select! {
                 biased;
@@ -458,6 +462,8 @@ mod tests {
         fallback: Option<Vec<StreamChunk>>,
         /// History snapshot seen by each request.
         seen: Mutex<Vec<Vec<Message>>>,
+        /// `session_id` seen by each request.
+        sessions: Mutex<Vec<Option<String>>>,
     }
 
     impl Scripted {
@@ -466,6 +472,7 @@ mod tests {
                 turns: Mutex::new(turns.into()),
                 fallback: None,
                 seen: Mutex::default(),
+                sessions: Mutex::default(),
             })
         }
         fn looping(chunks: Vec<StreamChunk>) -> Arc<Self> {
@@ -473,6 +480,7 @@ mod tests {
                 turns: Mutex::default(),
                 fallback: Some(chunks),
                 seen: Mutex::default(),
+                sessions: Mutex::default(),
             })
         }
     }
@@ -484,6 +492,10 @@ mod tests {
         }
         async fn stream(&self, request: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
             self.seen.lock().unwrap().push(request.messages.to_vec());
+            self.sessions
+                .lock()
+                .unwrap()
+                .push(request.session_id.map(str::to_string));
             let next = self.turns.lock().unwrap().pop_front();
             let chunks = next
                 .or_else(|| self.fallback.clone())
@@ -585,6 +597,44 @@ mod tests {
 
     fn text(s: &str) -> StreamChunk {
         StreamChunk::TextDelta(s.into())
+    }
+
+    #[tokio::test]
+    async fn every_request_carries_the_configured_session_id() {
+        let provider = Scripted::new(vec![
+            tool_use(0, "t1", "echo", &[r#"{"text":"x"}"#]),
+            vec![text("done")],
+        ]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Echo));
+        let mut config = AgentConfig::new("test-model");
+        config.session_id = Some("abc-123".into());
+        let agent = AgentLoop::new(
+            provider.clone(),
+            Arc::new(RwLock::new(registry)),
+            tx,
+            config,
+        );
+        let mut history = vec![Message::user("go")];
+        agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+        let seen = provider.sessions.lock().unwrap().clone();
+        assert_eq!(seen, vec![Some("abc-123".to_string()); 2]);
+    }
+
+    #[tokio::test]
+    async fn requests_have_no_session_id_by_default() {
+        let provider = Scripted::new(vec![vec![text("hi")]]);
+        let h = harness(provider.clone(), 10);
+        let mut history = vec![Message::user("go")];
+        h.agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(*provider.sessions.lock().unwrap(), vec![None]);
     }
 
     #[tokio::test]

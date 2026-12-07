@@ -613,6 +613,7 @@ mod tests {
                 tools: &tools,
                 max_tokens: Some(256),
                 thinking: Default::default(),
+                session_id: None,
             })
             .await?;
         stream.collect::<Vec<_>>().await.into_iter().collect()
@@ -1224,6 +1225,7 @@ mod tests {
                 tools: &[],
                 max_tokens: None,
                 thinking: Default::default(),
+                session_id: None,
             })
             .await
             .unwrap();
@@ -1252,6 +1254,7 @@ mod tests {
                 tools: &[],
                 max_tokens: None,
                 thinking: Default::default(),
+                session_id: None,
             })
             .await
             .err()

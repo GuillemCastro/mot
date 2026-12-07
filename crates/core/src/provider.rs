@@ -95,10 +95,21 @@ pub enum ThinkingLevel {
     Low,
     Medium,
     High,
+    /// Above `High`; providers whose models stop at `High` clamp down to it.
+    XHigh,
+    /// The top tier; clamped like `XHigh` where a model has nothing above `High`.
+    Max,
 }
 
 impl ThinkingLevel {
-    pub const ALL: [Self; 4] = [Self::Off, Self::Low, Self::Medium, Self::High];
+    pub const ALL: [Self; 6] = [
+        Self::Off,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+        Self::Max,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -106,6 +117,17 @@ impl ThinkingLevel {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    /// `self`, or `High` when it is higher: for providers whose models have no
+    /// tier above `High`.
+    pub fn clamp_to_high(self) -> Self {
+        match self {
+            Self::XHigh | Self::Max => Self::High,
+            other => other,
         }
     }
 }
@@ -124,7 +146,8 @@ impl std::str::FromStr for ThinkingLevel {
             .into_iter()
             .find(|l| l.as_str().eq_ignore_ascii_case(s.trim()))
             .ok_or_else(|| {
-                format!("unknown thinking level `{s}` (expected off, low, medium or high)")
+                let levels = Self::ALL.map(Self::as_str).join(", ");
+                format!("unknown thinking level `{s}` (expected one of: {levels})")
             })
     }
 }
@@ -139,6 +162,10 @@ pub struct ChatRequest<'a> {
     pub tools: &'a [ToolSpec],
     pub max_tokens: Option<u32>,
     pub thinking: ThinkingLevel,
+    /// Stable id of the conversation this request belongs to, if it has one.
+    /// Providers may use it for cache affinity or correlation; `None` for runs
+    /// without a persisted session.
+    pub session_id: Option<&'a str>,
 }
 
 pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<StreamChunk, ProviderError>> + Send>>;
@@ -213,6 +240,35 @@ mod tests {
         }
         async fn stream(&self, _: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
             Err(ProviderError::Request("unused".into()))
+        }
+    }
+
+    #[test]
+    fn thinking_levels_round_trip_through_their_names() {
+        for level in ThinkingLevel::ALL {
+            assert_eq!(level.as_str().parse::<ThinkingLevel>().unwrap(), level);
+            let json = serde_json::to_string(&level).unwrap();
+            assert_eq!(json, format!("\"{level}\""));
+            assert_eq!(serde_json::from_str::<ThinkingLevel>(&json).unwrap(), level);
+        }
+        assert_eq!(" XHigh ".parse::<ThinkingLevel>(), Ok(ThinkingLevel::XHigh));
+    }
+
+    #[test]
+    fn thinking_levels_are_ordered_and_unknown_names_list_them_all() {
+        assert!(ThinkingLevel::ALL.windows(2).all(|w| w[0] != w[1]));
+        let err = "ultra".parse::<ThinkingLevel>().unwrap_err();
+        for level in ThinkingLevel::ALL {
+            assert!(err.contains(level.as_str()), "{err}");
+        }
+    }
+
+    #[test]
+    fn clamp_to_high_only_lowers_the_top_tiers() {
+        use ThinkingLevel::*;
+        assert_eq!([XHigh.clamp_to_high(), Max.clamp_to_high()], [High, High]);
+        for l in [Off, Low, Medium, High] {
+            assert_eq!(l.clamp_to_high(), l);
         }
     }
 

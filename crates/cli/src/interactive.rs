@@ -373,6 +373,7 @@ impl Backend {
         config.thinking = self.thinking;
         config.system = self.system.clone();
         config.cwd = self.cwd.clone();
+        config.session_id = Some(self.writer.id().to_string());
         let agent = AgentLoop::new(
             self.provider.clone(),
             self.registry.clone(),
