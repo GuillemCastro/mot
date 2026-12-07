@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "mot-bench"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.88"
+description = "Standards-based performance and quality benchmarking harness for mot and competing AI coding agents"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+libc = "0.2"
+rand = "0.9"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process", "signal"] }
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }

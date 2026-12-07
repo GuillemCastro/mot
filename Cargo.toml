@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["bench"]
 members = [
     "crates/core",
     "crates/providers",
@@ -73,3 +74,9 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
