@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use mot_core::ThinkingLevel;
 use serde::Deserialize;
 
@@ -87,18 +87,7 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
         };
-        Self::parse(&text).with_context(|| format!("invalid config {}", path.display()))
-    }
-
-    fn parse(text: &str) -> Result<Self> {
-        let raw: toml::Table = toml::from_str(text)?;
-        if raw.contains_key("web") {
-            bail!(
-                "the [web] section was removed: set `web_search_model = \"<model>\"` on the \
-                 [providers.<name>] table whose model should serve web_search and web_fetch"
-            );
-        }
-        Ok(toml::from_str(text)?)
+        toml::from_str(&text).with_context(|| format!("invalid config {}", path.display()))
     }
 }
 
@@ -192,20 +181,6 @@ mod tests {
             "[providers.x]\nkind = \"anthropic\"\nkey = \"x\"",
         ] {
             assert!(toml::from_str::<Config>(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn the_removed_web_section_gets_a_migration_hint() {
-        for old in [
-            "[web]\nmodel = \"m\"",
-            "[[web.providers]]\nkind = \"anthropic\"\nmodel = \"m\"",
-        ] {
-            let err = format!("{:#}", Config::parse(old).unwrap_err());
-            assert!(
-                err.contains("[web] section was removed") && err.contains("web_search_model"),
-                "{err}"
-            );
         }
     }
 
