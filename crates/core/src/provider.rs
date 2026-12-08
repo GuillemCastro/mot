@@ -163,7 +163,8 @@ pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<StreamChunk, ProviderErr
 /// A model a provider can serve.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
-    /// Identifier to pass as `ChatRequest::model`.
+    /// Identifier to pass as `ChatRequest::model`: the bare model id, without
+    /// the provider.
     pub id: String,
     pub display_name: String,
     /// Name of the provider serving it (`Provider::name`).
@@ -172,6 +173,13 @@ pub struct ModelInfo {
     pub context_window: Option<u32>,
     /// Maximum output size in tokens, if known.
     pub max_output_tokens: Option<u32>,
+}
+
+impl ModelInfo {
+    /// The provider and model this describes.
+    pub fn model_ref(&self) -> crate::ModelRef {
+        crate::ModelRef::new(&self.provider, &self.id)
+    }
 }
 
 /// Maps a provider name (the `<provider>` of a [`ModelRef`](crate::ModelRef)) to

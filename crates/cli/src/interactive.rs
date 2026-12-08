@@ -101,13 +101,12 @@ pub async fn run(
         None => Vec::new(),
     };
     let tui_config = TuiConfig {
-        model: opts.model.to_string(),
+        model: opts.model.clone(),
         session_id: session_id.to_string(),
         thinking: opts.thinking,
         cwd: opts.cwd.clone(),
         history: history.clone(),
         auth: auth_entries,
-        auth_provider: crate::providers::DEFAULT_PROVIDER.to_string(),
         skills: opts
             .skills
             .iter()
@@ -263,7 +262,7 @@ impl Backend {
                 }
             }
             UiCommand::Cancel => self.cancel.cancel(),
-            UiCommand::SetModel(id) => self.switch_model(&id).await,
+            UiCommand::SetModel(model) => self.switch_model(model).await,
             UiCommand::SetThinking(level) => self.agent.update_settings(|s| s.thinking = level),
             UiCommand::Clear { reply } => {
                 if let Some(handle) = run.take() {
@@ -403,13 +402,13 @@ impl Backend {
 
     /// Switch to `<provider>/<model>`, but only if that provider can be used now.
     /// A bad name or a missing login keeps the current model and says why.
-    async fn switch_model(&mut self, id: &str) {
-        match crate::providers::validate_switch(&*self.providers, id).await {
-            Ok(model) => {
+    async fn switch_model(&mut self, model: ModelRef) {
+        match crate::providers::validate_switch(&*self.providers, &model).await {
+            Ok(()) => {
                 self.agent.update_settings(|s| s.model = model.clone());
                 self.active.send_replace(model);
             }
-            Err(e) => self.error(format!("cannot switch to {id}: {e}")),
+            Err(e) => self.error(format!("cannot switch to {model}: {e}")),
         }
     }
 
@@ -751,7 +750,7 @@ mod tests {
         let mut h = harness(provider.clone(), None);
         h.send(UiCommand::Submit("first".into()));
         h.until_finished().await;
-        h.send(UiCommand::SetModel("fake/model-b".into()));
+        h.send(UiCommand::SetModel(ModelRef::new("fake", "model-b")));
         h.send(UiCommand::Submit("second".into()));
         h.until_finished().await;
         h.finish().await;
@@ -1070,7 +1069,7 @@ mod tests {
             None,
             Vec::new(),
         );
-        h.send(UiCommand::SetModel("other/vendor/m2".into()));
+        h.send(UiCommand::SetModel(ModelRef::new("other", "vendor/m2")));
         match next_model_event(&mut h).await {
             AgentEvent::ModelChanged(m) => assert_eq!(m, ModelRef::new("other", "vendor/m2")),
             other => panic!("unexpected {other:?}"),
@@ -1100,15 +1099,14 @@ mod tests {
             None,
             Vec::new(),
         );
-        for (id, expect) in [
-            ("idle/m", "mot login idle"),
-            ("ghost/m", "unknown provider \"ghost\""),
-            ("bare-id", "has no provider"),
+        for (provider, expect) in [
+            ("idle", "mot login idle"),
+            ("ghost", "unknown provider \"ghost\""),
         ] {
-            h.send(UiCommand::SetModel(id.into()));
+            h.send(UiCommand::SetModel(ModelRef::new(provider, "m")));
             match next_model_event(&mut h).await {
                 AgentEvent::Error(m) => assert!(
-                    m.starts_with(&format!("cannot switch to {id}:")) && m.contains(expect),
+                    m.starts_with(&format!("cannot switch to {provider}/m:")) && m.contains(expect),
                     "{m}"
                 ),
                 other => panic!("unexpected {other:?}"),
@@ -1132,7 +1130,7 @@ mod tests {
             None,
             Vec::new(),
         );
-        h.send(UiCommand::SetModel("other/m2".into()));
+        h.send(UiCommand::SetModel(ModelRef::new("other", "m2")));
         next_model_event(&mut h).await;
         let (tx, rx) = oneshot::channel();
         h.send(UiCommand::Clear { reply: tx });
@@ -1149,7 +1147,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         h.send(UiCommand::ListModels { reply: tx });
         let models = rx.await.unwrap().unwrap();
-        assert_eq!(models[0].id, "fake/fake-1");
+        assert_eq!(models[0].id, "fake-1");
         assert_eq!(models[0].provider, "fake");
 
         let (tx, rx) = oneshot::channel();

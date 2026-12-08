@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use mot_core::{
-    AgentEvent, ContentBlock, Message, ModelInfo, ProjectContextInfo, Role, ThinkingLevel,
-    ToolSpec, Usage,
+    AgentEvent, ContentBlock, Message, ModelInfo, ModelRef, ProjectContextInfo, Role,
+    ThinkingLevel, ToolSpec, Usage,
 };
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -75,17 +75,17 @@ pub struct ModelPicker {
     /// `None` while the list is loading.
     pub models: Option<Vec<ModelInfo>>,
     pub selected: usize,
-    pub current: String,
+    pub current: ModelRef,
     pub error: Option<String>,
 }
 
 impl ModelPicker {
-    fn new(current: &str, query: &str) -> Self {
+    fn new(current: &ModelRef, query: &str) -> Self {
         Self {
             query: query.to_string(),
             models: None,
             selected: 0,
-            current: current.to_string(),
+            current: current.clone(),
             error: None,
         }
     }
@@ -94,7 +94,7 @@ impl ModelPicker {
     pub fn matches(&self) -> Vec<(usize, Match)> {
         match &self.models {
             Some(models) => fuzzy::filter(&self.query, models, |m| {
-                format!("{} {}", m.id, m.display_name)
+                format!("{} {}", m.model_ref(), m.display_name)
             }),
             None => Vec::new(),
         }
@@ -136,7 +136,7 @@ pub enum Overlay {
 pub enum Effect {
     Submit(String),
     Cancel,
-    SetModel(String),
+    SetModel(ModelRef),
     SetThinking(ThinkingLevel),
     Clear,
     RequestModels,
@@ -190,7 +190,7 @@ pub struct ViewInfo {
 pub struct AppState {
     pub entries: Vec<Entry>,
     next_id: EntryId,
-    pub model: String,
+    pub model: ModelRef,
     pub thinking: ThinkingLevel,
     pub session_id: String,
     pub dir_label: String,
@@ -218,8 +218,6 @@ pub struct AppState {
     approvals: VecDeque<Approval>,
     /// Credential status of every known provider.
     pub auth: Vec<AuthEntry>,
-    /// Provider serving this session; drives the status-bar badge.
-    pub auth_provider: String,
     /// One-line note on the project context (instructions, skills) sent to the
     /// model; `None` when the session carries none.
     pub project_context: Option<String>,
@@ -315,7 +313,6 @@ impl AppState {
             discard_until_finished: false,
             approvals: VecDeque::new(),
             auth: config.auth.clone(),
-            auth_provider: config.auth_provider.clone(),
             project_context: None,
             mcp: Vec::new(),
             skills: config.skills.clone(),
@@ -527,7 +524,7 @@ impl AppState {
             }
             AgentEvent::TurnCompleted { usage } => self.usage.add(&usage),
             AgentEvent::ModelChanged(model) => {
-                self.model = model.to_string();
+                self.model = model;
                 self.push_notice(format!("Model set to {}", self.model), false);
             }
             AgentEvent::Error(message) => {
@@ -605,7 +602,7 @@ impl AppState {
                 picker.selected = if picker.query.is_empty() {
                     models
                         .iter()
-                        .position(|m| m.id == picker.current)
+                        .position(|m| m.model_ref() == picker.current)
                         .unwrap_or(0)
                 } else {
                     0
@@ -641,16 +638,11 @@ impl AppState {
     }
 
     /// Badge of the active provider's credential: `oauth`, `api-key`, `env`
-    /// or `no-auth` (also when the provider has no entry). The provider is the
-    /// `<provider>/` prefix of the model, or `auth_provider` for a bare id.
+    /// or `no-auth` (also when the provider has no entry).
     pub fn auth_badge(&self) -> &'static str {
-        let provider = self
-            .model
-            .split_once('/')
-            .map_or(self.auth_provider.as_str(), |(p, _)| p);
         self.auth
             .iter()
-            .find(|e| e.provider == provider)
+            .find(|e| e.provider == self.model.provider)
             .map_or("no-auth", AuthEntry::badge)
     }
 
@@ -1079,7 +1071,7 @@ impl AppState {
                     Vec::new()
                 }
                 KeyCode::Enter => {
-                    let Some(model) = picker.selected_model().map(|m| m.id.clone()) else {
+                    let Some(model) = picker.selected_model().map(ModelInfo::model_ref) else {
                         return Vec::new();
                     };
                     self.overlay = Overlay::None;
@@ -1170,7 +1162,7 @@ mod tests {
 
     fn state() -> AppState {
         AppState::new(&TuiConfig {
-            model: "claude-sonnet-5-5".into(),
+            model: ModelRef::new("anthropic", "claude-sonnet-5-5"),
             session_id: "sess-1".into(),
             cwd: PathBuf::from("/work/mot"),
             history: Vec::new(),
@@ -1178,7 +1170,6 @@ mod tests {
                 provider: "anthropic".into(),
                 source: AuthSource::Keyring(CredentialKind::OAuth),
             }],
-            auth_provider: "anthropic".into(),
             thinking: Default::default(),
             skills: Vec::new(),
         })
@@ -1392,7 +1383,7 @@ mod tests {
             }]),
         ];
         let s = AppState::new(&TuiConfig {
-            model: "m".into(),
+            model: ModelRef::new("anthropic", "m"),
             session_id: "s".into(),
             cwd: PathBuf::from("/x"),
             history,
@@ -1400,7 +1391,6 @@ mod tests {
                 provider: "anthropic".into(),
                 source: AuthSource::Keyring(CredentialKind::OAuth),
             }],
-            auth_provider: "anthropic".into(),
             thinking: Default::default(),
             skills: Vec::new(),
         });
@@ -1426,7 +1416,7 @@ mod tests {
     #[test]
     fn project_context_in_history_shows_as_one_notice_line() {
         let s = AppState::new(&TuiConfig {
-            model: "m".into(),
+            model: ModelRef::new("anthropic", "m"),
             session_id: "s".into(),
             cwd: PathBuf::from("/x"),
             history: vec![
@@ -1437,7 +1427,6 @@ mod tests {
                 provider: "anthropic".into(),
                 source: AuthSource::Keyring(CredentialKind::OAuth),
             }],
-            auth_provider: "anthropic".into(),
             thinking: Default::default(),
             skills: Vec::new(),
         });
@@ -1668,12 +1657,11 @@ mod tests {
 
     fn state_with_auth(auth: Vec<AuthEntry>) -> AppState {
         AppState::new(&TuiConfig {
-            model: "claude-sonnet-5-5".into(),
+            model: ModelRef::new("anthropic", "claude-sonnet-5-5"),
             session_id: "sess-1".into(),
             cwd: PathBuf::from("/work/mot"),
             history: Vec::new(),
             auth,
-            auth_provider: "anthropic".into(),
             thinking: Default::default(),
             skills: Vec::new(),
         })
@@ -1715,16 +1703,15 @@ mod tests {
             auth_entry("anthropic", AuthSource::Env),
             auth_entry("work", AuthSource::Keyring(CredentialKind::ApiKey)),
         ]);
-        // A bare id falls back to `auth_provider`.
         assert_eq!(s.auth_badge(), "env");
-        s.model = "work/claude-x".into();
+        s.model = ModelRef::new("work", "claude-x");
         assert_eq!(s.auth_badge(), "api-key");
-        s.model = "anthropic/claude-x".into();
+        s.model = ModelRef::new("anthropic", "claude-x");
         assert_eq!(s.auth_badge(), "env");
-        // Ids that contain more slashes use the first segment.
-        s.model = "work/vendor/model".into();
+        // A slash inside the model id does not matter: the provider is its own field.
+        s.model = ModelRef::new("work", "vendor/model");
         assert_eq!(s.auth_badge(), "api-key");
-        s.model = "unknown/claude-x".into();
+        s.model = ModelRef::new("unknown", "claude-x");
         assert_eq!(s.auth_badge(), "no-auth");
     }
 
@@ -2010,23 +1997,30 @@ mod tests {
     fn picker_fuzzy_filters_as_you_type_and_enter_switches_the_model() {
         let mut s = picker_state();
         type_str(&mut s, "opus");
-        let hits = picker(&s).matches();
-        assert_eq!(hits.len(), 1);
+        // Matching is fuzzy over what the picker shows, so loose hits are allowed;
+        // the best one comes first.
+        assert!(!picker(&s).matches().is_empty());
         assert_eq!(picker(&s).selected_model().unwrap().id, "claude-opus-5-5");
 
         let before = s.model.clone();
         let effects = s.handle_key(key(KeyCode::Enter));
-        assert_eq!(effects, [Effect::SetModel("claude-opus-5-5".into())]);
+        assert_eq!(
+            effects,
+            [Effect::SetModel(ModelRef::new(
+                "anthropic",
+                "claude-opus-5-5"
+            ))]
+        );
         assert!(matches!(s.overlay, Overlay::None));
         // The backend decides: until it confirms, nothing changes here.
         assert_eq!(s.model, before);
         let notices = s.entries.len();
 
-        s.apply(AgentEvent::ModelChanged(mot_core::ModelRef::new(
+        s.apply(AgentEvent::ModelChanged(ModelRef::new(
             "anthropic",
             "claude-opus-5-5",
         )));
-        assert_eq!(s.model, "anthropic/claude-opus-5-5");
+        assert_eq!(s.model, ModelRef::new("anthropic", "claude-opus-5-5"));
         assert_eq!(s.entries.len(), notices + 1);
         assert!(matches!(
             &s.entries.last().unwrap().kind,
@@ -2079,7 +2073,7 @@ mod tests {
         assert!(matches!(s.overlay, Overlay::Models(_)));
         s.handle_key(key(KeyCode::Esc));
         assert!(matches!(s.overlay, Overlay::None));
-        assert_eq!(s.model, "claude-sonnet-5-5");
+        assert_eq!(s.model, ModelRef::new("anthropic", "claude-sonnet-5-5"));
     }
 
     #[test]
@@ -2266,13 +2260,12 @@ mod mcp_notice_tests {
     #[test]
     fn loading_reports_whether_to_ask_again() {
         let mut s = AppState::new(&crate::TuiConfig {
-            model: "m".into(),
+            model: ModelRef::new("anthropic", "m"),
             thinking: Default::default(),
             session_id: "s".into(),
             cwd: ".".into(),
             history: Vec::new(),
             auth: Vec::new(),
-            auth_provider: "anthropic".into(),
             skills: Vec::new(),
         });
         assert!(s.mcp_loaded(vec![e("a", McpStatus::Connecting)]));

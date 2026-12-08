@@ -47,22 +47,21 @@ pub fn parse_model(names: &[String], id: &str, source: &str) -> Result<ModelRef,
     Ok(model)
 }
 
-/// A switch to `id` that is known to work: the provider exists and has
+/// Whether `model` can be switched to now: its provider exists and has
 /// credentials. A failure leaves the caller's current model untouched.
 pub async fn validate_switch(
     providers: &dyn ProviderResolver,
-    id: &str,
-) -> Result<ModelRef, String> {
-    let model = parse_model(&providers.names(), id, "model")?;
+    model: &ModelRef,
+) -> Result<(), String> {
     providers
         .resolve(&model.provider)
         .await
-        .map_err(|e| e.to_string())?;
-    Ok(model)
+        .map(drop)
+        .map_err(|e| e.to_string())
 }
 
-/// Every usable provider's models as `<provider>/<model>`: the ones that can
-/// be resolved, i.e. that are signed in.
+/// Every usable provider's models: the ones that can be resolved, i.e. that
+/// are signed in. Each keeps its bare id and names its provider.
 pub async fn list_models(providers: &Arc<dyn ProviderResolver>) -> Result<Vec<ModelInfo>, String> {
     let mut tasks = Vec::new();
     for name in providers.names() {
@@ -77,7 +76,6 @@ pub async fn list_models(providers: &Arc<dyn ProviderResolver>) -> Result<Vec<Mo
     for task in tasks {
         if let Ok(Some((name, models))) = task.await {
             all.extend(models.into_iter().map(|m| ModelInfo {
-                id: ModelRef::new(&name, &m.id).to_string(),
                 provider: name.clone(),
                 ..m
             }));
@@ -271,8 +269,8 @@ impl ProviderRegistry {
         if signed_in.is_empty() { all } else { signed_in }
     }
 
-    /// Every listed provider's models as `<provider>/<model>` ids, with why a
-    /// provider showed its built-in list instead of the live one.
+    /// Every listed provider's models, with why a provider showed its built-in
+    /// list instead of the live one.
     pub async fn discover(&self) -> Vec<Listing> {
         let mut listings = Vec::new();
         for name in self.listed().await {
@@ -295,7 +293,6 @@ impl ProviderRegistry {
             let models = models
                 .into_iter()
                 .map(|m| ModelInfo {
-                    id: ModelRef::new(&name, &m.id).to_string(),
                     provider: name.clone(),
                     ..m
                 })
@@ -673,16 +670,12 @@ mod tests {
             &[("work", spec(None, None)), ("idle", spec(None, None))],
             &[("work", "k")],
         );
-        assert_eq!(
-            validate_switch(&*r, "work/claude-x").await.unwrap(),
-            ModelRef::new("work", "claude-x")
-        );
-        let err = validate_switch(&*r, "idle/claude-x").await.unwrap_err();
+        let to = |p: &str| ModelRef::new(p, "claude-x");
+        assert_eq!(validate_switch(&*r, &to("work")).await, Ok(()));
+        let err = validate_switch(&*r, &to("idle")).await.unwrap_err();
         assert!(err.contains("mot login idle"), "{err}");
-        let err = validate_switch(&*r, "nope/claude-x").await.unwrap_err();
+        let err = validate_switch(&*r, &to("nope")).await.unwrap_err();
         assert!(err.contains("unknown provider \"nope\""), "{err}");
-        let err = validate_switch(&*r, "claude-x").await.unwrap_err();
-        assert!(err.contains("has no provider"), "{err}");
     }
 
     #[tokio::test]
@@ -698,8 +691,9 @@ mod tests {
         let resolver: Arc<dyn ProviderResolver> = r;
         let models = list_models(&resolver).await.unwrap();
         assert_eq!(models.len(), 1, "signed-out providers are skipped");
-        assert_eq!(models[0].id, "work/claude-x");
+        assert_eq!(models[0].id, "claude-x", "the id stays bare");
         assert_eq!(models[0].provider, "work");
+        assert_eq!(models[0].model_ref(), ModelRef::new("work", "claude-x"));
         assert_eq!(models[0].context_window, Some(1000));
         assert_eq!(
             server.requests()[0].api_key.as_deref(),
@@ -725,7 +719,12 @@ mod tests {
         let listings = r.discover().await;
         let work = listings.iter().find(|l| l.provider == "work").unwrap();
         assert!(work.note.as_deref().unwrap().contains("built-in list"));
-        assert!(!work.models.is_empty() && work.models.iter().all(|m| m.id.starts_with("work/")));
+        assert!(!work.models.is_empty());
+        assert!(
+            work.models
+                .iter()
+                .all(|m| m.provider == "work" && !m.id.contains('/'))
+        );
     }
 
     #[tokio::test]
