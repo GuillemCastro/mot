@@ -23,15 +23,15 @@ mod transcript;
 
 use std::path::PathBuf;
 
-use mot_core::{Message, ModelInfo, ThinkingLevel, ToolSpec};
+use mot_core::{Message, ModelInfo, ModelRef, ThinkingLevel, ToolSpec};
 use tokio::sync::oneshot;
 
 pub use app::run;
 
 /// Everything the TUI needs to start.
 pub struct TuiConfig {
-    /// Active model id, shown in the status bar and marked in `/model`.
-    pub model: String,
+    /// Active model, shown in the status bar and marked in `/model`.
+    pub model: ModelRef,
     /// Active thinking level, reported by `/thinking`.
     pub thinking: ThinkingLevel,
     pub session_id: String,
@@ -41,9 +41,6 @@ pub struct TuiConfig {
     pub history: Vec<Message>,
     /// Current credential status of every known provider.
     pub auth: Vec<AuthEntry>,
-    /// Id of the provider serving this session (e.g. `anthropic`); its entry
-    /// in `auth` drives the status-bar badge.
-    pub auth_provider: String,
     /// Skills found at startup, listed by `/skills` and activated by
     /// `/skill:<name>`.
     pub skills: Vec<SkillSummary>,
@@ -70,7 +67,7 @@ pub enum UiCommand {
     /// Cancel the turn in flight, if any.
     Cancel,
     /// Use this model for subsequent turns.
-    SetModel(String),
+    SetModel(ModelRef),
     /// Use this thinking level for subsequent turns.
     SetThinking(ThinkingLevel),
     /// Drop the conversation and start a new session; replies with its id.

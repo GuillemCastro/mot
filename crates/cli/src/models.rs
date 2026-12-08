@@ -32,13 +32,12 @@ pub async fn run<O: Write, E: Write>(
 
 /// Left-aligned table with a header row.
 fn render(models: &[ModelInfo]) -> String {
-    const HEADER: [&str; 5] = ["PROVIDER", "ID", "NAME", "CONTEXT", "MAX OUTPUT"];
-    let rows: Vec<[String; 5]> = models
+    const HEADER: [&str; 4] = ["MODEL", "NAME", "CONTEXT", "MAX OUTPUT"];
+    let rows: Vec<[String; 4]> = models
         .iter()
         .map(|m| {
             [
-                m.provider.clone(),
-                m.id.clone(),
+                m.model_ref().to_string(),
                 m.display_name.clone(),
                 format_tokens(m.context_window),
                 format_tokens(m.max_output_tokens),
@@ -54,7 +53,7 @@ fn render(models: &[ModelInfo]) -> String {
     }
 
     let mut out = String::new();
-    let mut line = |cells: [&str; 5]| {
+    let mut line = |cells: [&str; 4]| {
         let last = cells.len() - 1;
         for (i, (cell, w)) in cells.iter().zip(widths).enumerate() {
             if i == last {
@@ -118,9 +117,9 @@ mod tests {
             model("m", "M", None, None),
         ]);
         let expected = "\
-PROVIDER   ID                 NAME               CONTEXT  MAX OUTPUT
-anthropic  claude-sonnet-5-5  Claude Sonnet 5.5  1M       128K
-anthropic  m                  M                  -        -
+MODEL                        NAME               CONTEXT  MAX OUTPUT
+anthropic/claude-sonnet-5-5  Claude Sonnet 5.5  1M       128K
+anthropic/m                  M                  -        -
 ";
         assert_eq!(table, expected);
     }
