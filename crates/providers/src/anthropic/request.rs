@@ -187,9 +187,9 @@ fn wire_block(block: &ContentBlock, claude_code: bool) -> Option<WireBlock<'_>> 
 const MIN_THINKING_BUDGET: u32 = 1024;
 
 /// Token budget of extended thinking for models without adaptive thinking.
-/// Levels above `High` clamp to it.
+/// `High` and above share the largest budget.
 fn thinking_budget(level: ThinkingLevel) -> u32 {
-    match level.clamp_to_high() {
+    match level {
         ThinkingLevel::Off | ThinkingLevel::Low => MIN_THINKING_BUDGET,
         ThinkingLevel::Medium => 4_096,
         ThinkingLevel::High | ThinkingLevel::XHigh | ThinkingLevel::Max => 10_000,

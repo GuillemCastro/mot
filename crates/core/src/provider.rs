@@ -95,9 +95,7 @@ pub enum ThinkingLevel {
     Low,
     Medium,
     High,
-    /// Above `High`; providers whose models stop at `High` clamp down to it.
     XHigh,
-    /// The top tier; clamped like `XHigh` where a model has nothing above `High`.
     Max,
 }
 
@@ -119,15 +117,6 @@ impl ThinkingLevel {
             Self::High => "high",
             Self::XHigh => "xhigh",
             Self::Max => "max",
-        }
-    }
-
-    /// `self`, or `High` when it is higher: for providers whose models have no
-    /// tier above `High`.
-    pub fn clamp_to_high(self) -> Self {
-        match self {
-            Self::XHigh | Self::Max => Self::High,
-            other => other,
         }
     }
 }
@@ -260,15 +249,6 @@ mod tests {
         let err = "ultra".parse::<ThinkingLevel>().unwrap_err();
         for level in ThinkingLevel::ALL {
             assert!(err.contains(level.as_str()), "{err}");
-        }
-    }
-
-    #[test]
-    fn clamp_to_high_only_lowers_the_top_tiers() {
-        use ThinkingLevel::*;
-        assert_eq!([XHigh.clamp_to_high(), Max.clamp_to_high()], [High, High]);
-        for l in [Off, Low, Medium, High] {
-            assert_eq!(l.clamp_to_high(), l);
         }
     }
 
