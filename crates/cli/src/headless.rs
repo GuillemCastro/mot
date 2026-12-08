@@ -10,14 +10,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use mot_core::{
-    AgentConfig, AgentError, AgentEvent, AgentLoop, CancellationToken, Message, Provider,
-    RuntimeSettings, SessionId, ThinkingLevel, ToolRegistry, Usage,
+    AgentConfig, AgentError, AgentEvent, AgentLoop, CancellationToken, Message, ModelRef,
+    ProviderResolver, RuntimeSettings, SessionId, ThinkingLevel, ToolRegistry, Usage,
 };
 use tokio::sync::{RwLock, mpsc::UnboundedReceiver};
 
 pub struct Options {
     pub prompt: String,
-    pub model: String,
+    pub model: ModelRef,
     pub max_turns: u32,
     pub thinking: ThinkingLevel,
     pub system: Option<String>,
@@ -43,7 +43,7 @@ struct Consumed<O, E> {
 /// Run `opts.prompt` to completion. Replies go to `out`; errors and the usage
 /// summary go to `err`.
 pub async fn run<O, E>(
-    provider: Arc<dyn Provider>,
+    providers: Arc<dyn ProviderResolver>,
     opts: Options,
     cancel: CancellationToken,
     out: O,
@@ -67,7 +67,7 @@ where
     // A headless run is not persisted, but its requests still share one cache key.
     let agent = AgentLoop::new(
         SessionId::new(),
-        provider,
+        providers,
         Arc::new(RwLock::new(opts.registry)),
         tx,
         config,
@@ -236,8 +236,9 @@ fn format_usage(u: &Usage) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::testing::Fixed as Resolver;
     use async_trait::async_trait;
-    use mot_core::{ChatRequest, ChunkStream, ProviderError, StopReason, StreamChunk};
+    use mot_core::{ChatRequest, ChunkStream, Provider, ProviderError, StopReason, StreamChunk};
     use std::sync::{Arc, Mutex};
 
     /// Writer whose contents stay inspectable after being moved into the consumer thread.
@@ -292,7 +293,7 @@ mod tests {
     fn opts() -> Options {
         Options {
             prompt: "hi".into(),
-            model: "m".into(),
+            model: ModelRef::new("test", "m"),
             max_turns: 5,
             thinking: ThinkingLevel::Off,
             system: None,
@@ -338,7 +339,7 @@ mod tests {
         let mut o = opts();
         o.context = Some(Message::project_context("rules"));
         let status = run(
-            provider.clone(),
+            Resolver::only("test", provider.clone()),
             o,
             CancellationToken::new(),
             Shared::default(),
@@ -356,7 +357,10 @@ mod tests {
     async fn streams_text_to_stdout_and_usage_to_stderr() {
         let (out, err) = (Shared::default(), Shared::default());
         let status = run(
-            Arc::new(Fixed(Some(reply(&["Hello", ", ", "world"])))),
+            Resolver::only(
+                "test",
+                Arc::new(Fixed(Some(reply(&["Hello", ", ", "world"])))),
+            ),
             opts(),
             CancellationToken::new(),
             out.clone(),
@@ -377,7 +381,7 @@ mod tests {
     async fn no_extra_newline_when_reply_already_ends_with_one() {
         let out = Shared::default();
         run(
-            Arc::new(Fixed(Some(reply(&["done\n"])))),
+            Resolver::only("test", Arc::new(Fixed(Some(reply(&["done\n"]))))),
             opts(),
             CancellationToken::new(),
             out.clone(),
@@ -391,7 +395,7 @@ mod tests {
     async fn provider_failure_goes_to_stderr_with_nothing_on_stdout() {
         let (out, err) = (Shared::default(), Shared::default());
         let status = run(
-            Arc::new(Fixed(None)),
+            Resolver::only("test", Arc::new(Fixed(None))),
             opts(),
             CancellationToken::new(),
             out.clone(),
@@ -409,7 +413,7 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
         let status = run(
-            Arc::new(Fixed(Some(reply(&["never"])))),
+            Resolver::only("test", Arc::new(Fixed(Some(reply(&["never"]))))),
             opts(),
             cancel,
             Shared::default(),
@@ -424,7 +428,7 @@ mod tests {
         let err = Shared::default();
         let cancel = CancellationToken::new();
         let status = run(
-            Arc::new(Fixed(Some(reply(&["a", "b"])))),
+            Resolver::only("test", Arc::new(Fixed(Some(reply(&["a", "b"]))))),
             opts(),
             cancel.clone(),
             ClosedPipe,
@@ -623,7 +627,7 @@ mod tests {
         let (out, err) = (Shared::default(), Shared::default());
 
         let status = run(
-            provider.clone(),
+            Resolver::only("test", provider.clone()),
             o,
             CancellationToken::new(),
             out.clone(),

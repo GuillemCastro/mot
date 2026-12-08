@@ -6,6 +6,7 @@
 pub mod agent;
 pub mod event;
 pub mod message;
+pub mod model_ref;
 pub mod provider;
 pub mod prune;
 pub mod registry;
@@ -15,9 +16,10 @@ pub mod tool;
 pub use agent::{AgentConfig, AgentError, AgentLoop, RunSummary, RuntimeSettings};
 pub use event::{AgentEvent, EventSender};
 pub use message::{ContentBlock, ImageData, Message, ProjectContextInfo, Role};
+pub use model_ref::{ModelRef, ModelRefError};
 pub use provider::{
-    ChatRequest, ChunkStream, ModelInfo, Provider, ProviderError, StopReason, StreamChunk,
-    ThinkingLevel, Usage,
+    ChatRequest, ChunkStream, ModelInfo, Provider, ProviderError, ProviderResolver, StopReason,
+    StreamChunk, ThinkingLevel, Usage,
 };
 pub use prune::PrunePolicy;
 pub use registry::ToolRegistry;

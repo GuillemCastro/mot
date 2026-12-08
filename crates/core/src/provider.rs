@@ -1,6 +1,7 @@
 //! Provider abstraction: a request goes in, a stream of normalized chunks comes out.
 
 use std::pin::Pin;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_util::Stream;
@@ -171,6 +172,21 @@ pub struct ModelInfo {
     pub context_window: Option<u32>,
     /// Maximum output size in tokens, if known.
     pub max_output_tokens: Option<u32>,
+}
+
+/// Maps a provider name (the `<provider>` of a [`ModelRef`](crate::ModelRef)) to
+/// a ready provider.
+///
+/// Core only asks for providers by name. Reading config, reading credentials and
+/// building clients happen behind this trait, typically lazily on first use.
+#[async_trait]
+pub trait ProviderResolver: Send + Sync {
+    /// The provider called `name`. Fails with a user-readable error when the name
+    /// is unknown or the provider cannot be used (for example, not signed in).
+    async fn resolve(&self, name: &str) -> Result<Arc<dyn Provider>, ProviderError>;
+
+    /// Names of the providers this resolver knows, sorted.
+    fn names(&self) -> Vec<String>;
 }
 
 #[async_trait]

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use mot_providers::anthropic::AnthropicProvider;
-use mot_providers::{AuthFlow, AuthStatus, CredentialKind, ProviderAuth};
+use mot_providers::{AuthFlow, AuthStatus, ConfiguredProvider, CredentialKind, ProviderAuth};
 use mot_tui::{AuthEntry, AuthSource, CredentialKind as UiKind, OAuthStart};
 
 /// Something that re-reads its credentials after a login or logout.
@@ -28,6 +28,10 @@ pub struct AuthService {
     reload: Arc<dyn Reload>,
     env: Env,
     open_browser: fn(&str) -> bool,
+    /// Configured providers and where their credentials may come from.
+    configured: Vec<ConfiguredProvider>,
+    /// Providers that offer the browser login.
+    oauth: Vec<String>,
 }
 
 impl AuthService {
@@ -37,6 +41,28 @@ impl AuthService {
             reload,
             env: Box::new(|k| std::env::var(k).ok()),
             open_browser: crate::browser::open,
+            configured: Vec::new(),
+            oauth: vec!["anthropic".to_string()],
+        }
+    }
+
+    /// The providers from `config.toml`: listed even when signed out, with
+    /// their own environment variables, and `oauth` ones may use the browser login.
+    pub fn with_providers(
+        mut self,
+        configured: Vec<ConfiguredProvider>,
+        oauth: Vec<String>,
+    ) -> Self {
+        self.configured = configured;
+        self.oauth = oauth;
+        self
+    }
+
+    fn check_oauth(&self, provider: &str) -> Result<(), String> {
+        if self.oauth.iter().any(|p| p == provider) {
+            Ok(())
+        } else {
+            Err(format!("OAuth login is not available for {provider}"))
         }
     }
 
@@ -66,7 +92,7 @@ impl AuthService {
 
     fn entries_blocking(&self) -> Vec<AuthEntry> {
         self.flow
-            .auth_status_with(&self.env)
+            .auth_status_for(&self.env, &self.configured)
             .iter()
             .map(entry)
             .collect()
@@ -87,9 +113,7 @@ impl AuthService {
 
     /// Start the browser login; opens the URL best-effort.
     pub async fn begin_oauth(self: &Arc<Self>, provider: &str) -> Result<OAuthStart, String> {
-        if provider != "anthropic" {
-            return Err(format!("OAuth login is not available for {provider}"));
-        }
+        self.check_oauth(provider)?;
         let start = self
             .flow
             .begin_anthropic_oauth()
@@ -110,11 +134,9 @@ impl AuthService {
         start: &OAuthStart,
         pasted: &str,
     ) -> Result<Vec<AuthEntry>, String> {
-        if provider != "anthropic" {
-            return Err(format!("OAuth login is not available for {provider}"));
-        }
+        self.check_oauth(provider)?;
         self.flow
-            .complete_anthropic_oauth(&start.verifier, &start.state, pasted)
+            .complete_anthropic_oauth(provider, &start.verifier, &start.state, pasted)
             .await
             .map_err(|e| e.to_string())?;
         Ok(self.after_change().await)

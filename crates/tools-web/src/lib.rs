@@ -77,7 +77,7 @@ fn select(providers: &[WebProvider], cap: Capability) -> Result<&WebProvider, To
             };
             ToolError::Failed(format!(
                 "{} is unavailable: {configured}. {} needs a provider with native web support \
-                 (for example Anthropic); add one under [web.providers] in \
+                 (for example Anthropic); add one under [providers.<name>] in \
                  ~/.config/mot/config.toml.",
                 cap.tool(),
                 cap.noun()
