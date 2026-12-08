@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use mot_core::{
     AgentConfig, AgentError, AgentEvent, AgentLoop, CancellationToken, Message, Provider,
-    ThinkingLevel, ToolRegistry, Usage,
+    RuntimeSettings, SessionId, ThinkingLevel, ToolRegistry, Usage,
 };
 use tokio::sync::{RwLock, mpsc::UnboundedReceiver};
 
@@ -59,11 +59,20 @@ where
         std::thread::spawn(move || consume(rx, out, err, &cancel))
     };
 
-    let mut config = AgentConfig::new(opts.model);
+    let mut config = AgentConfig::new();
     config.max_turns = opts.max_turns;
-    config.thinking = opts.thinking;
     config.system = opts.system;
-    let agent = AgentLoop::new(provider, Arc::new(RwLock::new(opts.registry)), tx, config);
+    let mut settings = RuntimeSettings::new(opts.model);
+    settings.thinking = opts.thinking;
+    // A headless run is not persisted, but its requests still share one cache key.
+    let agent = AgentLoop::new(
+        SessionId::new(),
+        provider,
+        Arc::new(RwLock::new(opts.registry)),
+        tx,
+        config,
+        settings,
+    );
     let mut history: Vec<Message> = opts.context.into_iter().collect();
     history.push(Message::user(opts.prompt));
     let result = agent.run(&mut history, &cancel).await;

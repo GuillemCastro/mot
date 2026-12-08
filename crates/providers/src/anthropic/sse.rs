@@ -352,7 +352,7 @@ mod tests {
     use super::*;
     use mot_core::{
         AgentConfig, AgentLoop, CancellationToken, ChatRequest, ContentBlock, Message, Provider,
-        ToolRegistry,
+        RuntimeSettings, SessionId, ToolRegistry,
     };
     use std::sync::Arc;
     use tokio::sync::{RwLock, mpsc};
@@ -578,13 +578,15 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         // One turn only: the unregistered tool yields an error result and the
         // loop then stops at max_turns, leaving turn one's message to inspect.
-        let mut cfg = AgentConfig::new("m");
+        let mut cfg = AgentConfig::new();
         cfg.max_turns = 1;
         let agent = AgentLoop::new(
+            SessionId::new(),
             Arc::new(Fixture(tool_fixture())),
             Arc::new(RwLock::new(ToolRegistry::new())),
             tx,
             cfg,
+            RuntimeSettings::new("m"),
         );
         let mut history = vec![Message::user("weather?")];
         let _ = agent.run(&mut history, &CancellationToken::new()).await;

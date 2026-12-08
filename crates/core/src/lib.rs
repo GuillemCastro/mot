@@ -12,7 +12,7 @@ pub mod registry;
 pub mod session;
 pub mod tool;
 
-pub use agent::{AgentConfig, AgentError, AgentLoop, RunSummary};
+pub use agent::{AgentConfig, AgentError, AgentLoop, RunSummary, RuntimeSettings};
 pub use event::{AgentEvent, EventSender};
 pub use message::{ContentBlock, ImageData, Message, ProjectContextInfo, Role};
 pub use provider::{
@@ -21,6 +21,6 @@ pub use provider::{
 };
 pub use prune::PrunePolicy;
 pub use registry::ToolRegistry;
-pub use session::{Session, SessionError, SessionHeader, SessionStore, SessionWriter};
+pub use session::{Session, SessionError, SessionHeader, SessionId, SessionStore, SessionWriter};
 pub use tokio_util::sync::CancellationToken;
 pub use tool::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};

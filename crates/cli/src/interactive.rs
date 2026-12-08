@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use mot_core::{
-    AgentConfig, AgentEvent, AgentLoop, CancellationToken, Message, Provider, SessionStore,
-    SessionWriter, ThinkingLevel, ToolRegistry,
+    AgentConfig, AgentEvent, AgentLoop, CancellationToken, Message, Provider, RuntimeSettings,
+    SessionId, SessionStore, SessionWriter, ThinkingLevel, ToolRegistry,
 };
 use mot_skills::Skill;
 use mot_tools_mcp::{McpManager, ServerInfo, ServerStatus};
@@ -71,22 +71,24 @@ pub struct Outcome {
 pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> {
     // A new session is seeded with the project instructions but writes them
     // to disk only with its first message, so an unused session leaves no file.
-    let (history, writer, saved) = match &opts.resume {
+    let (session_id, history, writer, saved) = match &opts.resume {
         Some(id) => {
+            let id = SessionId::parse(id).with_context(|| format!("invalid session id {id}"))?;
             let (session, writer) = opts
                 .store
-                .resume(id)
+                .resume(&id)
                 .with_context(|| format!("cannot resume session {id}"))?;
             let saved = session.messages.len();
-            (session.messages, writer, saved)
+            (id, session.messages, writer, saved)
         }
-        None => (
-            opts.context.iter().cloned().collect(),
-            opts.store
-                .create(&opts.cwd)
-                .context("cannot create a session file")?,
-            0,
-        ),
+        None => {
+            let id = SessionId::new();
+            let writer = opts
+                .store
+                .create(&id, &opts.cwd)
+                .context("cannot create a session file")?;
+            (id, opts.context.iter().cloned().collect(), writer, 0)
+        }
     };
 
     let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -97,7 +99,7 @@ pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> 
     };
     let tui_config = TuiConfig {
         model: opts.model.clone(),
-        session_id: writer.id().to_string(),
+        session_id: session_id.to_string(),
         thinking: opts.thinking,
         cwd: opts.cwd.clone(),
         history: history.clone(),
@@ -117,6 +119,20 @@ pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> 
     if let Some(mcp) = &opts.mcp {
         mcp.start(registry.clone());
     }
+    let mut config = AgentConfig::new();
+    config.max_turns = opts.max_turns;
+    config.system = opts.system;
+    config.cwd = opts.cwd;
+    let mut settings = RuntimeSettings::new(opts.model);
+    settings.thinking = opts.thinking;
+    let agent = Arc::new(AgentLoop::new(
+        session_id,
+        provider.clone(),
+        registry.clone(),
+        event_tx.clone(),
+        config.clone(),
+        settings,
+    ));
     let backend = Backend {
         provider,
         auth: opts.auth,
@@ -127,12 +143,9 @@ pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> 
         saved,
         writer,
         history,
-        model: opts.model,
-        max_turns: opts.max_turns,
-        thinking: opts.thinking,
-        system: opts.system,
+        agent,
+        config,
         context: opts.context,
-        cwd: opts.cwd,
         events: event_tx,
         cancel: CancellationToken::new(),
         persisted: 0,
@@ -161,13 +174,13 @@ struct Backend {
     /// Messages in the session file.
     saved: usize,
     history: Vec<Message>,
-    model: String,
-    max_turns: u32,
-    thinking: ThinkingLevel,
-    system: Option<String>,
+    /// The conversation's agent: it owns the session id and the live model and
+    /// thinking settings. `/clear` replaces it.
+    agent: Arc<AgentLoop>,
+    /// Template for the agent a new session gets.
+    config: AgentConfig,
     /// Seeds each new session (`/clear` included).
     context: Option<Message>,
-    cwd: PathBuf,
     events: UnboundedSender<AgentEvent>,
     /// Cancels the run in flight.
     cancel: CancellationToken,
@@ -206,7 +219,7 @@ impl Backend {
         }
         self.discard_if_empty();
         Outcome {
-            session_id: self.writer.id().to_string(),
+            session_id: self.agent.session_id().to_string(),
             saved: self.saved,
         }
     }
@@ -244,23 +257,25 @@ impl Backend {
                 }
             }
             UiCommand::Cancel => self.cancel.cancel(),
-            UiCommand::SetModel(model) => self.model = model,
-            UiCommand::SetThinking(level) => self.thinking = level,
+            UiCommand::SetModel(model) => self.agent.update_settings(|s| s.model = model),
+            UiCommand::SetThinking(level) => self.agent.update_settings(|s| s.thinking = level),
             UiCommand::Clear { reply } => {
                 if let Some(handle) = run.take() {
                     self.cancel.cancel();
                     self.finish_run(handle.await);
                 }
                 self.discard_if_empty();
-                match self.store.create(&self.cwd) {
+                let id = SessionId::new();
+                match self.store.create(&id, &self.config.cwd) {
                     Ok(writer) => {
+                        self.agent = self.new_agent(id);
                         self.writer = writer;
                         self.history = self.context.iter().cloned().collect();
                         self.saved = 0;
                     }
                     Err(e) => self.error(format!("cannot start a new session: {e}")),
                 }
-                let _ = reply.send(self.writer.id().to_string());
+                let _ = reply.send(self.agent.session_id().to_string());
             }
             UiCommand::ListModels { reply } => {
                 let provider = self.provider.clone();
@@ -368,18 +383,7 @@ impl Backend {
 
     /// Run the agent over the current history on its own task.
     fn start_run(&mut self) -> Run {
-        let mut config = AgentConfig::new(self.model.clone());
-        config.max_turns = self.max_turns;
-        config.thinking = self.thinking;
-        config.system = self.system.clone();
-        config.cwd = self.cwd.clone();
-        config.session_id = Some(self.writer.id().to_string());
-        let agent = AgentLoop::new(
-            self.provider.clone(),
-            self.registry.clone(),
-            self.events.clone(),
-            config,
-        );
+        let agent = self.agent.clone();
         self.cancel = CancellationToken::new();
         let cancel = self.cancel.clone();
         let mut history = std::mem::take(&mut self.history);
@@ -389,6 +393,18 @@ impl Backend {
             let _ = agent.run(&mut history, &cancel).await;
             history
         })
+    }
+
+    /// A new agent for session `id`, carrying over the current runtime settings.
+    fn new_agent(&self, id: SessionId) -> Arc<AgentLoop> {
+        Arc::new(AgentLoop::new(
+            id,
+            self.provider.clone(),
+            self.registry.clone(),
+            self.events.clone(),
+            self.config.clone(),
+            (*self.agent.settings()).clone(),
+        ))
     }
 
     fn finish_run(&mut self, done: Result<Vec<Message>, JoinError>) {
@@ -456,7 +472,7 @@ impl Backend {
     /// A session without messages is not worth keeping on disk.
     fn discard_if_empty(&mut self) {
         if self.saved == 0 {
-            let _ = self.store.delete(self.writer.id());
+            let _ = self.store.delete(self.agent.session_id());
         }
     }
 }
@@ -573,7 +589,8 @@ mod tests {
     ) -> Harness {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path().join("sessions"));
-        let mut writer = store.create(dir.path()).unwrap();
+        let session_id = SessionId::new();
+        let mut writer = store.create(&session_id, dir.path()).unwrap();
         let mut history: Vec<Message> = if resume_messages.is_none() {
             context.iter().cloned().collect() // fresh session: seeded, not yet saved
         } else {
@@ -587,23 +604,32 @@ mod tests {
         }
         let (event_tx, events) = mpsc::unbounded_channel();
         let (commands, command_rx) = mpsc::unbounded_channel();
-        let session_id = writer.id().to_string();
+        let registry = Arc::new(RwLock::new(ToolRegistry::new()));
+        let mut config = AgentConfig::new();
+        config.max_turns = 5;
+        config.cwd = dir.path().to_path_buf();
+        let agent = Arc::new(AgentLoop::new(
+            session_id.clone(),
+            provider.clone(),
+            registry.clone(),
+            event_tx.clone(),
+            config.clone(),
+            RuntimeSettings::new("model-a"),
+        ));
+        let session_id = session_id.to_string();
         let backend = Backend {
             provider,
             auth,
             mcp: None,
-            registry: Arc::new(RwLock::new(ToolRegistry::new())),
+            registry,
             skills,
             store: SessionStore::new(dir.path().join("sessions")),
             saved,
             writer,
             history,
-            model: "model-a".into(),
-            max_turns: 5,
-            thinking: ThinkingLevel::Off,
-            system: None,
+            agent,
+            config,
             context,
-            cwd: dir.path().to_path_buf(),
             events: event_tx,
             cancel: CancellationToken::new(),
             persisted: 0,
@@ -669,7 +695,7 @@ mod tests {
             (outcome.session_id.as_str(), outcome.saved),
             (id.as_str(), 2)
         );
-        let session = store.load(&id).unwrap();
+        let session = store.load(&SessionId::parse(&id).unwrap()).unwrap();
         assert_eq!(session.messages.len(), 2);
         assert_eq!(session.messages[0].text_content(), "hi");
         assert_eq!(session.messages[1].text_content(), "hello there");
@@ -737,7 +763,10 @@ mod tests {
             "{text}"
         );
         assert_eq!(seen[0].1[1].text_content(), "merge them");
-        let saved = store.load(&id).unwrap().messages;
+        let saved = store
+            .load(&SessionId::parse(&id).unwrap())
+            .unwrap()
+            .messages;
         assert_eq!(saved.len(), 3);
         assert_eq!(saved[0].activated_skill_name(), Some("pdf"));
     }
@@ -803,8 +832,22 @@ mod tests {
         let seen = provider.seen.lock().unwrap();
         assert_eq!(seen[1].1.len(), 1);
         assert_eq!(outcome.session_id, new_id);
-        assert_eq!(store.load(&old_id).unwrap().messages.len(), 2);
-        assert_eq!(store.load(&new_id).unwrap().messages.len(), 2);
+        assert_eq!(
+            store
+                .load(&SessionId::parse(&old_id).unwrap())
+                .unwrap()
+                .messages
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .load(&SessionId::parse(&new_id).unwrap())
+                .unwrap()
+                .messages
+                .len(),
+            2
+        );
     }
 
     fn context() -> Message {
@@ -824,7 +867,10 @@ mod tests {
         assert!(seen[0].1[0].is_project_context());
         assert_eq!(seen[0].1[1].text_content(), "hi");
         assert_eq!(outcome.saved, 3);
-        let saved = store.load(&id).unwrap().messages;
+        let saved = store
+            .load(&SessionId::parse(&id).unwrap())
+            .unwrap()
+            .messages;
         assert_eq!(saved.len(), 3);
         assert!(saved[0].is_project_context());
         assert_eq!(saved[1].text_content(), "hi");
@@ -855,7 +901,10 @@ mod tests {
         assert_eq!(seen[1].1.len(), 2);
         assert!(seen[1].1[0].is_project_context());
         assert_eq!(seen[1].1[1].text_content(), "new");
-        let saved = store.load(&new_id).unwrap().messages;
+        let saved = store
+            .load(&SessionId::parse(&new_id).unwrap())
+            .unwrap()
+            .messages;
         assert!(saved[0].is_project_context());
         assert_eq!(saved.len(), 3);
     }
@@ -898,7 +947,14 @@ mod tests {
         let texts: Vec<String> = seen[0].1.iter().map(|m| m.text_content()).collect();
         assert_eq!(texts, ["earlier", "answer", "more"]);
         assert_eq!(outcome.saved, 4);
-        assert_eq!(store.load(&id).unwrap().messages.len(), 4);
+        assert_eq!(
+            store
+                .load(&SessionId::parse(&id).unwrap())
+                .unwrap()
+                .messages
+                .len(),
+            4
+        );
     }
 
     #[tokio::test]
@@ -922,7 +978,14 @@ mod tests {
         let id = h.session_id.clone();
         let (outcome, store, _dir) = h.finish().await;
         assert_eq!(outcome.saved, 1);
-        assert_eq!(store.load(&id).unwrap().messages[0].text_content(), "stuck");
+        assert_eq!(
+            store
+                .load(&SessionId::parse(&id).unwrap())
+                .unwrap()
+                .messages[0]
+                .text_content(),
+            "stuck"
+        );
     }
 
     #[tokio::test]
