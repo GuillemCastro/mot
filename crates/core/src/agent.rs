@@ -11,9 +11,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::event::{AgentEvent, EventSender};
 use crate::message::{ContentBlock, ImageData, Message, Role};
+use crate::model_ref::ModelRef;
 use crate::provider::{
-    ChatRequest, ChunkStream, Provider, ProviderError, StopReason, StreamChunk, ThinkingLevel,
-    Usage,
+    ChatRequest, ChunkStream, ProviderError, ProviderResolver, StopReason, StreamChunk,
+    ThinkingLevel, Usage,
 };
 use crate::prune::{PrunePolicy, prune_stale_results};
 use crate::registry::ToolRegistry;
@@ -55,14 +56,15 @@ impl Default for AgentConfig {
 /// A change applies from the next model request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeSettings {
-    pub model: String,
+    /// Provider and model of the next request.
+    pub model: ModelRef,
     pub thinking: ThinkingLevel,
 }
 
 impl RuntimeSettings {
-    pub fn new(model: impl Into<String>) -> Self {
+    pub fn new(model: ModelRef) -> Self {
         Self {
-            model: model.into(),
+            model,
             thinking: ThinkingLevel::Off,
         }
     }
@@ -93,7 +95,7 @@ pub struct RunSummary {
 /// persistence is keyed on. Keep one `AgentLoop` for the whole conversation.
 pub struct AgentLoop {
     session_id: SessionId,
-    provider: Arc<dyn Provider>,
+    providers: Arc<dyn ProviderResolver>,
     registry: Arc<RwLock<ToolRegistry>>,
     events: EventSender,
     config: AgentConfig,
@@ -103,7 +105,7 @@ pub struct AgentLoop {
 impl AgentLoop {
     pub fn new(
         session_id: SessionId,
-        provider: Arc<dyn Provider>,
+        providers: Arc<dyn ProviderResolver>,
         registry: Arc<RwLock<ToolRegistry>>,
         events: EventSender,
         config: AgentConfig,
@@ -111,7 +113,7 @@ impl AgentLoop {
     ) -> Self {
         Self {
             session_id,
-            provider,
+            providers,
             registry,
             events,
             config,
@@ -136,15 +138,24 @@ impl AgentLoop {
     }
 
     /// Change the runtime settings atomically. Takes effect from the next model
-    /// request, including within a run that is already in flight.
+    /// request, including within a run that is already in flight: a request that
+    /// is already streaming is never switched to another model or provider.
+    /// A changed model is announced with `AgentEvent::ModelChanged`.
     ///
     /// `f` runs under a lock: keep it short and don't call back into the agent.
     pub fn update_settings(&self, f: impl FnOnce(&mut RuntimeSettings)) {
-        let mut guard = self
-            .settings
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        f(Arc::make_mut(&mut guard));
+        let changed = {
+            let mut guard = self
+                .settings
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let before = guard.model.clone();
+            f(Arc::make_mut(&mut guard));
+            (guard.model != before).then(|| guard.model.clone())
+        };
+        if let Some(model) = changed {
+            self.emit(AgentEvent::ModelChanged(model));
+        }
     }
 
     /// Drive `history` forward until the model answers without tool calls.
@@ -199,8 +210,15 @@ impl AgentLoop {
             // One snapshot per turn: model and thinking can't change halfway
             // through building a request.
             let settings = self.settings();
+            // The provider is fixed for this request: a settings change from here
+            // on applies from the next turn.
+            let provider = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                p = self.providers.resolve(&settings.model.provider) => p?,
+            };
             let request = ChatRequest {
-                model: &settings.model,
+                model: &settings.model.model,
                 system: self.config.system.as_deref(),
                 messages: history,
                 tools: &specs,
@@ -211,7 +229,7 @@ impl AgentLoop {
             let stream = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(AgentError::Cancelled),
-                s = self.provider.stream(request) => s?,
+                s = provider.stream(request) => s?,
             };
             let turn = self.consume(stream, cancel).await?;
 
@@ -503,7 +521,7 @@ impl TurnBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::ProviderError;
+    use crate::provider::{Provider, ProviderError};
     use crate::tool::{Tool, ToolError, ToolSpec};
     use async_trait::async_trait;
     use std::collections::VecDeque;
@@ -570,6 +588,57 @@ mod tests {
         }
     }
 
+    /// Providers by name; `Err` entries fail to resolve with that message.
+    #[derive(Default)]
+    struct Fixed(std::collections::BTreeMap<String, Result<Arc<dyn Provider>, String>>);
+
+    impl Fixed {
+        fn with(mut self, name: &str, provider: Arc<dyn Provider>) -> Self {
+            self.0.insert(name.into(), Ok(provider));
+            self
+        }
+        fn failing(mut self, name: &str, message: &str) -> Self {
+            self.0.insert(name.into(), Err(message.into()));
+            self
+        }
+    }
+
+    #[async_trait]
+    impl ProviderResolver for Fixed {
+        async fn resolve(&self, name: &str) -> Result<Arc<dyn Provider>, ProviderError> {
+            match self.0.get(name) {
+                Some(Ok(p)) => Ok(p.clone()),
+                Some(Err(m)) => Err(ProviderError::Auth(m.clone())),
+                None => Err(ProviderError::Request(format!("unknown provider {name:?}"))),
+            }
+        }
+        fn names(&self) -> Vec<String> {
+            self.0.keys().cloned().collect()
+        }
+    }
+
+    fn model(provider: &str, model: &str) -> ModelRef {
+        ModelRef::new(provider, model)
+    }
+
+    fn agent_over(
+        resolver: Fixed,
+        settings: RuntimeSettings,
+    ) -> (AgentLoop, mpsc::UnboundedReceiver<AgentEvent>) {
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(Echo));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let agent = AgentLoop::new(
+            SessionId::new(),
+            Arc::new(resolver),
+            Arc::new(RwLock::new(registry)),
+            tx,
+            AgentConfig::new(),
+            settings,
+        );
+        (agent, rx)
+    }
+
     struct Echo;
 
     #[async_trait]
@@ -633,11 +702,11 @@ mod tests {
         config.max_turns = max_turns;
         let agent = AgentLoop::new(
             SessionId::new(),
-            provider,
+            Arc::new(Fixed::default().with("test", provider)),
             Arc::new(RwLock::new(registry)),
             tx,
             config,
-            RuntimeSettings::new("test-model"),
+            RuntimeSettings::new(model("test", "test-model")),
         );
         Harness { agent, rx }
     }
@@ -694,11 +763,11 @@ mod tests {
         let id = SessionId::parse("abc-123").unwrap();
         let agent = AgentLoop::new(
             id,
-            provider.clone(),
+            Arc::new(Fixed::default().with("test", provider.clone())),
             Arc::new(RwLock::new(ToolRegistry::new())),
             tx,
             AgentConfig::new(),
-            RuntimeSettings::new("m"),
+            RuntimeSettings::new(model("test", "m")),
         );
         assert_eq!(agent.session_id().as_str(), "abc-123");
         let mut history = vec![Message::user("go")];
@@ -719,10 +788,10 @@ mod tests {
             .await
             .unwrap();
         h.agent.update_settings(|s| {
-            s.model = "other-model".into();
+            s.model = model("test", "other-model");
             s.thinking = ThinkingLevel::High;
         });
-        assert_eq!(h.agent.settings().model, "other-model");
+        assert_eq!(h.agent.settings().model, model("test", "other-model"));
         history.push(Message::user("again"));
         h.agent
             .run(&mut history, &CancellationToken::new())
@@ -732,6 +801,151 @@ mod tests {
         assert_eq!(models, ["test-model", "other-model"]);
         let thinking = provider.thinking.lock().unwrap().clone();
         assert_eq!(thinking, [ThinkingLevel::Off, ThinkingLevel::High]);
+    }
+
+    #[tokio::test]
+    async fn a_settings_change_between_turns_routes_the_next_turn_to_the_other_provider() {
+        let (a, b) = (
+            Scripted::new(vec![vec![text("from a")]]),
+            Scripted::new(vec![vec![text("from b")]]),
+        );
+        let (agent, _rx) = agent_over(
+            Fixed::default().with("a", a.clone()).with("b", b.clone()),
+            RuntimeSettings::new(model("a", "m1")),
+        );
+        let mut history = vec![Message::user("one")];
+        agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        agent.update_settings(|s| s.model = model("b", "vendor/m2"));
+        history.push(Message::user("two"));
+        agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(*a.models.lock().unwrap(), ["m1"]);
+        // The provider gets the bare model id, slashes inside it preserved.
+        assert_eq!(*b.models.lock().unwrap(), ["vendor/m2"]);
+        // The conversation carried over: b saw what a answered.
+        assert_eq!(b.seen.lock().unwrap()[0].len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_change_during_a_request_does_not_switch_it() {
+        /// Switches the agent's model while its own request is being served.
+        struct Switching {
+            inner: Arc<Scripted>,
+            agent: std::sync::OnceLock<Arc<AgentLoop>>,
+        }
+        #[async_trait]
+        impl Provider for Switching {
+            fn name(&self) -> &str {
+                "switching"
+            }
+            async fn stream(&self, r: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
+                let stream = self.inner.stream(r).await;
+                if let Some(agent) = self.agent.get() {
+                    agent.update_settings(|s| s.model = model("b", "m2"));
+                }
+                stream
+            }
+        }
+
+        let a = Arc::new(Switching {
+            inner: Scripted::new(vec![tool_use(0, "t1", "echo", &[r#"{"text":"x"}"#])]),
+            agent: Default::default(),
+        });
+        let b = Scripted::new(vec![vec![text("done")]]);
+        let (agent, mut rx) = agent_over(
+            Fixed::default().with("a", a.clone()).with("b", b.clone()),
+            RuntimeSettings::new(model("a", "m1")),
+        );
+        let agent = Arc::new(agent);
+        a.agent.set(agent.clone()).ok().unwrap();
+
+        let mut history = vec![Message::user("go")];
+        agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        // The request already streaming finished on `a`; the next turn went to `b`.
+        assert_eq!(*a.inner.models.lock().unwrap(), ["m1"]);
+        assert_eq!(*b.models.lock().unwrap(), ["m2"]);
+        let changes: Vec<ModelRef> = drain(&mut rx)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::ModelChanged(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(changes, [model("b", "m2")]);
+    }
+
+    #[tokio::test]
+    async fn only_a_model_change_is_announced() {
+        let (agent, mut rx) = agent_over(
+            Fixed::default().with("a", Scripted::new(vec![])),
+            RuntimeSettings::new(model("a", "m")),
+        );
+        agent.update_settings(|s| s.thinking = ThinkingLevel::High);
+        agent.update_settings(|s| s.model = model("a", "m"));
+        assert!(drain(&mut rx).is_empty());
+        agent.update_settings(|s| s.model = model("a", "other"));
+        let events = drain(&mut rx);
+        assert!(matches!(&events[..], [AgentEvent::ModelChanged(m)] if *m == model("a", "other")));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_or_unusable_provider_fails_the_run_and_leaves_history_replayable() {
+        for (resolver, name, expect) in [
+            (Fixed::default(), "ghost", "unknown provider \"ghost\""),
+            (
+                Fixed::default().failing("a", "not signed in to a"),
+                "a",
+                "not signed in to a",
+            ),
+        ] {
+            let (agent, mut rx) = agent_over(resolver, RuntimeSettings::new(model(name, "m")));
+            let mut history = vec![Message::user("go")];
+            let err = agent
+                .run(&mut history, &CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, AgentError::Provider(_)), "{err}");
+            assert!(err.to_string().contains(expect), "{err}");
+            assert_eq!(history, [Message::user("go")], "history untouched");
+
+            let events = drain(&mut rx);
+            let n = events.len();
+            assert!(matches!(&events[n - 2], AgentEvent::Error(m) if m.contains(expect)));
+            assert!(matches!(events[n - 1], AgentEvent::RunFinished));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agent_recovers_once_the_model_points_at_a_working_provider() {
+        let good = Scripted::new(vec![vec![text("ok")]]);
+        let (agent, _rx) = agent_over(
+            Fixed::default().with("good", good.clone()),
+            RuntimeSettings::new(model("ghost", "m")),
+        );
+        let mut history = vec![Message::user("go")];
+        assert!(
+            agent
+                .run(&mut history, &CancellationToken::new())
+                .await
+                .is_err()
+        );
+        agent.update_settings(|s| s.model = model("good", "m"));
+        agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(good.models.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -857,6 +1071,7 @@ mod tests {
                 AgentEvent::ToolCallFinished { .. } => "tool_finished",
                 AgentEvent::TurnCompleted { .. } => "turn_completed",
                 AgentEvent::ApprovalRequired { .. } => "approval",
+                AgentEvent::ModelChanged(_) => "model_changed",
                 AgentEvent::Error(_) => "error",
                 AgentEvent::RunFinished => "run_finished",
             })

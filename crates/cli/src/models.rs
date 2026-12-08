@@ -3,33 +3,24 @@
 use std::io::Write;
 
 use mot_core::ModelInfo;
-use mot_providers::anthropic::AnthropicProvider;
 
 use crate::headless::Status;
+use crate::providers::ProviderRegistry;
 
-/// Live listing; if that fails, say why on `err` and show the built-in list.
+/// Every signed-in provider's models as `<provider>/<model>`. A provider whose
+/// live list is unavailable shows its built-in one, with the reason on `err`.
 pub async fn run<O: Write, E: Write>(
-    provider: &AnthropicProvider,
+    providers: &ProviderRegistry,
     out: &mut O,
     err: &mut E,
 ) -> Status {
-    let models = match provider.fetch_models().await {
-        Ok(models) if !models.is_empty() => models,
-        Ok(_) => {
-            let _ = writeln!(
-                err,
-                "mot: note: no models returned; showing the built-in list"
-            );
-            AnthropicProvider::fallback_models()
+    let mut models = Vec::new();
+    for listing in providers.discover().await {
+        if let Some(note) = &listing.note {
+            let _ = writeln!(err, "mot: note: {}: {note}", listing.provider);
         }
-        Err(e) => {
-            let _ = writeln!(
-                err,
-                "mot: note: live model list unavailable ({e}); showing the built-in list"
-            );
-            AnthropicProvider::fallback_models()
-        }
-    };
+        models.extend(listing.models);
+    }
     match out
         .write_all(render(&models).as_bytes())
         .and_then(|()| out.flush())

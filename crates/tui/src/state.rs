@@ -526,6 +526,10 @@ impl AppState {
                 self.show_next_approval();
             }
             AgentEvent::TurnCompleted { usage } => self.usage.add(&usage),
+            AgentEvent::ModelChanged(model) => {
+                self.model = model.to_string();
+                self.push_notice(format!("Model set to {}", self.model), false);
+            }
             AgentEvent::Error(message) => {
                 let cancelled = message == "cancelled";
                 self.push_notice(message, !cancelled);
@@ -623,7 +627,7 @@ impl AppState {
         self.session_id = session_id;
     }
 
-    /// Active model with its thinking level, e.g. `claude-sonnet-5-5 (medium)`.
+    /// Active model with its thinking level, e.g. `anthropic/claude-sonnet-5-5 (medium)`.
     pub fn model_label(&self) -> String {
         format!("{} ({})", self.model, self.thinking)
     }
@@ -637,11 +641,16 @@ impl AppState {
     }
 
     /// Badge of the active provider's credential: `oauth`, `api-key`, `env`
-    /// or `no-auth` (also when the provider has no entry).
+    /// or `no-auth` (also when the provider has no entry). The provider is the
+    /// `<provider>/` prefix of the model, or `auth_provider` for a bare id.
     pub fn auth_badge(&self) -> &'static str {
+        let provider = self
+            .model
+            .split_once('/')
+            .map_or(self.auth_provider.as_str(), |(p, _)| p);
         self.auth
             .iter()
-            .find(|e| e.provider == self.auth_provider)
+            .find(|e| e.provider == provider)
             .map_or("no-auth", AuthEntry::badge)
     }
 
@@ -1074,8 +1083,7 @@ impl AppState {
                         return Vec::new();
                     };
                     self.overlay = Overlay::None;
-                    self.model = model.clone();
-                    self.push_notice(format!("Model set to {model}"), false);
+                    // The status line follows `ModelChanged`: the backend may refuse.
                     vec![Effect::SetModel(model)]
                 }
                 KeyCode::Up => {
@@ -1702,6 +1710,25 @@ mod tests {
     }
 
     #[test]
+    fn the_badge_follows_the_provider_of_the_active_model() {
+        let mut s = state_with_auth(vec![
+            auth_entry("anthropic", AuthSource::Env),
+            auth_entry("work", AuthSource::Keyring(CredentialKind::ApiKey)),
+        ]);
+        // A bare id falls back to `auth_provider`.
+        assert_eq!(s.auth_badge(), "env");
+        s.model = "work/claude-x".into();
+        assert_eq!(s.auth_badge(), "api-key");
+        s.model = "anthropic/claude-x".into();
+        assert_eq!(s.auth_badge(), "env");
+        // Ids that contain more slashes use the first segment.
+        s.model = "work/vendor/model".into();
+        assert_eq!(s.auth_badge(), "api-key");
+        s.model = "unknown/claude-x".into();
+        assert_eq!(s.auth_badge(), "no-auth");
+    }
+
+    #[test]
     fn login_command_walks_to_saving_an_api_key_and_updates_the_badge() {
         let mut s = state_with_auth(Vec::new());
         type_str(&mut s, "/login ");
@@ -1987,13 +2014,37 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(picker(&s).selected_model().unwrap().id, "claude-opus-5-5");
 
+        let before = s.model.clone();
         let effects = s.handle_key(key(KeyCode::Enter));
         assert_eq!(effects, [Effect::SetModel("claude-opus-5-5".into())]);
-        assert_eq!(s.model, "claude-opus-5-5");
         assert!(matches!(s.overlay, Overlay::None));
+        // The backend decides: until it confirms, nothing changes here.
+        assert_eq!(s.model, before);
+        let notices = s.entries.len();
+
+        s.apply(AgentEvent::ModelChanged(mot_core::ModelRef::new(
+            "anthropic",
+            "claude-opus-5-5",
+        )));
+        assert_eq!(s.model, "anthropic/claude-opus-5-5");
+        assert_eq!(s.entries.len(), notices + 1);
         assert!(matches!(
-            s.entries.last().unwrap().kind,
-            Kind::Notice { error: false, .. }
+            &s.entries.last().unwrap().kind,
+            Kind::Notice { text, error: false } if text == "Model set to anthropic/claude-opus-5-5"
+        ));
+    }
+
+    #[test]
+    fn a_refused_switch_keeps_the_model_and_shows_the_reason() {
+        let mut s = picker_state();
+        let before = s.model.clone();
+        s.apply(AgentEvent::Error(
+            "cannot switch to work/m: not authenticated: not signed in to work".into(),
+        ));
+        assert_eq!(s.model, before);
+        assert!(matches!(
+            &s.entries.last().unwrap().kind,
+            Kind::Notice { text, error: true } if text.contains("not signed in to work")
         ));
     }
 

@@ -3,7 +3,7 @@
 //! `Parser` is a pure state machine over event payloads; `chunk_stream` wires
 //! it to a raw byte stream through `eventsource-stream`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 
 use eventsource_stream::Eventsource;
@@ -119,6 +119,10 @@ enum Block {
 
 pub(super) struct Parser {
     open: HashMap<u32, Block>,
+    /// Prefix put in front of each thinking block's signature (see `signature`).
+    signature_tag: String,
+    /// Thinking blocks whose signature already got the tag.
+    tagged: HashSet<u32>,
     /// Cumulative usage already emitted; `Usage` chunks carry deltas.
     reported: Usage,
     /// Map Claude Code's PascalCase tool names back to ours.
@@ -127,13 +131,26 @@ pub(super) struct Parser {
 }
 
 impl Parser {
-    pub(super) fn new(claude_code: bool) -> Self {
+    pub(super) fn new(claude_code: bool, signature_tag: String) -> Self {
         Self {
             open: HashMap::new(),
+            signature_tag,
+            tagged: HashSet::new(),
             reported: Usage::default(),
             claude_code,
             finished: false,
         }
+    }
+
+    /// A piece of block `index`'s signature; the first one is preceded by the
+    /// provider tag (chunks are concatenated, so the tag leads the signature).
+    fn signature(&mut self, index: u32, piece: String, out: &mut Vec<StreamChunk>) {
+        if self.tagged.insert(index) {
+            out.push(StreamChunk::ThinkingSignatureDelta(
+                self.signature_tag.clone(),
+            ));
+        }
+        out.push(StreamChunk::ThinkingSignatureDelta(piece));
     }
 
     /// Translate one SSE `data:` payload, appending chunks to `out`.
@@ -168,7 +185,7 @@ impl Parser {
                         // Always emitted, even empty: marks the block start.
                         out.push(StreamChunk::ThinkingDelta(thinking));
                         if !signature.is_empty() {
-                            out.push(StreamChunk::ThinkingSignatureDelta(signature));
+                            self.signature(index, signature, out);
                         }
                         Block::Thinking
                     }
@@ -199,7 +216,7 @@ impl Parser {
                         out.push(StreamChunk::ThinkingDelta(thinking))
                     }
                     (Block::Thinking, Delta::Signature { signature }) => {
-                        out.push(StreamChunk::ThinkingSignatureDelta(signature))
+                        self.signature(index, signature, out)
                     }
                     (Block::ToolUse, Delta::InputJson { partial_json })
                         if !partial_json.is_empty() =>
@@ -292,7 +309,11 @@ struct State<S> {
 /// Adapt a raw HTTP body (any chunking) into normalized chunks. Ends after
 /// `message_stop`; a connection that closes earlier yields an error. With
 /// `claude_code`, built-in tool names are mapped from the PascalCase wire form.
-pub(super) fn chunk_stream<S, B, E>(bytes: S, claude_code: bool) -> ChunkStream
+pub(super) fn chunk_stream<S, B, E>(
+    bytes: S,
+    claude_code: bool,
+    signature_tag: String,
+) -> ChunkStream
 where
     S: Stream<Item = Result<B, E>> + Send + 'static,
     B: AsRef<[u8]> + Send + 'static,
@@ -300,7 +321,7 @@ where
 {
     let state = State {
         events: Box::pin(bytes).eventsource(),
-        parser: Parser::new(claude_code),
+        parser: Parser::new(claude_code, signature_tag),
         queue: VecDeque::new(),
         scratch: Vec::new(),
         ended: false,
@@ -365,6 +386,8 @@ mod tests {
             .collect()
     }
 
+    const TAG: &str = "anthropic:anthropic:";
+
     /// Feed `raw` through the full byte-stream pipeline in `split`-byte pieces.
     async fn run(raw: &str, split: usize) -> Vec<Result<StreamChunk, ProviderError>> {
         run_as(raw, split, false).await
@@ -380,7 +403,7 @@ mod tests {
             .chunks(split)
             .map(|c| Ok(c.to_vec()))
             .collect();
-        chunk_stream(futures_util::stream::iter(pieces), claude_code)
+        chunk_stream(futures_util::stream::iter(pieces), claude_code, TAG.into())
             .collect()
             .await
     }
@@ -528,6 +551,7 @@ mod tests {
             StreamChunk::ThinkingDelta(String::new()),
             StreamChunk::ThinkingDelta("Let me ".into()),
             StreamChunk::ThinkingDelta("think.".into()),
+            StreamChunk::ThinkingSignatureDelta(TAG.into()),
             StreamChunk::ThinkingSignatureDelta("EqQBCgIYAhIM".into()),
             StreamChunk::TextDelta("Checking.".into()),
             StreamChunk::ToolUseStart {
@@ -571,7 +595,11 @@ mod tests {
             async fn stream(&self, _: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
                 let piece: Result<Vec<u8>, std::convert::Infallible> =
                     Ok(self.0.clone().into_bytes());
-                Ok(chunk_stream(futures_util::stream::iter([piece]), false))
+                Ok(chunk_stream(
+                    futures_util::stream::iter([piece]),
+                    false,
+                    TAG.into(),
+                ))
             }
         }
 
@@ -580,13 +608,25 @@ mod tests {
         // loop then stops at max_turns, leaving turn one's message to inspect.
         let mut cfg = AgentConfig::new();
         cfg.max_turns = 1;
+        struct One(Arc<dyn Provider>);
+
+        #[async_trait::async_trait]
+        impl mot_core::ProviderResolver for One {
+            async fn resolve(&self, _: &str) -> Result<Arc<dyn Provider>, ProviderError> {
+                Ok(self.0.clone())
+            }
+            fn names(&self) -> Vec<String> {
+                vec!["anthropic".into()]
+            }
+        }
+
         let agent = AgentLoop::new(
             SessionId::new(),
-            Arc::new(Fixture(tool_fixture())),
+            Arc::new(One(Arc::new(Fixture(tool_fixture())))),
             Arc::new(RwLock::new(ToolRegistry::new())),
             tx,
             cfg,
-            RuntimeSettings::new("m"),
+            RuntimeSettings::new(mot_core::ModelRef::new("anthropic", "m")),
         );
         let mut history = vec![Message::user("weather?")];
         let _ = agent.run(&mut history, &CancellationToken::new()).await;
@@ -596,7 +636,7 @@ mod tests {
             [
                 ContentBlock::Thinking {
                     thinking: "Let me think.".into(),
-                    signature: Some("EqQBCgIYAhIM".into()),
+                    signature: Some("anthropic:anthropic:EqQBCgIYAhIM".into()),
                 },
                 ContentBlock::Text {
                     text: "Checking.".into()
@@ -631,9 +671,55 @@ mod tests {
             ok(&raw, 1000).await,
             [
                 StreamChunk::ThinkingDelta(String::new()),
+                StreamChunk::ThinkingSignatureDelta(TAG.into()),
                 StreamChunk::ThinkingSignatureDelta("SIG".into()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn each_signed_thinking_block_gets_the_tag_once_and_unsigned_ones_none() {
+        let start = |i: u32, sig: &str| {
+            format!(
+                r#"{{"type":"content_block_start","index":{i},"content_block":{{"type":"thinking","thinking":"","signature":"{sig}"}}}}"#
+            )
+        };
+        let delta = |i: u32, sig: &str| {
+            format!(
+                r#"{{"type":"content_block_delta","index":{i},"delta":{{"type":"signature_delta","signature":"{sig}"}}}}"#
+            )
+        };
+        let stop = |i: u32| format!(r#"{{"type":"content_block_stop","index":{i}}}"#);
+        let events = [
+            start(0, ""),
+            delta(0, "A1"),
+            delta(0, "A2"),
+            stop(0),
+            // The signature may already be on the block start.
+            start(1, "B1"),
+            delta(1, "B2"),
+            stop(1),
+            // No signature at all: nothing to tag.
+            start(2, ""),
+            stop(2),
+        ];
+        let mut events: Vec<(&str, &str)> = events.iter().map(|e| ("x", e.as_str())).collect();
+        events.push(STOP);
+        let chunks = ok(&sse(&events), 1000).await;
+        let signatures: Vec<&str> = chunks
+            .iter()
+            .filter_map(|c| match c {
+                StreamChunk::ThinkingSignatureDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            signatures,
+            [TAG, "A1", "A2", TAG, "B1", "B2"],
+            "tag leads each signed block"
+        );
+        // Concatenated per block, as the agent does, the result is `<tag><signature>`.
+        assert_eq!(signatures[..3].concat(), "anthropic:anthropic:A1A2");
     }
 
     #[tokio::test]

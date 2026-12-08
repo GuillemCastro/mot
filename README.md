@@ -95,7 +95,7 @@ mot              # opens the terminal UI in the current directory
 mot                                  # interactive UI
 mot --resume <SESSION_ID>            # reopen a saved session in the UI
 mot -p "explain crates/core/src/agent.rs"
-mot -p "add a --verbose flag" -m claude-sonnet-5-5 --max-turns 20
+mot -p "add a --verbose flag" -m anthropic/claude-sonnet-5-5 --max-turns 20
 mot models                           # list available models
 mot auth status                      # where each credential comes from (never prints secrets)
 mot update                           # install the latest release over this binary
@@ -136,7 +136,7 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 | Flag / command | Description |
 |---|---|
 | `-p, --prompt <TEXT>` | Run non-interactively and stream the reply to stdout. Must be non-empty. |
-| `-m, --model <MODEL>` | Model to use. Default: `claude-sonnet-5-5`. |
+| `-m, --model <MODEL>` | Model to use, as `<provider>/<model>`. Default: `anthropic/claude-sonnet-5-5`. |
 | `--max-turns <N>` | Maximum model requests per run (`N >= 1`). Default: `50`. |
 | `--thinking <LEVEL>` | Reasoning effort: `off`, `low`, `medium`, `high`, `xhigh`, or `max` (providers clamp to what the model supports). Default: `off`. |
 | `--resume <SESSION_ID>` | Reopen a session in the interactive UI. Conflicts with `--prompt`. |
@@ -160,19 +160,18 @@ Exit codes: `0` success, `1` failure, `130` cancelled.
 Everything is optional. `mot` reads `$XDG_CONFIG_HOME/mot/config.toml`, else `~/.config/mot/config.toml`. A missing file means defaults, and unknown keys are rejected.
 
 ```toml
-model = "claude-sonnet-5-5"   # default model
+model = "anthropic/claude-sonnet-5-5"   # default model, as <provider>/<model>
 max_turns = 50                # max model requests per run (>= 1)
 thinking = "off"              # reasoning effort: off, low, medium, high, xhigh, or max
 
-[web]
-model = "claude-haiku-5-5"    # model for web_search/web_fetch on the active provider
-                              # (default: the session model)
-
-[[web.providers]]             # extra providers, tried after the active one
-kind = "anthropic"            # only "anthropic" is supported
-model = "claude-sonnet-5-5"   # required
-api_key_env = "MY_ANTHROPIC_KEY"   # optional: env var holding this provider's key/token
-base_url = "https://proxy.example.com"   # optional
+# Named providers; "anthropic" exists without an entry. The name is the <provider>
+# in <provider>/<model> and the keyring account, so you can have several accounts.
+[providers.work-claude]
+kind = "anthropic"                         # only "anthropic" is supported
+base_url = "https://proxy.example.com"     # optional
+api_key_env = "WORK_CLAUDE_KEY"            # optional: env var holding this provider's key/token
+web_search_model = "claude-haiku-5-5"      # optional: model for web_search/web_fetch
+                                           # (default: the session model)
 ```
 
 ### Providers

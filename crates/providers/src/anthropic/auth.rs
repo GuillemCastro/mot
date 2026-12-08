@@ -10,7 +10,9 @@
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::credentials::{AuthStatus, CredentialStore, StoreError, StoredCredential, env_secret};
+use crate::credentials::{
+    AuthStatus, CredentialStore, StoreError, StoredCredential, env_secret_in,
+};
 
 const OAUTH_PREFIX: &str = "sk-ant-oat";
 
@@ -94,25 +96,42 @@ pub(crate) struct Resolved {
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
     #[error(
-        "no Anthropic credentials found: run `mot login` (or /login in the TUI), or set \
-         ANTHROPIC_OAUTH_TOKEN / ANTHROPIC_API_KEY"
+        "not signed in to {id}: run `mot login {id}` (or /login in the TUI), or set {}",
+        vars.join(" / ")
     )]
-    NotFound,
+    NotFound { id: String, vars: Vec<String> },
     #[error(
-        "no Anthropic credentials found, and the OS keyring could not be read ({0}); \
-         set ANTHROPIC_API_KEY or ANTHROPIC_OAUTH_TOKEN instead"
+        "not signed in to {id}, and the OS keyring could not be read ({reason}); set {} instead",
+        vars.join(" / ")
     )]
-    KeyringUnavailable(String),
+    KeyringUnavailable {
+        id: String,
+        vars: Vec<String>,
+        reason: String,
+    },
     #[error("{0}")]
     Store(StoreError),
 }
 
-/// Environment, then keyring (when `store` is given).
+/// Environment, then keyring (when `store` is given), for the built-in
+/// `anthropic` provider.
+#[cfg(test)]
 pub(crate) fn resolve(
     env: &dyn Fn(&str) -> Option<String>,
     store: Option<&CredentialStore>,
 ) -> Result<Resolved, AuthError> {
-    if let Some((var, value)) = env_secret(crate::anthropic::PROVIDER_ID, env) {
+    let id = crate::anthropic::PROVIDER_ID;
+    resolve_for(id, &crate::credentials::env_vars(id), env, store)
+}
+
+/// Environment variables `vars` in order, then the keyring entry `id`.
+pub(crate) fn resolve_for(
+    id: &str,
+    vars: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+    store: Option<&CredentialStore>,
+) -> Result<Resolved, AuthError> {
+    if let Some((var, value)) = env_secret_in(vars, env) {
         let credentials = if var == "ANTHROPIC_OAUTH_TOKEN" {
             Credentials::OAuth(value)
         } else {
@@ -127,7 +146,7 @@ pub(crate) fn resolve(
 
     let mut keyring_error = None;
     if let Some(store) = store {
-        match store.get(crate::anthropic::PROVIDER_ID) {
+        match store.get(id) {
             Ok(Some(StoredCredential::ApiKey { key })) => {
                 return Ok(Resolved {
                     credentials: Credentials::from_token(key),
@@ -155,15 +174,20 @@ pub(crate) fn resolve(
         }
     }
 
+    let (id, vars) = (id.to_string(), vars.to_vec());
     Err(match keyring_error {
-        Some(e) => AuthError::KeyringUnavailable(e),
-        None => AuthError::NotFound,
+        Some(reason) => AuthError::KeyringUnavailable { id, vars, reason },
+        None => AuthError::NotFound { id, vars },
     })
 }
 
 /// Resolve from the real process environment.
-pub(crate) fn resolve_system(store: Option<&CredentialStore>) -> Result<Resolved, AuthError> {
-    resolve(&|k| std::env::var(k).ok(), store)
+pub(crate) fn resolve_system(
+    id: &str,
+    vars: &[String],
+    store: Option<&CredentialStore>,
+) -> Result<Resolved, AuthError> {
+    resolve_for(id, vars, &|k| std::env::var(k).ok(), store)
 }
 
 pub(crate) fn now_secs() -> i64 {
@@ -192,6 +216,60 @@ mod tests {
 
     fn resolve_creds(env: &dyn Fn(&str) -> Option<String>) -> Result<Credentials, AuthError> {
         resolve(env, None).map(|r| r.credentials)
+    }
+
+    #[test]
+    fn a_named_instance_reads_only_its_own_variables_and_keyring_account() {
+        let vars = vec!["WORK_CLAUDE_API_KEY".to_string()];
+        let e = env(&[
+            ("ANTHROPIC_API_KEY", "sk-ant-api03-builtin"),
+            ("WORK_CLAUDE_API_KEY", "sk-ant-api03-work"),
+        ]);
+        let r = resolve_for("work-claude", &vars, &e, None).unwrap();
+        assert_eq!(
+            r.credentials,
+            Credentials::ApiKey("sk-ant-api03-work".into())
+        );
+        assert_eq!(
+            r.status,
+            AuthStatus::Env {
+                var: "WORK_CLAUDE_API_KEY".into()
+            }
+        );
+
+        // Nothing set for the instance: the built-in's variables are not borrowed.
+        let only_builtin = env(&[("ANTHROPIC_API_KEY", "sk-ant-api03-builtin")]);
+        let err = resolve_for("work-claude", &vars, &only_builtin, None).unwrap_err();
+        assert!(matches!(err, AuthError::NotFound { .. }));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("not signed in to work-claude")
+                && msg.contains("mot login work-claude")
+                && msg.contains("WORK_CLAUDE_API_KEY")
+                && !msg.contains("ANTHROPIC"),
+            "{msg}"
+        );
+
+        // The keyring entry is the instance's own.
+        let backend = Arc::new(MemoryBackend::default());
+        let store = CredentialStore::with_backend(backend);
+        store
+            .set(
+                "anthropic",
+                &StoredCredential::ApiKey {
+                    key: "builtin".into(),
+                },
+            )
+            .unwrap();
+        assert!(resolve_for("work-claude", &vars, &env(&[]), Some(&store)).is_err());
+        store
+            .set(
+                "work-claude",
+                &StoredCredential::ApiKey { key: "mine".into() },
+            )
+            .unwrap();
+        let r = resolve_for("work-claude", &vars, &env(&[]), Some(&store)).unwrap();
+        assert_eq!(r.credentials, Credentials::ApiKey("mine".into()));
     }
 
     #[test]
@@ -225,7 +303,10 @@ mod tests {
 
     #[test]
     fn nothing_configured_is_not_found() {
-        assert!(matches!(resolve_creds(&env(&[])), Err(AuthError::NotFound)));
+        assert!(matches!(
+            resolve_creds(&env(&[])),
+            Err(AuthError::NotFound { .. })
+        ));
     }
 
     #[test]
@@ -314,7 +395,7 @@ mod tests {
         let empty = store_with(None);
         assert!(matches!(
             resolve(&env(&[]), Some(&empty)),
-            Err(AuthError::NotFound)
+            Err(AuthError::NotFound { .. })
         ));
     }
 
@@ -335,7 +416,7 @@ mod tests {
     fn an_unavailable_keyring_is_named_when_nothing_else_works() {
         let broken = CredentialStore::with_backend(Arc::new(Broken));
         let err = resolve(&env(&[]), Some(&broken)).unwrap_err();
-        assert!(matches!(err, AuthError::KeyringUnavailable(_)), "{err}");
+        assert!(matches!(err, AuthError::KeyringUnavailable { .. }), "{err}");
         assert!(err.to_string().contains("no secret service"), "{err}");
 
         let r = resolve(
