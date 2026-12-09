@@ -28,7 +28,7 @@ const OAUTH_BETA: &str =
     "claude-code-20250219,oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14";
 /// Claude Code version advertised in the OAuth `user-agent`. Bump this when
 /// Anthropic starts rejecting the current one.
-pub const CLAUDE_CODE_VERSION: &str = "2.1.2";
+pub const CLAUDE_CODE_VERSION: &str = "2.1.339";
 /// `max_tokens` is mandatory on this API; used when the request leaves it unset.
 const DEFAULT_MAX_TOKENS: u32 = 16_384;
 /// Safety cap on `/v1/models` pagination.
