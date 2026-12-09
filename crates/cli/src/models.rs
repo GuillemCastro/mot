@@ -3,33 +3,24 @@
 use std::io::Write;
 
 use mot_core::ModelInfo;
-use mot_providers::anthropic::AnthropicProvider;
 
 use crate::headless::Status;
+use crate::providers::ProviderRegistry;
 
-/// Live listing; if that fails, say why on `err` and show the built-in list.
+/// Every signed-in provider's models as `<provider>/<model>`. A provider whose
+/// live list is unavailable shows its built-in one, with the reason on `err`.
 pub async fn run<O: Write, E: Write>(
-    provider: &AnthropicProvider,
+    providers: &ProviderRegistry,
     out: &mut O,
     err: &mut E,
 ) -> Status {
-    let models = match provider.fetch_models().await {
-        Ok(models) if !models.is_empty() => models,
-        Ok(_) => {
-            let _ = writeln!(
-                err,
-                "mot: note: no models returned; showing the built-in list"
-            );
-            AnthropicProvider::fallback_models()
+    let mut models = Vec::new();
+    for listing in providers.discover().await {
+        if let Some(note) = &listing.note {
+            let _ = writeln!(err, "mot: note: {}: {note}", listing.provider);
         }
-        Err(e) => {
-            let _ = writeln!(
-                err,
-                "mot: note: live model list unavailable ({e}); showing the built-in list"
-            );
-            AnthropicProvider::fallback_models()
-        }
-    };
+        models.extend(listing.models);
+    }
     match out
         .write_all(render(&models).as_bytes())
         .and_then(|()| out.flush())
@@ -41,13 +32,12 @@ pub async fn run<O: Write, E: Write>(
 
 /// Left-aligned table with a header row.
 fn render(models: &[ModelInfo]) -> String {
-    const HEADER: [&str; 5] = ["PROVIDER", "ID", "NAME", "CONTEXT", "MAX OUTPUT"];
-    let rows: Vec<[String; 5]> = models
+    const HEADER: [&str; 4] = ["MODEL", "NAME", "CONTEXT", "MAX OUTPUT"];
+    let rows: Vec<[String; 4]> = models
         .iter()
         .map(|m| {
             [
-                m.provider.clone(),
-                m.id.clone(),
+                m.model_ref().to_string(),
                 m.display_name.clone(),
                 format_tokens(m.context_window),
                 format_tokens(m.max_output_tokens),
@@ -63,7 +53,7 @@ fn render(models: &[ModelInfo]) -> String {
     }
 
     let mut out = String::new();
-    let mut line = |cells: [&str; 5]| {
+    let mut line = |cells: [&str; 4]| {
         let last = cells.len() - 1;
         for (i, (cell, w)) in cells.iter().zip(widths).enumerate() {
             if i == last {
@@ -127,9 +117,9 @@ mod tests {
             model("m", "M", None, None),
         ]);
         let expected = "\
-PROVIDER   ID                 NAME               CONTEXT  MAX OUTPUT
-anthropic  claude-sonnet-5-5  Claude Sonnet 5.5  1M       128K
-anthropic  m                  M                  -        -
+MODEL                        NAME               CONTEXT  MAX OUTPUT
+anthropic/claude-sonnet-5-5  Claude Sonnet 5.5  1M       128K
+anthropic/m                  M                  -        -
 ";
         assert_eq!(table, expected);
     }

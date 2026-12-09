@@ -9,8 +9,10 @@ mod headless;
 mod interactive;
 mod mcp;
 mod models;
+mod providers;
 mod tools;
 mod update;
+mod web;
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -20,15 +22,15 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Parser, Subcommand};
-use mot_core::{CancellationToken, SessionStore, ThinkingLevel};
-use mot_providers::anthropic::AnthropicProvider;
+use mot_core::{CancellationToken, ModelRef, SessionStore, ThinkingLevel};
 use mot_providers::{AuthFlow, CredentialStore};
 
 use auth_service::AuthService;
 use config::Config;
 use headless::{Options, Status};
+use providers::{DEFAULT_MODEL, ProviderRegistry};
+use web::WebSearch;
 
-const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 const DEFAULT_MAX_TURNS: u32 = 50;
 
 /// mot: a fast, lightweight AI agent harness.
@@ -44,7 +46,7 @@ struct Cli {
     #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
     prompt: Option<String>,
 
-    /// Model to use [default: claude-sonnet-5-5]
+    /// Model to use, as <provider>/<model> [default: anthropic/claude-sonnet-5-5]
     #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
     model: Option<String>,
 
@@ -52,7 +54,7 @@ struct Cli {
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     max_turns: Option<u32>,
 
-    /// Reasoning effort: off, low, medium or high [default: off]
+    /// Reasoning effort: off, low, medium, high, xhigh or max [default: off]
     #[arg(long, value_name = "LEVEL")]
     thinking: Option<ThinkingLevel>,
 
@@ -72,13 +74,13 @@ enum Command {
     Models,
     /// Sign in to a provider; credentials go to the OS keyring
     Login {
-        /// Provider id [default: anthropic]
+        /// Provider name [default: anthropic]
         #[arg(value_parser = NonEmptyStringValueParser::new())]
         provider: Option<String>,
     },
     /// Remove stored credentials from the OS keyring
     Logout {
-        /// Provider id [default: anthropic]
+        /// Provider name [default: anthropic]
         #[arg(value_parser = NonEmptyStringValueParser::new())]
         provider: Option<String>,
         /// Remove the credentials of every provider
@@ -142,18 +144,20 @@ fn real_main() -> Result<ExitCode> {
     } = Cli::parse();
     match (command, prompt) {
         (Some(Command::Models), _) => {
-            let provider = AnthropicProvider::from_env();
+            let providers = load_providers(&mut Config::load()?)?;
             let status = runtime()?.block_on(models::run(
-                &provider,
+                &providers,
                 &mut std::io::stdout(),
                 &mut std::io::stderr(),
             ));
             Ok(exit_code(status))
         }
         (Some(Command::Login { provider }), _) => {
+            let providers = load_providers(&mut Config::load()?)?;
             let flow = AuthFlow::new(CredentialStore::os());
             runtime()?.block_on(auth::login(
                 &flow,
+                &providers,
                 provider.as_deref(),
                 &mut auth::Terminal,
                 &|k| std::env::var(k).ok(),
@@ -162,9 +166,11 @@ fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         (Some(Command::Logout { provider, all }), _) => {
+            let providers = load_providers(&mut Config::load()?)?;
             let flow = AuthFlow::new(CredentialStore::os());
             auth::logout(
                 &flow,
+                &providers,
                 provider.as_deref(),
                 all,
                 &|k| std::env::var(k).ok(),
@@ -178,9 +184,10 @@ fn real_main() -> Result<ExitCode> {
             }),
             _,
         ) => {
+            let providers = load_providers(&mut Config::load()?)?;
             let flow = AuthFlow::new(CredentialStore::os());
             auth::status(
-                &flow.auth_status(),
+                &flow.auth_status_for(&|k| std::env::var(k).ok(), &providers.configured()),
                 auth::now_secs(),
                 &mut std::io::stdout(),
             )?;
@@ -223,12 +230,13 @@ fn headless_mode(
     thinking: Option<ThinkingLevel>,
 ) -> Result<ExitCode> {
     let mut config = Config::load()?;
-    let web = std::mem::take(&mut config.web);
-    let (model, max_turns, thinking) = resolve(model, max_turns, thinking, config)?;
-    let provider = Arc::new(AnthropicProvider::from_env());
+    let providers = load_providers(&mut config)?;
+    let (model, max_turns, thinking) = resolve(model, max_turns, thinking, config, &providers)?;
+    let (_active, active_rx) = tokio::sync::watch::channel(model.clone());
+    let web = Arc::new(WebSearch::new(providers.clone(), active_rx));
     let cwd = std::env::current_dir().context("cannot determine working directory")?;
     let project = agents_md::load_project(&cwd);
-    let registry = tools::build_registry(provider.clone(), &model, &web, project.read_roots)?;
+    let registry = tools::build_registry(web, project.read_roots);
     let mcp = mcp::load()?;
     let status = runtime()?.block_on(async {
         // Non-interactive runs wait for the servers so the model sees their tools.
@@ -256,7 +264,7 @@ fn headless_mode(
         let cancel = CancellationToken::new();
         spawn_ctrl_c_handler(cancel.clone());
         headless::run(
-            provider,
+            providers,
             Options {
                 prompt,
                 model,
@@ -289,16 +297,20 @@ fn interactive_mode(
         );
     }
     let mut config = Config::load()?;
-    let web = std::mem::take(&mut config.web);
-    let (model, max_turns, thinking) = resolve(model, max_turns, thinking, config)?;
-    let provider = Arc::new(AnthropicProvider::from_env());
+    let providers = load_providers(&mut config)?;
+    let (model, max_turns, thinking) = resolve(model, max_turns, thinking, config, &providers)?;
+    let (active, active_rx) = tokio::sync::watch::channel(model.clone());
+    let web = Arc::new(WebSearch::new(providers.clone(), active_rx));
     let cwd = std::env::current_dir().context("cannot determine working directory")?;
     let project = agents_md::load_project(&cwd);
-    let registry = tools::build_registry(provider.clone(), &model, &web, project.read_roots)?;
-    let auth = Arc::new(AuthService::new(
-        Arc::new(AuthFlow::new(CredentialStore::os())),
-        provider.clone(),
-    ));
+    let registry = tools::build_registry(web, project.read_roots);
+    let auth = Arc::new(
+        AuthService::new(
+            Arc::new(AuthFlow::new(CredentialStore::os())),
+            providers.clone(),
+        )
+        .with_providers(providers.configured(), providers.oauth_providers()),
+    );
     let mcp = mcp::load()?;
     let store = SessionStore::default_location().context("cannot locate the session directory")?;
 
@@ -309,7 +321,8 @@ fn interactive_mode(
         .build()
         .context("cannot start async runtime")?;
     let outcome = runtime.block_on(interactive::run(
-        provider,
+        providers,
+        active,
         interactive::Options {
             model,
             max_turns,
@@ -377,20 +390,32 @@ fn spawn_ctrl_c_handler(cancel: CancellationToken) {
     });
 }
 
+/// The configured providers (plus the built-in `anthropic`) behind one `Provider`.
+fn load_providers(config: &mut Config) -> Result<Arc<ProviderRegistry>> {
+    Ok(Arc::new(ProviderRegistry::new(
+        std::mem::take(&mut config.providers),
+        CredentialStore::os(),
+    )?))
+}
+
 /// Precedence: command line, then config file, then built-in defaults.
 fn resolve(
     cli_model: Option<String>,
     cli_max_turns: Option<u32>,
     cli_thinking: Option<ThinkingLevel>,
     config: Config,
-) -> Result<(String, u32, ThinkingLevel)> {
+    providers: &ProviderRegistry,
+) -> Result<(ModelRef, u32, ThinkingLevel)> {
     if config.max_turns == Some(0) {
         bail!("config: max_turns must be at least 1");
     }
+    let model = match (cli_model, config.model) {
+        (Some(model), _) => providers.check_model(&model, "--model")?,
+        (None, Some(model)) => providers.check_model(&model, "config.toml model")?,
+        (None, None) => providers.check_model(DEFAULT_MODEL, "default model")?,
+    };
     Ok((
-        cli_model
-            .or(config.model)
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+        model,
         cli_max_turns
             .or(config.max_turns)
             .unwrap_or(DEFAULT_MAX_TURNS),
@@ -457,31 +482,103 @@ mod tests {
         assert!(cli.prompt.is_none());
     }
 
+    fn providers() -> ProviderRegistry {
+        let work = config::ProviderConfig {
+            kind: config::Kind::Anthropic,
+            base_url: None,
+            api_key_env: None,
+            web_search_model: None,
+        };
+        ProviderRegistry::new(
+            [("work".to_string(), work)].into(),
+            CredentialStore::with_backend(Arc::new(mot_providers::MemoryBackend::default())),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn precedence_is_cli_then_config_then_default() {
         let cfg = || Config {
-            model: Some("from-config".into()),
+            model: Some("work/from-config".into()),
             max_turns: Some(9),
             thinking: Some(ThinkingLevel::Low),
             ..Config::default()
         };
+        let p = providers();
         assert_eq!(
             resolve(
-                Some("from-cli".into()),
+                Some("anthropic/from-cli".into()),
                 Some(2),
                 Some(ThinkingLevel::High),
-                cfg()
+                cfg(),
+                &p
             )
             .unwrap(),
-            ("from-cli".into(), 2, ThinkingLevel::High)
+            (
+                ModelRef::new("anthropic", "from-cli"),
+                2,
+                ThinkingLevel::High
+            )
         );
         assert_eq!(
-            resolve(None, None, None, cfg()).unwrap(),
-            ("from-config".into(), 9, ThinkingLevel::Low)
+            resolve(None, None, None, cfg(), &p).unwrap(),
+            (ModelRef::new("work", "from-config"), 9, ThinkingLevel::Low)
         );
         assert_eq!(
-            resolve(None, None, None, Config::default()).unwrap(),
-            ("claude-sonnet-5-5".into(), 50, ThinkingLevel::Off)
+            resolve(None, None, None, Config::default(), &p).unwrap(),
+            (
+                ModelRef::new("anthropic", "claude-sonnet-5-5"),
+                50,
+                ThinkingLevel::Off
+            )
+        );
+    }
+
+    #[test]
+    fn a_model_without_a_provider_is_an_error_naming_where_it_came_from() {
+        let p = providers();
+        let err = resolve(
+            Some("claude-sonnet-5-5".into()),
+            None,
+            None,
+            Config::default(),
+            &p,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "--model \"claude-sonnet-5-5\" has no provider. Use <provider>/<model>, \
+             e.g. anthropic/claude-sonnet-5-5"
+        );
+
+        let config = Config {
+            model: Some("claude-sonnet-5-5".into()),
+            ..Config::default()
+        };
+        let err = resolve(None, None, None, config, &p)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("config.toml model \"claude-sonnet-5-5\" has no provider."),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_provider_prefix_lists_the_configured_names() {
+        let err = resolve(
+            Some("antropic/x".into()),
+            None,
+            None,
+            Config::default(),
+            &providers(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("unknown provider \"antropic\"") && err.contains("anthropic, work"),
+            "{err}"
         );
     }
 
@@ -498,6 +595,6 @@ mod tests {
             max_turns: Some(0),
             ..Config::default()
         };
-        assert!(resolve(None, None, None, cfg).is_err());
+        assert!(resolve(None, None, None, cfg, &providers()).is_err());
     }
 }

@@ -348,9 +348,17 @@ pub fn env_secret(
     provider: &str,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<(String, String)> {
-    env_vars(provider).into_iter().find_map(|var| {
-        let value = env(&var)?.trim().to_string();
-        (!value.is_empty()).then_some((var, value))
+    env_secret_in(&env_vars(provider), env)
+}
+
+/// First non-blank value among the given environment variables.
+pub fn env_secret_in(
+    vars: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<(String, String)> {
+    vars.iter().find_map(|var| {
+        let value = env(var)?.trim().to_string();
+        (!value.is_empty()).then_some((var.clone(), value))
     })
 }
 
@@ -368,7 +376,17 @@ pub fn resolve_secret(
     env: &dyn Fn(&str) -> Option<String>,
     store: &CredentialStore,
 ) -> Result<Option<ResolvedSecret>, StoreError> {
-    if let Some((var, secret)) = env_secret(provider, env) {
+    resolve_secret_with(provider, &env_vars(provider), env, store)
+}
+
+/// [`resolve_secret`] with an explicit list of environment variables.
+pub fn resolve_secret_with(
+    provider: &str,
+    vars: &[String],
+    env: &dyn Fn(&str) -> Option<String>,
+    store: &CredentialStore,
+) -> Result<Option<ResolvedSecret>, StoreError> {
+    if let Some((var, secret)) = env_secret_in(vars, env) {
         return Ok(Some(ResolvedSecret {
             secret,
             status: AuthStatus::Env { var },

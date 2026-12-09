@@ -3,6 +3,7 @@
 use serde_json::Value;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
+use crate::model_ref::ModelRef;
 use crate::provider::Usage;
 
 pub type EventSender = UnboundedSender<AgentEvent>;
@@ -33,11 +34,15 @@ pub enum AgentEvent {
         action: String,
         responder: oneshot::Sender<bool>,
     },
+    /// The active model changed (see `AgentLoop::update_settings`); it applies
+    /// from the next model request.
+    ModelChanged(ModelRef),
     /// The turn finished; `usage` covers this turn only.
     TurnCompleted {
         usage: Usage,
     },
-    /// The run ended abnormally (provider failure, `max_turns`, cancellation).
+    /// The run ended abnormally (provider failure, `max_turns`, cancellation),
+    /// or a request outside a run failed (for example a refused model switch).
     Error(String),
     /// `AgentLoop::run` returned. Always the last event of a run, whether it
     /// succeeded or ended with `Error`; consumers use it to go back to idle.

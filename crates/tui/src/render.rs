@@ -615,9 +615,10 @@ fn draw_model_picker(
     let selected = picker.selected.min(matches.len() - 1);
     let first = selected.saturating_sub(rows.saturating_sub(1));
     let hl = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let label = |m: &mot_core::ModelInfo| m.model_ref().to_string();
     let id_w = models
         .iter()
-        .map(|m| m.id.width())
+        .map(|m| label(m).width())
         .max()
         .unwrap_or(10)
         .min(32);
@@ -634,17 +635,16 @@ fn draw_model_picker(
         .take(rows)
         .map(|(i, (idx, m))| {
             let model = &models[*idx];
-            let id_len = model.id.chars().count();
-            let mark = if model.id == picker.current {
+            let id = label(model);
+            let id_len = id.chars().count();
+            let mark = if model.model_ref() == picker.current {
                 "✓ "
             } else {
                 "  "
             };
             let mut spans = vec![Span::styled(mark, Style::new().fg(Color::Green))];
-            spans.extend(highlight(&model.id, &m.indices, 0, Style::default(), hl));
-            spans.push(Span::raw(
-                " ".repeat((id_w + 2).saturating_sub(model.id.width())),
-            ));
+            spans.extend(highlight(&id, &m.indices, 0, Style::default(), hl));
+            spans.push(Span::raw(" ".repeat((id_w + 2).saturating_sub(id.width()))));
             spans.extend(highlight(
                 &model.display_name,
                 &m.indices,
@@ -1046,7 +1046,7 @@ mod tests {
 
     fn state() -> AppState {
         AppState::new(&TuiConfig {
-            model: "claude-sonnet-5-5".into(),
+            model: mot_core::ModelRef::new("anthropic", "claude-sonnet-5-5"),
             session_id: "sess-1".into(),
             cwd: PathBuf::from("/work/mot"),
             history: Vec::new(),
@@ -1054,7 +1054,6 @@ mod tests {
                 provider: "anthropic".into(),
                 source: AuthSource::Keyring(CredentialKind::OAuth),
             }],
-            auth_provider: "anthropic".into(),
             thinking: Default::default(),
             skills: Vec::new(),
         })
@@ -1151,7 +1150,7 @@ mod tests {
         };
         let out = screen(&mut s, 90, 10);
         let bar = out.last().unwrap();
-        assert!(bar.contains("claude-sonnet-5-5"), "{bar}");
+        assert!(bar.contains("anthropic/claude-sonnet-5-5"), "{bar}");
         assert!(bar.contains("mot (main)"), "{bar}");
         assert!(bar.contains("session sess-1"), "{bar}");
         assert!(bar.trim_end().ends_with("12.3k in / 678 out"), "{bar}");
@@ -1218,13 +1217,16 @@ mod tests {
         assert!(out.iter().any(|l| l.contains("Select model")));
         let active = out
             .iter()
-            .find(|l| l.contains("✓ claude-sonnet-5-5"))
+            .find(|l| l.contains("✓ anthropic/claude-sonnet-5-5"))
             .expect("active marked");
         assert!(
             active.contains("Claude Sonnet 5.5") && active.contains("200.0k"),
             "{active}"
         );
-        assert!(out.iter().any(|l| l.contains("  claude-haiku-5-5")));
+        assert!(
+            out.iter()
+                .any(|l| l.contains("  anthropic/claude-haiku-5-5"))
+        );
     }
 
     #[test]
@@ -1244,7 +1246,7 @@ mod tests {
     #[test]
     fn project_context_keeps_the_header_and_adds_a_line_to_the_welcome() {
         let mut s = AppState::new(&TuiConfig {
-            model: "claude-sonnet-5-5".into(),
+            model: mot_core::ModelRef::new("anthropic", "claude-sonnet-5-5"),
             session_id: "sess-1".into(),
             cwd: PathBuf::from("/work/mot"),
             history: vec![mot_core::Message::project_context("rules")],
@@ -1252,7 +1254,6 @@ mod tests {
                 "anthropic",
                 AuthSource::Keyring(CredentialKind::OAuth),
             )],
-            auth_provider: "anthropic".into(),
             thinking: Default::default(),
             skills: Vec::new(),
         });
@@ -1272,12 +1273,11 @@ mod tests {
 
     fn state_with_auth(auth: Vec<AuthEntry>) -> AppState {
         AppState::new(&TuiConfig {
-            model: "claude-sonnet-5-5".into(),
+            model: mot_core::ModelRef::new("anthropic", "claude-sonnet-5-5"),
             session_id: "sess-1".into(),
             cwd: PathBuf::from("/work/mot"),
             history: Vec::new(),
             auth,
-            auth_provider: "anthropic".into(),
             thinking: Default::default(),
             skills: Vec::new(),
         })
@@ -1332,10 +1332,10 @@ mod tests {
         assert!(
             wide.last()
                 .unwrap()
-                .contains("claude-sonnet-5-5 (off) oauth")
+                .contains("anthropic/claude-sonnet-5-5 (off) oauth")
         );
 
-        let narrow = screen(&mut s, 52, 10);
+        let narrow = screen(&mut s, 62, 10);
         let bar = narrow.last().unwrap();
         assert!(bar.contains("claude-sonnet-5-5"), "{bar}");
         assert!(!bar.contains("oauth"), "{bar}");
