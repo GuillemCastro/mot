@@ -120,7 +120,7 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 | Command | Description |
 |---|---|
 | `/model [filter]` | switch the active model |
-| `/thinking [level]` | show or set the thinking level (`off`, `low`, `medium`, `high`) |
+| `/thinking [level]` | show or set the thinking level (`off`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `/clear` | clear the conversation and start a new session |
 | `/tools` | list the registered tools |
 | `/login` | sign in to a provider (OAuth or API key) |
@@ -138,7 +138,7 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 | `-p, --prompt <TEXT>` | Run non-interactively and stream the reply to stdout. Must be non-empty. |
 | `-m, --model <MODEL>` | Model to use. Default: `claude-sonnet-5-5`. |
 | `--max-turns <N>` | Maximum model requests per run (`N >= 1`). Default: `50`. |
-| `--thinking <LEVEL>` | Reasoning effort: `off`, `low`, `medium`, or `high`. Default: `off`. |
+| `--thinking <LEVEL>` | Reasoning effort: `off`, `low`, `medium`, `high`, `xhigh`, or `max` (providers clamp to what the model supports). Default: `off`. |
 | `--resume <SESSION_ID>` | Reopen a session in the interactive UI. Conflicts with `--prompt`. |
 | `-V, --version` / `-h, --help` | Version / help. |
 | `mot models` | Print provider, id, name, context window and max output for each model. |
@@ -162,7 +162,7 @@ Everything is optional. `mot` reads `$XDG_CONFIG_HOME/mot/config.toml`, else `~/
 ```toml
 model = "claude-sonnet-5-5"   # default model
 max_turns = 50                # max model requests per run (>= 1)
-thinking = "off"              # reasoning effort: off, low, medium, or high
+thinking = "off"              # reasoning effort: off, low, medium, high, xhigh, or max
 
 [web]
 model = "claude-haiku-5-5"    # model for web_search/web_fetch on the active provider

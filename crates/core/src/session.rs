@@ -35,10 +35,71 @@ pub enum SessionError {
     NoDataDir,
 }
 
+/// Identity of a conversation: the session file name and the provider cache key.
+///
+/// Only characters that are safe in a file name are allowed, so an id can never
+/// escape the sessions directory.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SessionId(String);
+
+impl SessionId {
+    /// A fresh id. Fixed-width hex millis keep ids sortable by creation time.
+    pub fn new() -> Self {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let salt = (now.subsec_nanos() ^ std::process::id()) & 0xffff;
+        Self(format!("{:011x}-{:04x}", now.as_millis(), salt))
+    }
+
+    /// Validate an externally supplied id (for example from `--resume`).
+    pub fn parse(s: &str) -> Result<Self, SessionError> {
+        let ok = !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if ok {
+            Ok(Self(s.to_string()))
+        } else {
+            Err(SessionError::InvalidId(s.to_string()))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for SessionId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for SessionId {
+    type Error = SessionError;
+
+    fn try_from(s: String) -> Result<Self, SessionError> {
+        Self::parse(&s)
+    }
+}
+
+impl From<SessionId> for String {
+    fn from(id: SessionId) -> String {
+        id.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHeader {
     pub version: u32,
-    pub id: String,
+    pub id: SessionId,
     /// Unix seconds.
     pub created_at: u64,
     pub cwd: String,
@@ -89,67 +150,52 @@ impl SessionStore {
         &self.dir
     }
 
-    fn path(&self, id: &str) -> Result<PathBuf, SessionError> {
-        let ok = !id.is_empty()
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if !ok {
-            return Err(SessionError::InvalidId(id.to_string()));
-        }
-        Ok(self.dir.join(format!("{id}.jsonl")))
+    fn path(&self, id: &SessionId) -> PathBuf {
+        self.dir.join(format!("{id}.jsonl"))
     }
 
-    /// Start a new session and write its header.
-    pub fn create(&self, cwd: &Path) -> Result<SessionWriter, SessionError> {
+    /// Start session `id` and write its header. Fails if the file exists.
+    pub fn create(&self, id: &SessionId, cwd: &Path) -> Result<SessionWriter, SessionError> {
         fs::create_dir_all(&self.dir)?;
-        let now = SystemTime::now()
+        let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        // Fixed-width hex millis keeps ids sortable by creation time.
-        let salt = (now.subsec_nanos() ^ std::process::id()) & 0xffff;
-        let id = format!("{:011x}-{:04x}", now.as_millis(), salt);
+            .unwrap_or_default()
+            .as_secs();
         let file = OpenOptions::new()
             .create_new(true)
             .append(true)
-            .open(self.path(&id)?)?;
+            .open(self.path(id))?;
         let header = SessionHeader {
             version: FORMAT_VERSION,
             id: id.clone(),
-            created_at: now.as_secs(),
+            created_at,
             cwd: cwd.to_string_lossy().into_owned(),
         };
-        let mut writer = SessionWriter { file, id };
+        let mut writer = SessionWriter { file };
         writer.write_record(&RecordRef::Header(&header))?;
         Ok(writer)
     }
 
-    pub fn load(&self, id: &str) -> Result<Session, SessionError> {
-        let text = fs::read_to_string(self.path(id)?)?;
+    pub fn load(&self, id: &SessionId) -> Result<Session, SessionError> {
+        let text = fs::read_to_string(self.path(id))?;
         Ok(parse(&text)?.0)
     }
 
     /// Load a session and reopen it for appending, dropping any torn tail.
-    pub fn resume(&self, id: &str) -> Result<(Session, SessionWriter), SessionError> {
-        let path = self.path(id)?;
+    pub fn resume(&self, id: &SessionId) -> Result<(Session, SessionWriter), SessionError> {
+        let path = self.path(id);
         let text = fs::read_to_string(&path)?;
         let (session, valid_len) = parse(&text)?;
         let file = OpenOptions::new().append(true).open(&path)?;
         if valid_len < text.len() {
             file.set_len(valid_len as u64)?;
         }
-        Ok((
-            session,
-            SessionWriter {
-                file,
-                id: id.to_string(),
-            },
-        ))
+        Ok((session, SessionWriter { file }))
     }
 
     /// Remove a session file. A file that is already gone is not an error.
-    pub fn delete(&self, id: &str) -> Result<(), SessionError> {
-        match fs::remove_file(self.path(id)?) {
+    pub fn delete(&self, id: &SessionId) -> Result<(), SessionError> {
+        match fs::remove_file(self.path(id)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }
@@ -174,16 +220,13 @@ impl SessionStore {
     }
 }
 
+/// Appends to one session file. It knows nothing about the session's identity;
+/// the caller picks the `SessionId` when it calls `SessionStore::create`.
 pub struct SessionWriter {
     file: File,
-    id: String,
 }
 
 impl SessionWriter {
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
     pub fn append(&mut self, message: &Message) -> Result<(), SessionError> {
         self.write_record(&RecordRef::Message(message))
     }
@@ -270,8 +313,8 @@ mod tests {
     fn round_trip_preserves_header_and_messages() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path().join("sessions"));
-        let mut w = store.create(Path::new("/work/proj")).unwrap();
-        let id = w.id().to_string();
+        let id = SessionId::new();
+        let mut w = store.create(&id, Path::new("/work/proj")).unwrap();
         let msgs = sample();
         for m in &msgs {
             w.append(m).unwrap();
@@ -293,12 +336,13 @@ mod tests {
     fn resume_appends_after_existing_messages() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path());
-        let mut w = store.create(Path::new("/p")).unwrap();
-        let id = w.id().to_string();
+        let id = SessionId::new();
+        let mut w = store.create(&id, Path::new("/p")).unwrap();
         w.append(&Message::user("one")).unwrap();
         drop(w);
 
         let (s, mut w) = store.resume(&id).unwrap();
+        assert_eq!(s.header.id, id);
         assert_eq!(s.messages.len(), 1);
         w.append(&Message::user("two")).unwrap();
 
@@ -311,8 +355,8 @@ mod tests {
     fn torn_tail_is_ignored_on_load_and_truncated_on_resume() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path());
-        let mut w = store.create(Path::new("/p")).unwrap();
-        let id = w.id().to_string();
+        let id = SessionId::new();
+        let mut w = store.create(&id, Path::new("/p")).unwrap();
         w.append(&Message::user("kept")).unwrap();
         drop(w);
         let path = store.dir().join(format!("{id}.jsonl"));
@@ -334,8 +378,8 @@ mod tests {
     fn corrupt_middle_line_is_an_error_with_line_number() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path());
-        let mut w = store.create(Path::new("/p")).unwrap();
-        let id = w.id().to_string();
+        let id = SessionId::new();
+        let mut w = store.create(&id, Path::new("/p")).unwrap();
         w.append(&Message::user("a")).unwrap();
         drop(w);
         let path = store.dir().join(format!("{id}.jsonl"));
@@ -353,10 +397,9 @@ mod tests {
 
     #[test]
     fn ids_cannot_escape_the_sessions_dir() {
-        let store = SessionStore::new("/tmp/does-not-matter");
         for bad in ["", "../x", "a/b", "a.b", "x\0"] {
             assert!(
-                matches!(store.load(bad), Err(SessionError::InvalidId(_))),
+                matches!(SessionId::parse(bad), Err(SessionError::InvalidId(_))),
                 "{bad:?}"
             );
         }
@@ -383,14 +426,18 @@ mod tests {
     fn delete_removes_the_file_and_tolerates_a_missing_one() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path());
-        let id = store.create(Path::new("/p")).unwrap().id().to_string();
-        assert_eq!(store.list().unwrap(), std::slice::from_ref(&id));
+        let id = SessionId::new();
+        store.create(&id, Path::new("/p")).unwrap();
+        assert_eq!(store.list().unwrap(), [id.to_string()]);
         store.delete(&id).unwrap();
         assert!(store.list().unwrap().is_empty());
         store.delete(&id).unwrap();
-        assert!(matches!(
-            store.delete("../x"),
-            Err(SessionError::InvalidId(_))
-        ));
+    }
+
+    #[test]
+    fn new_ids_round_trip_through_parse() {
+        let a = SessionId::new();
+        assert_eq!(SessionId::parse(a.as_str()).unwrap(), a);
+        assert_eq!(a.to_string(), a.as_str());
     }
 }

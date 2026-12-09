@@ -187,11 +187,12 @@ fn wire_block(block: &ContentBlock, claude_code: bool) -> Option<WireBlock<'_>> 
 const MIN_THINKING_BUDGET: u32 = 1024;
 
 /// Token budget of extended thinking for models without adaptive thinking.
+/// `High` and above share the largest budget.
 fn thinking_budget(level: ThinkingLevel) -> u32 {
     match level {
         ThinkingLevel::Off | ThinkingLevel::Low => MIN_THINKING_BUDGET,
         ThinkingLevel::Medium => 4_096,
-        ThinkingLevel::High => 10_000,
+        ThinkingLevel::High | ThinkingLevel::XHigh | ThinkingLevel::Max => 10_000,
     }
 }
 
@@ -349,6 +350,7 @@ mod tests {
             tools,
             max_tokens: None,
             thinking: ThinkingLevel::Off,
+            session_id: None,
         }
     }
 
@@ -435,6 +437,21 @@ mod tests {
             r.thinking = ThinkingLevel::Off;
             let b = body(r);
             assert!(b.get("thinking").is_none() && b.get("output_config").is_none());
+        }
+    }
+
+    #[test]
+    fn levels_above_high_are_sent_as_high() {
+        let msgs = [Message::user("hi")];
+        for model in ["claude-opus-4-7", "claude-haiku-4-5"] {
+            let mut r = req(&msgs, &[]);
+            r.model = model;
+            r.thinking = ThinkingLevel::High;
+            let high = body(r);
+            for level in [ThinkingLevel::XHigh, ThinkingLevel::Max] {
+                r.thinking = level;
+                assert_eq!(body(r), high, "{model} at {level}");
+            }
         }
     }
 

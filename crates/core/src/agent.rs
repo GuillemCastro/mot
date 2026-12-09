@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -17,14 +17,14 @@ use crate::provider::{
 };
 use crate::prune::{PrunePolicy, prune_stale_results};
 use crate::registry::ToolRegistry;
+use crate::session::SessionId;
 use crate::tool::ToolContext;
 
+/// Fixed for the agent's lifetime.
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-    pub model: String,
     pub system: Option<String>,
     pub max_tokens: Option<u32>,
-    pub thinking: ThinkingLevel,
     /// Maximum model requests per `run`. Hitting it yields `AgentError::MaxTurns`.
     pub max_turns: u32,
     /// Working directory handed to tools.
@@ -34,15 +34,36 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    pub fn new(model: impl Into<String>) -> Self {
+    pub fn new() -> Self {
         Self {
-            model: model.into(),
             system: None,
             max_tokens: None,
-            thinking: ThinkingLevel::Off,
             max_turns: 50,
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             prune: PrunePolicy::default(),
+        }
+    }
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Values that may change while the agent lives (see `AgentLoop::update_settings`).
+/// A change applies from the next model request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeSettings {
+    pub model: String,
+    pub thinking: ThinkingLevel,
+}
+
+impl RuntimeSettings {
+    pub fn new(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            thinking: ThinkingLevel::Off,
         }
     }
 }
@@ -67,30 +88,63 @@ pub struct RunSummary {
     pub stop_reason: Option<StopReason>,
 }
 
+/// One conversation's agent. It owns the conversation's identity: the
+/// `SessionId` is fixed at construction, sent with every request, and is what
+/// persistence is keyed on. Keep one `AgentLoop` for the whole conversation.
 pub struct AgentLoop {
+    session_id: SessionId,
     provider: Arc<dyn Provider>,
     registry: Arc<RwLock<ToolRegistry>>,
     events: EventSender,
     config: AgentConfig,
+    settings: StdRwLock<Arc<RuntimeSettings>>,
 }
 
 impl AgentLoop {
     pub fn new(
+        session_id: SessionId,
         provider: Arc<dyn Provider>,
         registry: Arc<RwLock<ToolRegistry>>,
         events: EventSender,
         config: AgentConfig,
+        settings: RuntimeSettings,
     ) -> Self {
         Self {
+            session_id,
             provider,
             registry,
             events,
             config,
+            settings: StdRwLock::new(Arc::new(settings)),
         }
+    }
+
+    pub fn session_id(&self) -> &SessionId {
+        &self.session_id
     }
 
     pub fn config(&self) -> &AgentConfig {
         &self.config
+    }
+
+    /// Cheap snapshot of the current runtime settings.
+    pub fn settings(&self) -> Arc<RuntimeSettings> {
+        self.settings
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Change the runtime settings atomically. Takes effect from the next model
+    /// request, including within a run that is already in flight.
+    ///
+    /// `f` runs under a lock: keep it short and don't call back into the agent.
+    pub fn update_settings(&self, f: impl FnOnce(&mut RuntimeSettings)) {
+        let mut guard = self
+            .settings
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        f(Arc::make_mut(&mut guard));
     }
 
     /// Drive `history` forward until the model answers without tool calls.
@@ -142,13 +196,17 @@ impl AgentLoop {
 
             // Re-read each turn so tools registered mid-run become visible.
             let specs = self.registry.read().await.specs();
+            // One snapshot per turn: model and thinking can't change halfway
+            // through building a request.
+            let settings = self.settings();
             let request = ChatRequest {
-                model: &self.config.model,
+                model: &settings.model,
                 system: self.config.system.as_deref(),
                 messages: history,
                 tools: &specs,
                 max_tokens: self.config.max_tokens,
-                thinking: self.config.thinking,
+                thinking: settings.thinking,
+                session_id: Some(self.session_id.as_str()),
             };
             let stream = tokio::select! {
                 biased;
@@ -458,6 +516,12 @@ mod tests {
         fallback: Option<Vec<StreamChunk>>,
         /// History snapshot seen by each request.
         seen: Mutex<Vec<Vec<Message>>>,
+        /// `session_id` seen by each request.
+        sessions: Mutex<Vec<Option<String>>>,
+        /// `model` seen by each request.
+        models: Mutex<Vec<String>>,
+        /// `thinking` seen by each request.
+        thinking: Mutex<Vec<ThinkingLevel>>,
     }
 
     impl Scripted {
@@ -466,6 +530,9 @@ mod tests {
                 turns: Mutex::new(turns.into()),
                 fallback: None,
                 seen: Mutex::default(),
+                sessions: Mutex::default(),
+                models: Mutex::default(),
+                thinking: Mutex::default(),
             })
         }
         fn looping(chunks: Vec<StreamChunk>) -> Arc<Self> {
@@ -473,6 +540,9 @@ mod tests {
                 turns: Mutex::default(),
                 fallback: Some(chunks),
                 seen: Mutex::default(),
+                sessions: Mutex::default(),
+                models: Mutex::default(),
+                thinking: Mutex::default(),
             })
         }
     }
@@ -484,6 +554,12 @@ mod tests {
         }
         async fn stream(&self, request: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
             self.seen.lock().unwrap().push(request.messages.to_vec());
+            self.models.lock().unwrap().push(request.model.to_string());
+            self.thinking.lock().unwrap().push(request.thinking);
+            self.sessions
+                .lock()
+                .unwrap()
+                .push(request.session_id.map(str::to_string));
             let next = self.turns.lock().unwrap().pop_front();
             let chunks = next
                 .or_else(|| self.fallback.clone())
@@ -553,9 +629,16 @@ mod tests {
         registry.register(Arc::new(Fail));
         registry.register(Arc::new(Hang));
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut config = AgentConfig::new("test-model");
+        let mut config = AgentConfig::new();
         config.max_turns = max_turns;
-        let agent = AgentLoop::new(provider, Arc::new(RwLock::new(registry)), tx, config);
+        let agent = AgentLoop::new(
+            SessionId::new(),
+            provider,
+            Arc::new(RwLock::new(registry)),
+            tx,
+            config,
+            RuntimeSettings::new("test-model"),
+        );
         Harness { agent, rx }
     }
 
@@ -585,6 +668,70 @@ mod tests {
 
     fn text(s: &str) -> StreamChunk {
         StreamChunk::TextDelta(s.into())
+    }
+
+    #[tokio::test]
+    async fn every_request_carries_the_agents_session_id() {
+        let provider = Scripted::new(vec![
+            tool_use(0, "t1", "echo", &[r#"{"text":"x"}"#]),
+            vec![text("done")],
+        ]);
+        let h = harness(provider.clone(), 10);
+        let mut history = vec![Message::user("go")];
+        h.agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+        let seen = provider.sessions.lock().unwrap().clone();
+        let id = h.agent.session_id().to_string();
+        assert_eq!(seen, vec![Some(id); 2]);
+    }
+
+    #[tokio::test]
+    async fn a_given_session_id_is_kept() {
+        let provider = Scripted::new(vec![vec![text("hi")]]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let id = SessionId::parse("abc-123").unwrap();
+        let agent = AgentLoop::new(
+            id,
+            provider.clone(),
+            Arc::new(RwLock::new(ToolRegistry::new())),
+            tx,
+            AgentConfig::new(),
+            RuntimeSettings::new("m"),
+        );
+        assert_eq!(agent.session_id().as_str(), "abc-123");
+        let mut history = vec![Message::user("go")];
+        agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(*provider.sessions.lock().unwrap(), [Some("abc-123".into())]);
+    }
+
+    #[tokio::test]
+    async fn updated_settings_apply_from_the_next_request() {
+        let provider = Scripted::new(vec![vec![text("a")], vec![text("b")]]);
+        let h = harness(provider.clone(), 10);
+        let mut history = vec![Message::user("go")];
+        h.agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+        h.agent.update_settings(|s| {
+            s.model = "other-model".into();
+            s.thinking = ThinkingLevel::High;
+        });
+        assert_eq!(h.agent.settings().model, "other-model");
+        history.push(Message::user("again"));
+        h.agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+        let models = provider.models.lock().unwrap().clone();
+        assert_eq!(models, ["test-model", "other-model"]);
+        let thinking = provider.thinking.lock().unwrap().clone();
+        assert_eq!(thinking, [ThinkingLevel::Off, ThinkingLevel::High]);
     }
 
     #[tokio::test]
