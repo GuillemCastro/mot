@@ -84,7 +84,7 @@ mot              # opens the terminal UI in the current directory
 ## Philosophy
 
 - **Zero lag:** No background daemon and no repository indexing. At startup `mot` reads its config and any `AGENTS.md` files, then draws the prompt. Nothing touches the network until you send a request.
-- **Zero info stolen:** No telemetry or tracking. The only network traffic is requests to the provider you configured, plus whatever tools you or the model invoke. Credentials live in the OS keyring (or env vars) and are redacted from logs and rendered output. The built-in tools (`read`, `edit`, `write`, `bash`, `grep`, `glob`) run in-process.
+- **Zero tracking:** No telemetry or tracking. The only network traffic is requests to the provider you configured, plus whatever tools you or the model invoke. Credentials live in the OS keyring (or env vars) and are redacted from logs and rendered output. The built-in tools (`read`, `edit`, `write`, `bash`, `grep`, `glob`) run in-process.
 - **Zero bloat:** One small binary, with no interpreter or runtime to install and no plugin system to manage. The dependency set is kept small on purpose.
 
 ---
