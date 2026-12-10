@@ -1783,7 +1783,7 @@ dependencies = [
 
 [[package]]
 name = "mot"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1808,7 +1808,7 @@ dependencies = [
 
 [[package]]
 name = "mot-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -1823,7 +1823,7 @@ dependencies = [
 
 [[package]]
 name = "mot-providers"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1843,14 +1843,14 @@ dependencies = [
 
 [[package]]
 name = "mot-skills"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "mot-tools-coding"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "grep-regex",
@@ -1868,7 +1868,7 @@ dependencies = [
 
 [[package]]
 name = "mot-tools-mcp"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1889,7 +1889,7 @@ dependencies = [
 
 [[package]]
 name = "mot-tools-web"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "mot-core",
@@ -1900,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "mot-tui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "crossterm",
  "futures-util",
