@@ -3,50 +3,116 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result};
 use mot_core::ThinkingLevel;
 use serde::Deserialize;
 
-/// Settings for `web_search` / `web_fetch`.
-///
-/// ```toml
-/// [web]
-/// model = "claude-haiku-5-5"        # model for the active provider (default: the session model)
-///
-/// [[web.providers]]                 # extra providers, tried after the active one
-/// kind = "anthropic"
-/// model = "claude-sonnet-5-5"
-/// api_key_env = "MY_ANTHROPIC_KEY"  # optional; default: usual credential lookup
-/// base_url = "https://..."          # optional
-/// ```
-#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WebConfig {
-    pub model: Option<String>,
-    #[serde(default)]
-    pub providers: Vec<WebProviderConfig>,
+/// Provider implementation a `[providers.<name>]` table uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Anthropic,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+impl Kind {
+    /// Every kind `mot login` can add.
+    pub const ALL: [Kind; 1] = [Kind::Anthropic];
+
+    /// The value of `kind` in `config.toml`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Kind> {
+        Self::ALL.into_iter().find(|k| k.id() == id)
+    }
+
+    /// Shown in the login picker.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Anthropic => "Anthropic",
+        }
+    }
+
+    /// Whether the kind offers a browser login besides API keys.
+    pub fn supports_oauth(self) -> bool {
+        match self {
+            Self::Anthropic => true,
+        }
+    }
+
+    /// Model used when nothing names one.
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::Anthropic => "claude-sonnet-5-5",
+        }
+    }
+
+    /// Web tools through the provider's native support.
+    pub fn supports_web(self) -> bool {
+        match self {
+            Self::Anthropic => true,
+        }
+    }
+
+    /// Model for web requests when neither `web_search_model` nor an active
+    /// session on the same provider names one.
+    pub fn default_web_model(self) -> &'static str {
+        match self {
+            Self::Anthropic => "claude-haiku-5-5",
+        }
+    }
+}
+
+/// One named provider. The name is its identity: the `<provider>` of
+/// `<provider>/<model>` and its keyring account.
+///
+/// ```toml
+/// [providers.work-claude]
+/// kind = "anthropic"
+/// base_url = "https://proxy.example.com"   # optional
+/// api_key_env = "WORK_CLAUDE_KEY"          # optional; the keyring is preferred
+/// web_search_model = "claude-haiku-5-5"    # optional; model for web_search / web_fetch
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WebProviderConfig {
-    /// Provider implementation; only `anthropic` exists today.
-    pub kind: String,
-    pub model: String,
-    /// Environment variable holding this provider's API key or OAuth token.
-    pub api_key_env: Option<String>,
+pub struct ProviderConfig {
+    pub kind: Kind,
     pub base_url: Option<String>,
+    /// Environment variable holding this provider's API key or OAuth token.
+    /// Wins over the keyring.
+    pub api_key_env: Option<String>,
+    /// A model of this provider, without the `<provider>/` prefix.
+    pub web_search_model: Option<String>,
+}
+
+impl ProviderConfig {
+    /// A provider of `kind` with every option at its default.
+    pub fn of(kind: Kind) -> Self {
+        Self {
+            kind,
+            base_url: None,
+            api_key_env: None,
+            web_search_model: None,
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// `<provider>/<model>`.
     pub model: Option<String>,
     pub max_turns: Option<u32>,
-    /// Reasoning effort: `off`, `low`, `medium` or `high`.
+    /// Reasoning effort: `off`, `low`, `medium`, `high`, `xhigh` or `max`.
     pub thinking: Option<ThinkingLevel>,
+    /// Named providers, alphabetical by name. There are no built-in ones.
     #[serde(default)]
-    pub web: WebConfig,
+    pub providers: BTreeMap<String, ProviderConfig>,
 }
 
 impl Config {
@@ -78,6 +144,14 @@ fn config_path(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf>
         None => PathBuf::from(home?).join(".config"),
     };
     Some(base.join("mot").join("config.toml"))
+}
+
+/// The default `config.toml` location.
+pub fn default_path() -> Option<PathBuf> {
+    config_path(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
 }
 
 /// `mcp.toml`, next to `config.toml`.
@@ -124,56 +198,41 @@ mod tests {
     }
 
     #[test]
-    fn web_section_parses_model_override_and_extra_providers() {
+    fn providers_parse_in_alphabetical_order_with_optional_fields() {
         let c: Config = toml::from_str(
             r#"
-            [web]
-            model = "claude-haiku-5-5"
-
-            [[web.providers]]
+            [providers.work-claude]
             kind = "anthropic"
-            model = "claude-sonnet-5-5"
-            api_key_env = "ANTHROPIC_API_KEY_WORK"
             base_url = "https://proxy.example.com"
+            api_key_env = "WORK_KEY"
+            web_search_model = "claude-haiku-5-5"
 
-            [[web.providers]]
+            [providers.personal]
             kind = "anthropic"
-            model = "claude-opus-5-5"
             "#,
         )
         .unwrap();
-        assert_eq!(c.web.model.as_deref(), Some("claude-haiku-5-5"));
+        let names: Vec<&str> = c.providers.keys().map(String::as_str).collect();
+        assert_eq!(names, ["personal", "work-claude"]);
         assert_eq!(
-            c.web.providers,
-            [
-                WebProviderConfig {
-                    kind: "anthropic".into(),
-                    model: "claude-sonnet-5-5".into(),
-                    api_key_env: Some("ANTHROPIC_API_KEY_WORK".into()),
-                    base_url: Some("https://proxy.example.com".into()),
-                },
-                WebProviderConfig {
-                    kind: "anthropic".into(),
-                    model: "claude-opus-5-5".into(),
-                    api_key_env: None,
-                    base_url: None,
-                },
-            ]
+            c.providers["work-claude"],
+            ProviderConfig {
+                kind: Kind::Anthropic,
+                base_url: Some("https://proxy.example.com".into()),
+                api_key_env: Some("WORK_KEY".into()),
+                web_search_model: Some("claude-haiku-5-5".into()),
+            }
         );
-        // No [web] section at all is fine.
-        assert_eq!(
-            toml::from_str::<Config>("").unwrap().web,
-            WebConfig::default()
-        );
+        assert_eq!(c.providers["personal"].base_url, None);
+        assert!(toml::from_str::<Config>("").unwrap().providers.is_empty());
     }
 
     #[test]
-    fn web_provider_entries_need_kind_and_model_and_reject_typos() {
+    fn provider_tables_need_a_known_kind_and_reject_typos() {
         for bad in [
-            "[[web.providers]]\nmodel = \"m\"",
-            "[[web.providers]]\nkind = \"anthropic\"",
-            "[web]\nmodle = \"m\"",
-            "[[web.providers]]\nkind = \"anthropic\"\nmodel = \"m\"\nkey = \"x\"",
+            "[providers.x]",
+            "[providers.x]\nkind = \"gemini\"",
+            "[providers.x]\nkind = \"anthropic\"\nkey = \"x\"",
         ] {
             assert!(toml::from_str::<Config>(bad).is_err(), "{bad}");
         }

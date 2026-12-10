@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use mot_core::{
-    AgentEvent, ContentBlock, Message, ModelInfo, ProjectContextInfo, Role, ThinkingLevel,
-    ToolSpec, Usage,
+    AgentEvent, ContentBlock, Message, ModelInfo, ModelRef, ProjectContextInfo, Role,
+    ThinkingLevel, ToolSpec, Usage,
 };
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -19,13 +19,16 @@ use crate::commands::{self, Command, Input, PopupItem};
 use crate::editor::Composer;
 use crate::fuzzy::{self, Match};
 use crate::keymap::{Action, Context, Keymap};
-use crate::login::{AuthDone, AuthReply, LoginModal, LogoutModal, ModalKey, ReqIds};
+use crate::login::{AuthReply, LoginModal, LogoutModal, ModalKey, ReqIds};
 use crate::mcp::{McpModal, McpReply};
 use crate::status;
 use crate::{
-    AuthEntry, McpAction, McpEntry, McpStatus, OAuthStart, Secret, SkillSummary, TuiConfig,
+    AuthEntry, McpAction, McpEntry, McpStatus, OAuthStart, ProviderKind, Secret, SkillSummary,
+    TuiConfig,
 };
 
+/// Shown in place of the model while no provider is configured.
+pub const NO_PROVIDER: &str = "No provider. Run /login to add one";
 /// Shown on startup when the active provider has no credential.
 const NOT_SIGNED_IN: &str = "Not signed in. Type /login to authenticate.";
 const HINT_TTL: Duration = Duration::from_secs(3);
@@ -75,17 +78,17 @@ pub struct ModelPicker {
     /// `None` while the list is loading.
     pub models: Option<Vec<ModelInfo>>,
     pub selected: usize,
-    pub current: String,
+    pub current: Option<ModelRef>,
     pub error: Option<String>,
 }
 
 impl ModelPicker {
-    fn new(current: &str, query: &str) -> Self {
+    fn new(current: Option<&ModelRef>, query: &str) -> Self {
         Self {
             query: query.to_string(),
             models: None,
             selected: 0,
-            current: current.to_string(),
+            current: current.cloned(),
             error: None,
         }
     }
@@ -94,7 +97,7 @@ impl ModelPicker {
     pub fn matches(&self) -> Vec<(usize, Match)> {
         match &self.models {
             Some(models) => fuzzy::filter(&self.query, models, |m| {
-                format!("{} {}", m.id, m.display_name)
+                format!("{} {}", m.model_ref(), m.display_name)
             }),
             None => Vec::new(),
         }
@@ -136,7 +139,7 @@ pub enum Overlay {
 pub enum Effect {
     Submit(String),
     Cancel,
-    SetModel(String),
+    SetModel(ModelRef),
     SetThinking(ThinkingLevel),
     Clear,
     RequestModels,
@@ -152,15 +155,18 @@ pub enum Effect {
     SaveApiKey {
         req: u64,
         provider: String,
+        new_kind: Option<String>,
         key: Secret,
     },
     BeginOAuth {
         req: u64,
         provider: String,
+        new_kind: Option<String>,
     },
     CompleteOAuth {
         req: u64,
         provider: String,
+        new_kind: Option<String>,
         start: OAuthStart,
         pasted: Secret,
     },
@@ -190,7 +196,8 @@ pub struct ViewInfo {
 pub struct AppState {
     pub entries: Vec<Entry>,
     next_id: EntryId,
-    pub model: String,
+    /// `None` while no provider is configured.
+    pub model: Option<ModelRef>,
     pub thinking: ThinkingLevel,
     pub session_id: String,
     pub dir_label: String,
@@ -218,8 +225,7 @@ pub struct AppState {
     approvals: VecDeque<Approval>,
     /// Credential status of every known provider.
     pub auth: Vec<AuthEntry>,
-    /// Provider serving this session; drives the status-bar badge.
-    pub auth_provider: String,
+    kinds: Vec<ProviderKind>,
     /// One-line note on the project context (instructions, skills) sent to the
     /// model; `None` when the session carries none.
     pub project_context: Option<String>,
@@ -315,14 +321,14 @@ impl AppState {
             discard_until_finished: false,
             approvals: VecDeque::new(),
             auth: config.auth.clone(),
-            auth_provider: config.auth_provider.clone(),
+            kinds: config.kinds.clone(),
             project_context: None,
             mcp: Vec::new(),
             skills: config.skills.clone(),
             auth_ids: ReqIds::default(),
         };
         state.load_history(&config.history);
-        if state.auth_badge() == "no-auth" {
+        if state.model.is_some() && state.auth_badge() == "no-auth" {
             state.push_notice(NOT_SIGNED_IN, false);
         }
         state
@@ -526,6 +532,10 @@ impl AppState {
                 self.show_next_approval();
             }
             AgentEvent::TurnCompleted { usage } => self.usage.add(&usage),
+            AgentEvent::ModelChanged(model) => {
+                self.push_notice(format!("Model set to {model}"), false);
+                self.model = Some(model);
+            }
             AgentEvent::Error(message) => {
                 let cancelled = message == "cancelled";
                 self.push_notice(message, !cancelled);
@@ -601,7 +611,7 @@ impl AppState {
                 picker.selected = if picker.query.is_empty() {
                     models
                         .iter()
-                        .position(|m| m.id == picker.current)
+                        .position(|m| Some(m.model_ref()) == picker.current)
                         .unwrap_or(0)
                 } else {
                     0
@@ -623,9 +633,12 @@ impl AppState {
         self.session_id = session_id;
     }
 
-    /// Active model with its thinking level, e.g. `claude-sonnet-5-5 (medium)`.
+    /// Active model with its thinking level, e.g. `anthropic/claude-sonnet-5-5 (medium)`.
     pub fn model_label(&self) -> String {
-        format!("{} ({})", self.model, self.thinking)
+        match &self.model {
+            Some(model) => format!("{model} ({})", self.thinking),
+            None => NO_PROVIDER.to_string(),
+        }
     }
 
     /// Working directory name, with the git branch when there is one.
@@ -639,25 +652,45 @@ impl AppState {
     /// Badge of the active provider's credential: `oauth`, `api-key`, `env`
     /// or `no-auth` (also when the provider has no entry).
     pub fn auth_badge(&self) -> &'static str {
+        let Some(model) = &self.model else {
+            return "no-auth";
+        };
         self.auth
             .iter()
-            .find(|e| e.provider == self.auth_provider)
+            .find(|e| e.provider == model.provider)
             .map_or("no-auth", AuthEntry::badge)
     }
 
     /// Feed a backend reply to the open `/login` or `/logout` modal. Replies
     /// for requests that are no longer awaited are dropped.
-    pub fn auth_reply(&mut self, req: u64, reply: AuthReply) {
+    pub fn auth_reply(&mut self, req: u64, reply: AuthReply) -> Vec<Effect> {
         let done = match &mut self.overlay {
             Overlay::Login(modal) => modal.reply(req, reply),
             Overlay::Logout(modal) => modal.reply(req, reply, &self.auth),
             _ => None,
         };
-        if let Some(AuthDone { entries, notice }) = done {
-            self.auth = entries;
-            self.overlay = Overlay::None;
-            self.push_notice(notice, false);
+        let Some(done) = done else {
+            return Vec::new();
+        };
+        self.auth = done.entries;
+        self.overlay = Overlay::None;
+        self.push_notice(done.notice, false);
+        // The first provider becomes the active one, so the user can chat now.
+        match (&self.model, done.signed_in) {
+            (None, Some(provider)) => self
+                .default_model_of(&provider)
+                .map(Effect::SetModel)
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
         }
+    }
+
+    /// The model a provider starts with, from its kind.
+    fn default_model_of(&self, provider: &str) -> Option<ModelRef> {
+        let entry = self.auth.iter().find(|e| e.provider == provider)?;
+        let kind = self.kinds.iter().find(|k| k.id == entry.kind)?;
+        Some(ModelRef::new(provider, &kind.default_model))
     }
 
     /// Feed a backend reply to the open `/mcp` modal; stale replies are dropped.
@@ -910,6 +943,10 @@ impl AppState {
         let text = self.composer.text().to_string();
         match commands::parse(&text) {
             Input::Message(m) if m.trim().is_empty() => Vec::new(),
+            Input::Message(_) if self.model.is_none() => {
+                self.set_hint("No provider yet. Type /login to add one.");
+                Vec::new()
+            }
             Input::Message(m) => {
                 if self.busy {
                     self.set_hint("A turn is in progress. Esc cancels it.");
@@ -935,7 +972,7 @@ impl AppState {
     fn run_command(&mut self, command: Command) -> Vec<Effect> {
         match command {
             Command::Model { query } => {
-                self.overlay = Overlay::Models(ModelPicker::new(&self.model, &query));
+                self.overlay = Overlay::Models(ModelPicker::new(self.model.as_ref(), &query));
                 vec![Effect::RequestModels]
             }
             Command::Thinking { arg } => {
@@ -993,7 +1030,7 @@ impl AppState {
                 vec![effect]
             }
             Command::Login => {
-                self.overlay = Overlay::Login(LoginModal::new());
+                self.overlay = Overlay::Login(LoginModal::new(&self.auth, &self.kinds));
                 Vec::new()
             }
             Command::Logout => {
@@ -1012,6 +1049,10 @@ impl AppState {
     fn activate_skill(&mut self, name: String, args: String) -> Vec<Effect> {
         if self.busy {
             self.set_hint("A turn is in progress. Esc cancels it.");
+            return Vec::new();
+        }
+        if self.model.is_none() && !args.is_empty() {
+            self.set_hint("No provider yet. Type /login to add one.");
             return Vec::new();
         }
         if !self.skills.iter().any(|s| s.name == name) {
@@ -1070,12 +1111,11 @@ impl AppState {
                     Vec::new()
                 }
                 KeyCode::Enter => {
-                    let Some(model) = picker.selected_model().map(|m| m.id.clone()) else {
+                    let Some(model) = picker.selected_model().map(ModelInfo::model_ref) else {
                         return Vec::new();
                     };
                     self.overlay = Overlay::None;
-                    self.model = model.clone();
-                    self.push_notice(format!("Model set to {model}"), false);
+                    // The status line follows `ModelChanged`: the backend may refuse.
                     vec![Effect::SetModel(model)]
                 }
                 KeyCode::Up => {
@@ -1162,15 +1202,16 @@ mod tests {
 
     fn state() -> AppState {
         AppState::new(&TuiConfig {
-            model: "claude-sonnet-5-5".into(),
+            kinds: Vec::new(),
+            model: Some(ModelRef::new("anthropic", "claude-sonnet-5-5")),
             session_id: "sess-1".into(),
             cwd: PathBuf::from("/work/mot"),
             history: Vec::new(),
             auth: vec![AuthEntry {
                 provider: "anthropic".into(),
+                kind: "anthropic".into(),
                 source: AuthSource::Keyring(CredentialKind::OAuth),
             }],
-            auth_provider: "anthropic".into(),
             thinking: Default::default(),
             skills: Vec::new(),
         })
@@ -1384,15 +1425,16 @@ mod tests {
             }]),
         ];
         let s = AppState::new(&TuiConfig {
-            model: "m".into(),
+            kinds: Vec::new(),
+            model: Some(ModelRef::new("anthropic", "m")),
             session_id: "s".into(),
             cwd: PathBuf::from("/x"),
             history,
             auth: vec![AuthEntry {
                 provider: "anthropic".into(),
+                kind: "anthropic".into(),
                 source: AuthSource::Keyring(CredentialKind::OAuth),
             }],
-            auth_provider: "anthropic".into(),
             thinking: Default::default(),
             skills: Vec::new(),
         });
@@ -1418,7 +1460,8 @@ mod tests {
     #[test]
     fn project_context_in_history_shows_as_one_notice_line() {
         let s = AppState::new(&TuiConfig {
-            model: "m".into(),
+            kinds: Vec::new(),
+            model: Some(ModelRef::new("anthropic", "m")),
             session_id: "s".into(),
             cwd: PathBuf::from("/x"),
             history: vec![
@@ -1427,9 +1470,9 @@ mod tests {
             ],
             auth: vec![AuthEntry {
                 provider: "anthropic".into(),
+                kind: "anthropic".into(),
                 source: AuthSource::Keyring(CredentialKind::OAuth),
             }],
-            auth_provider: "anthropic".into(),
             thinking: Default::default(),
             skills: Vec::new(),
         });
@@ -1463,6 +1506,19 @@ mod tests {
         );
         assert!(s.composer.is_empty() && s.busy);
         assert!(matches!(&s.entries[0].kind, Kind::User(t) if t.starts_with("line one")));
+    }
+
+    #[test]
+    fn without_a_provider_messages_are_kept_and_the_hint_says_to_log_in() {
+        let mut s = state();
+        s.model = None;
+        assert_eq!(s.model_label(), NO_PROVIDER);
+        assert_eq!(s.auth_badge(), "no-auth");
+        type_str(&mut s, "hello");
+        assert!(s.handle_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(s.composer.text(), "hello");
+        assert!(!s.busy);
+        assert!(s.hint.as_ref().unwrap().0.contains("/login"));
     }
 
     #[test]
@@ -1654,18 +1710,28 @@ mod tests {
     fn auth_entry(provider: &str, source: AuthSource) -> AuthEntry {
         AuthEntry {
             provider: provider.into(),
+            kind: "anthropic".into(),
             source,
+        }
+    }
+
+    fn anthropic_kind() -> ProviderKind {
+        ProviderKind {
+            id: "anthropic".into(),
+            label: "Anthropic".into(),
+            oauth: true,
+            default_model: "claude-sonnet-5-5".into(),
         }
     }
 
     fn state_with_auth(auth: Vec<AuthEntry>) -> AppState {
         AppState::new(&TuiConfig {
-            model: "claude-sonnet-5-5".into(),
+            kinds: vec![anthropic_kind()],
+            model: Some(ModelRef::new("anthropic", "claude-sonnet-5-5")),
             session_id: "sess-1".into(),
             cwd: PathBuf::from("/work/mot"),
             history: Vec::new(),
             auth,
-            auth_provider: "anthropic".into(),
             thinking: Default::default(),
             skills: Vec::new(),
         })
@@ -1702,13 +1768,39 @@ mod tests {
     }
 
     #[test]
-    fn login_command_walks_to_saving_an_api_key_and_updates_the_badge() {
-        let mut s = state_with_auth(Vec::new());
-        type_str(&mut s, "/login ");
+    fn the_badge_follows_the_provider_of_the_active_model() {
+        let mut s = state_with_auth(vec![
+            auth_entry("anthropic", AuthSource::Env),
+            auth_entry("work", AuthSource::Keyring(CredentialKind::ApiKey)),
+        ]);
+        assert_eq!(s.auth_badge(), "env");
+        s.model = Some(ModelRef::new("work", "claude-x"));
+        assert_eq!(s.auth_badge(), "api-key");
+        s.model = Some(ModelRef::new("anthropic", "claude-x"));
+        assert_eq!(s.auth_badge(), "env");
+        // A slash inside the model id does not matter: the provider is its own field.
+        s.model = Some(ModelRef::new("work", "vendor/model"));
+        assert_eq!(s.auth_badge(), "api-key");
+        s.model = Some(ModelRef::new("unknown", "claude-x"));
+        assert_eq!(s.auth_badge(), "no-auth");
+    }
+
+    /// Open `/login`, choose API key for the provider chosen by the steps in `go`.
+    fn open_login(s: &mut AppState) {
+        type_str(s, "/login ");
         assert!(s.handle_key(key(KeyCode::Enter)).is_empty());
         assert!(matches!(s.overlay, Overlay::Login(_)));
+    }
 
-        s.handle_key(key(KeyCode::Enter)); // anthropic
+    #[test]
+    fn the_first_login_adds_the_provider_then_makes_its_model_the_active_one() {
+        let mut s = state_with_auth(Vec::new());
+        s.model = None;
+        assert_eq!(s.model_label(), NO_PROVIDER);
+        open_login(&mut s);
+
+        s.handle_key(key(KeyCode::Enter)); // type: Anthropic
+        s.handle_key(key(KeyCode::Enter)); // name: the default, "anthropic"
         s.handle_key(key(KeyCode::Down)); // API Key
         s.handle_key(key(KeyCode::Enter));
         s.handle_paste("sk-live-123\n");
@@ -1718,33 +1810,58 @@ mod tests {
             [Effect::SaveApiKey {
                 req: 1,
                 provider: "anthropic".into(),
+                new_kind: Some("anthropic".into()),
                 key: Secret::new("sk-live-123"),
             }]
         );
-        assert_eq!(s.auth_badge(), "no-auth", "not signed in until the reply");
         assert!(matches!(s.overlay, Overlay::Login(_)));
 
         let entries = vec![auth_entry(
             "anthropic",
             AuthSource::Keyring(CredentialKind::ApiKey),
         )];
-        s.auth_reply(1, AuthReply::Entries(Ok(entries)));
+        let effects = s.auth_reply(1, AuthReply::Entries(Ok(entries)));
+        assert_eq!(
+            effects,
+            [Effect::SetModel(ModelRef::new(
+                "anthropic",
+                "claude-sonnet-5-5"
+            ))]
+        );
         assert!(matches!(s.overlay, Overlay::None));
-        assert_eq!(s.auth_badge(), "api-key");
         let (text, error) = last_notice(&s);
         assert_eq!(text, "Saved API key for anthropic (api-key).");
-        assert!(!error);
-        assert!(!text.contains("sk-live"));
+        assert!(!error && !text.contains("sk-live"));
+    }
+
+    #[test]
+    fn signing_in_again_replaces_the_login_and_keeps_the_active_model() {
+        let mut s = state_with_auth(vec![auth_entry("anthropic", AuthSource::None)]);
+        assert_eq!(s.auth_badge(), "no-auth");
+        open_login(&mut s);
+        s.handle_key(key(KeyCode::Enter)); // [anthropic]
+        s.handle_key(key(KeyCode::Down));
+        s.handle_key(key(KeyCode::Enter)); // API Key
+        s.handle_paste("sk-2");
+        let effects = s.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::SaveApiKey { new_kind: None, .. }]
+        ));
+        let entries = vec![auth_entry(
+            "anthropic",
+            AuthSource::Keyring(CredentialKind::ApiKey),
+        )];
+        assert!(s.auth_reply(1, AuthReply::Entries(Ok(entries))).is_empty());
+        assert_eq!(s.auth_badge(), "api-key");
     }
 
     #[test]
     fn login_errors_keep_the_modal_open_and_stale_replies_are_ignored() {
-        let mut s = state_with_auth(Vec::new());
-        type_str(&mut s, "/login ");
+        let mut s = state_with_auth(vec![auth_entry("anthropic", AuthSource::None)]);
+        open_login(&mut s);
         s.handle_key(key(KeyCode::Enter));
-        s.handle_key(key(KeyCode::Down)); // Custom provider…
-        s.handle_key(key(KeyCode::Enter));
-        type_str(&mut s, "my-gateway");
+        s.handle_key(key(KeyCode::Down));
         s.handle_key(key(KeyCode::Enter)); // API key step
         type_str(&mut s, "k");
         s.handle_key(key(KeyCode::Enter)); // req 1
@@ -1760,7 +1877,10 @@ mod tests {
         s.handle_key(key(KeyCode::Enter)); // req 2
         s.handle_key(key(KeyCode::Esc));
         assert!(matches!(s.overlay, Overlay::None));
-        s.auth_reply(2, AuthReply::Entries(Ok(Vec::new())));
+        assert!(
+            s.auth_reply(2, AuthReply::Entries(Ok(Vec::new())))
+                .is_empty()
+        );
         assert!(matches!(s.overlay, Overlay::None));
         assert!(
             s.entries.iter().all(
@@ -1768,8 +1888,7 @@ mod tests {
             )
         );
 
-        type_str(&mut s, "/login ");
-        s.handle_key(key(KeyCode::Enter));
+        open_login(&mut s);
         s.handle_key(key(KeyCode::Enter));
         s.handle_key(key(KeyCode::Enter)); // BeginOAuth, req 3
         s.auth_reply(
@@ -1983,17 +2102,48 @@ mod tests {
     fn picker_fuzzy_filters_as_you_type_and_enter_switches_the_model() {
         let mut s = picker_state();
         type_str(&mut s, "opus");
-        let hits = picker(&s).matches();
-        assert_eq!(hits.len(), 1);
+        // Matching is fuzzy over what the picker shows, so loose hits are allowed;
+        // the best one comes first.
+        assert!(!picker(&s).matches().is_empty());
         assert_eq!(picker(&s).selected_model().unwrap().id, "claude-opus-5-5");
 
+        let before = s.model.clone();
         let effects = s.handle_key(key(KeyCode::Enter));
-        assert_eq!(effects, [Effect::SetModel("claude-opus-5-5".into())]);
-        assert_eq!(s.model, "claude-opus-5-5");
+        assert_eq!(
+            effects,
+            [Effect::SetModel(ModelRef::new(
+                "anthropic",
+                "claude-opus-5-5"
+            ))]
+        );
         assert!(matches!(s.overlay, Overlay::None));
+        // The backend decides: until it confirms, nothing changes here.
+        assert_eq!(s.model, before);
+        let notices = s.entries.len();
+
+        s.apply(AgentEvent::ModelChanged(ModelRef::new(
+            "anthropic",
+            "claude-opus-5-5",
+        )));
+        assert_eq!(s.model, Some(ModelRef::new("anthropic", "claude-opus-5-5")));
+        assert_eq!(s.entries.len(), notices + 1);
         assert!(matches!(
-            s.entries.last().unwrap().kind,
-            Kind::Notice { error: false, .. }
+            &s.entries.last().unwrap().kind,
+            Kind::Notice { text, error: false } if text == "Model set to anthropic/claude-opus-5-5"
+        ));
+    }
+
+    #[test]
+    fn a_refused_switch_keeps_the_model_and_shows_the_reason() {
+        let mut s = picker_state();
+        let before = s.model.clone();
+        s.apply(AgentEvent::Error(
+            "cannot switch to work/m: not authenticated: not signed in to work".into(),
+        ));
+        assert_eq!(s.model, before);
+        assert!(matches!(
+            &s.entries.last().unwrap().kind,
+            Kind::Notice { text, error: true } if text.contains("not signed in to work")
         ));
     }
 
@@ -2028,7 +2178,10 @@ mod tests {
         assert!(matches!(s.overlay, Overlay::Models(_)));
         s.handle_key(key(KeyCode::Esc));
         assert!(matches!(s.overlay, Overlay::None));
-        assert_eq!(s.model, "claude-sonnet-5-5");
+        assert_eq!(
+            s.model,
+            Some(ModelRef::new("anthropic", "claude-sonnet-5-5"))
+        );
     }
 
     #[test]
@@ -2215,13 +2368,13 @@ mod mcp_notice_tests {
     #[test]
     fn loading_reports_whether_to_ask_again() {
         let mut s = AppState::new(&crate::TuiConfig {
-            model: "m".into(),
+            kinds: Vec::new(),
+            model: Some(ModelRef::new("anthropic", "m")),
             thinking: Default::default(),
             session_id: "s".into(),
             cwd: ".".into(),
             history: Vec::new(),
             auth: Vec::new(),
-            auth_provider: "anthropic".into(),
             skills: Vec::new(),
         });
         assert!(s.mcp_loaded(vec![e("a", McpStatus::Connecting)]));

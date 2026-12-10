@@ -4,6 +4,7 @@ pub(crate) mod auth;
 mod models;
 pub(crate) mod oauth;
 mod request;
+mod signature;
 mod sse;
 mod tool_names;
 mod web;
@@ -65,6 +66,11 @@ pub struct AnthropicProvider {
     auth: tokio::sync::Mutex<AuthState>,
     /// Where keyring logins are persisted and reloaded from; `None` for fixed credentials.
     store: Option<CredentialStore>,
+    /// Name of this instance: its keyring account, `Provider::name` and the
+    /// `provider` of the models it lists.
+    id: String,
+    /// Environment variables checked before the keyring, highest priority first.
+    env_vars: Vec<String>,
     token_url: String,
     base_url: String,
     /// Built on first request so startup never pays for TLS initialization.
@@ -76,6 +82,8 @@ impl AnthropicProvider {
         Self {
             auth: tokio::sync::Mutex::new(state),
             store,
+            id: PROVIDER_ID.to_string(),
+            env_vars: crate::credentials::env_vars(PROVIDER_ID),
             token_url: oauth::TOKEN_URL.to_string(),
             base_url: DEFAULT_BASE_URL.to_string(),
             client: OnceLock::new(),
@@ -101,10 +109,25 @@ impl AnthropicProvider {
     /// they expire; [`reload_credentials`](Self::reload_credentials) picks up a
     /// login made while running.
     pub fn from_store(store: CredentialStore) -> Self {
-        let state = AuthState::from_resolved(auth::resolve_system(Some(&store)));
-        let provider = Self::with_state(state, Some(store));
+        Self::named(PROVIDER_ID, store)
+    }
+
+    /// A named instance: credentials come from the keyring entry `id` and from
+    /// the environment variables derived from it (`<ID>_API_KEY`; the built-in
+    /// `anthropic` keeps `ANTHROPIC_OAUTH_TOKEN` / `ANTHROPIC_API_KEY`).
+    /// Several instances with different ids can hold different accounts.
+    pub fn named(id: impl Into<String>, store: CredentialStore) -> Self {
+        let id = id.into();
+        let vars = crate::credentials::env_vars(&id);
+        let state = AuthState::from_resolved(auth::resolve_system(&id, &vars, Some(&store)));
+        let mut provider = Self::with_state(state, Some(store));
+        provider.id = id;
+        provider.env_vars = vars;
+        // The environment override belongs to the built-in provider only.
         match std::env::var("ANTHROPIC_BASE_URL") {
-            Ok(url) if !url.trim().is_empty() => provider.with_base_url(url.trim()),
+            Ok(url) if provider.id == PROVIDER_ID && !url.trim().is_empty() => {
+                provider.with_base_url(url.trim())
+            }
             _ => provider,
         }
     }
@@ -114,10 +137,35 @@ impl AnthropicProvider {
         Self::from_store(CredentialStore::os())
     }
 
+    /// Read credentials from these environment variables (highest priority
+    /// first) instead of the ones derived from the id, then re-resolve.
+    pub fn with_env_vars(mut self, vars: Vec<String>) -> Self {
+        self.env_vars = vars;
+        let (id, vars) = (self.id.clone(), self.env_vars.clone());
+        let resolved = auth::resolve_system(&id, &vars, self.store.as_ref());
+        self.auth = tokio::sync::Mutex::new(AuthState::from_resolved(resolved));
+        self
+    }
+
+    /// The instance name (keyring account and the `provider` of its models).
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Why requests would fail for lack of credentials (how to sign in), or
+    /// `None` when there are usable ones. Never touches the network.
+    pub async fn auth_problem(&self) -> Option<String> {
+        match &*self.auth.lock().await {
+            AuthState::Missing(reason) => Some(reason.clone()),
+            AuthState::Ready { .. } => None,
+        }
+    }
+
     /// Re-resolve credentials, e.g. after `login` or `logout` while running.
     /// No effect on providers built with [`new`](Self::new).
     pub async fn reload_credentials(&self) {
-        self.reload_using(|store| auth::resolve_system(Some(store)))
+        let (id, vars) = (self.id.clone(), self.env_vars.clone());
+        self.reload_using(move |store| auth::resolve_system(&id, &vars, Some(store)))
             .await;
     }
 
@@ -194,12 +242,13 @@ impl AnthropicProvider {
         };
         // Another mot process may have rotated the pair already; the refresh
         // token we hold would then be spent, so adopt the stored login instead.
+        let id = self.id.clone();
         if let Some(store) = self.store.clone()
             && let Some(Ok(Some(StoredCredential::OAuth {
                 access_token,
                 refresh_token,
                 expires_at,
-            }))) = blocking(move || store.get(PROVIDER_ID)).await
+            }))) = blocking(move || store.get(&id)).await
             && !matches!(&*credentials, Credentials::OAuth(t) if *t == access_token)
             && expires_at.is_some_and(|e| e.saturating_sub(now) > auth::REFRESH_SKEW_SECS)
         {
@@ -229,7 +278,8 @@ impl AnthropicProvider {
                 // The session keeps working from memory if the keyring write
                 // fails; the next start would then need a fresh login.
                 if let Some(store) = self.store.clone() {
-                    blocking(move || store.set(PROVIDER_ID, &stored)).await;
+                    let id = self.id.clone();
+                    blocking(move || store.set(&id, &stored)).await;
                 }
                 Ok(())
             }
@@ -348,25 +398,38 @@ impl AnthropicProvider {
                 None => break,
             }
         }
-        Ok(models)
+        Ok(self.relabel(models))
+    }
+
+    /// Models attributed to this instance, so `<provider>/<model>` ids use its name.
+    fn relabel(&self, mut models: Vec<ModelInfo>) -> Vec<ModelInfo> {
+        for m in &mut models {
+            m.provider = self.id.clone();
+        }
+        models
     }
 
     /// Curated models used when live discovery is unavailable.
     pub fn fallback_models() -> Vec<ModelInfo> {
         models::fallback_models()
     }
+
+    /// [`fallback_models`](Self::fallback_models) attributed to this instance.
+    pub fn builtin_models(&self) -> Vec<ModelInfo> {
+        self.relabel(Self::fallback_models())
+    }
 }
 
 #[async_trait]
 impl Provider for AnthropicProvider {
     fn name(&self) -> &str {
-        models::PROVIDER
+        &self.id
     }
 
     async fn stream(&self, request: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
         let credentials = self.credentials().await?;
         let claude_code = credentials.is_oauth();
-        let body = request::build_body(&request, DEFAULT_MAX_TOKENS, claude_code)
+        let body = request::build_body(&request, DEFAULT_MAX_TOKENS, claude_code, &self.id)
             .map_err(|e| ProviderError::Request(format!("cannot encode request: {e}")))?;
         let rb = self
             .request(&credentials, reqwest::Method::POST, "/v1/messages")?
@@ -374,7 +437,11 @@ impl Provider for AnthropicProvider {
             .header("accept", "text/event-stream")
             .body(body);
         let response = send(rb).await?;
-        Ok(sse::chunk_stream(response.bytes_stream(), claude_code))
+        Ok(sse::chunk_stream(
+            response.bytes_stream(),
+            claude_code,
+            signature::tag(&self.id),
+        ))
     }
 
     /// Live listing, or the built-in list if the endpoint is unreachable,
@@ -383,7 +450,7 @@ impl Provider for AnthropicProvider {
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         match self.fetch_models().await {
             Ok(models) if !models.is_empty() => Ok(models),
-            _ => Ok(Self::fallback_models()),
+            _ => Ok(self.builtin_models()),
         }
     }
 
@@ -1173,6 +1240,97 @@ mod tests {
         );
         // The stored login is untouched so the user can still see what failed.
         assert_eq!(stored_oauth(&store).0, "sk-ant-oat01-old");
+    }
+
+    /// A named instance over `store` that ignores the real environment.
+    fn named_managed(id: &str, store: &CredentialStore, base: &str) -> AnthropicProvider {
+        let state = AuthState::from_resolved(auth::resolve_for(id, &[], &|_| None, Some(store)));
+        let mut p = AnthropicProvider::with_state(state, Some(store.clone()))
+            .with_base_url(base)
+            .with_token_url(format!("{base}/v1/oauth/token"));
+        p.id = id.to_string();
+        p
+    }
+
+    #[tokio::test]
+    async fn auth_problem_names_the_instance_until_it_is_signed_in() {
+        let store = login_store("sk-ant-oat01-x", None, NOW + 3600);
+        let p = named_managed("work", &store, DEAD);
+        let problem = p.auth_problem().await.unwrap();
+        assert!(problem.contains("mot login work"), "{problem}");
+
+        store
+            .set("work", &StoredCredential::ApiKey { key: "k".into() })
+            .unwrap();
+        p.reload_using(|s| auth::resolve_for("work", &[], &|_| None, Some(s)))
+            .await;
+        assert_eq!(p.auth_problem().await, None);
+    }
+
+    #[tokio::test]
+    async fn named_instances_use_and_refresh_only_their_own_keyring_entry() {
+        let store = login_store("sk-ant-oat01-anon", Some("r0"), NOW + 3600);
+        store
+            .set(
+                "work",
+                &StoredCredential::OAuth {
+                    access_token: "sk-ant-oat01-work".into(),
+                    refresh_token: Some("r1".into()),
+                    expires_at: Some(NOW + 30),
+                },
+            )
+            .unwrap();
+        store
+            .set(
+                "personal",
+                &StoredCredential::ApiKey {
+                    key: "sk-ant-api03-personal".into(),
+                },
+            )
+            .unwrap();
+
+        let (base, server) = serve_seq(vec![token_reply()]).await;
+        let work = named_managed("work", &store, &base);
+        assert_eq!(work.name(), "work");
+        assert_eq!(
+            work.credentials_at(NOW).await.unwrap(),
+            Credentials::OAuth("sk-ant-oat01-new".into())
+        );
+        assert_eq!(server.await.unwrap().len(), 1);
+
+        // The refreshed pair went to `work`; the other accounts are untouched.
+        assert_eq!(
+            store.get("work").unwrap(),
+            Some(StoredCredential::OAuth {
+                access_token: "sk-ant-oat01-new".into(),
+                refresh_token: Some("r2".into()),
+                expires_at: Some(NOW + 3600),
+            })
+        );
+        assert_eq!(stored_oauth(&store).0, "sk-ant-oat01-anon");
+        let personal = named_managed("personal", &store, DEAD);
+        assert_eq!(
+            personal.credentials_at(NOW).await.unwrap(),
+            Credentials::ApiKey("sk-ant-api03-personal".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_named_instance_labels_its_models_with_its_name() {
+        let (base, _s) = serve_once("200 OK", "application/json", MODELS_JSON.into()).await;
+        let store = login_store("sk-ant-oat01-x", None, NOW + 3600);
+        store
+            .set("work", &StoredCredential::ApiKey { key: "k".into() })
+            .unwrap();
+        let live = named_managed("work", &store, &base).fetch_models().await;
+        assert!(live.unwrap().iter().all(|m| m.provider == "work"));
+
+        // The built-in list is relabelled too.
+        let fallback = named_managed("work", &store, DEAD)
+            .list_models()
+            .await
+            .unwrap();
+        assert!(!fallback.is_empty() && fallback.iter().all(|m| m.provider == "work"));
     }
 
     #[tokio::test]

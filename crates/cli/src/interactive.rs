@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use mot_core::{
-    AgentConfig, AgentEvent, AgentLoop, CancellationToken, Message, Provider, RuntimeSettings,
-    SessionId, SessionStore, SessionWriter, ThinkingLevel, ToolRegistry,
+    AgentConfig, AgentEvent, AgentLoop, CancellationToken, Message, ModelRef, ProviderResolver,
+    RuntimeSettings, SessionId, SessionStore, SessionWriter, ThinkingLevel, ToolRegistry,
 };
 use mot_skills::Skill;
 use mot_tools_mcp::{McpManager, ServerInfo, ServerStatus};
@@ -17,11 +17,12 @@ use mot_tui::{McpAction, McpEntry, McpStatus, SkillSummary, TuiConfig, UiCommand
 
 use crate::auth_service::AuthService;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::{RwLock, oneshot};
+use tokio::sync::{RwLock, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
 
 pub struct Options {
-    pub model: String,
+    /// `None` when no provider is configured.
+    pub model: Option<ModelRef>,
     pub max_turns: u32,
     pub thinking: ThinkingLevel,
     pub system: Option<String>,
@@ -58,9 +59,6 @@ fn mcp_entry(info: ServerInfo) -> McpEntry {
     }
 }
 
-/// Provider id whose credentials the status-bar badge reflects.
-const ACTIVE_PROVIDER: &str = "anthropic";
-
 /// What is left of the session when the UI closes.
 pub struct Outcome {
     pub session_id: String,
@@ -68,7 +66,13 @@ pub struct Outcome {
     pub saved: usize,
 }
 
-pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> {
+/// `active` follows the conversation's model, for whoever needs to know which
+/// provider is in use (the web tools ask it first).
+pub async fn run(
+    providers: Arc<dyn ProviderResolver>,
+    active: watch::Sender<ModelRef>,
+    opts: Options,
+) -> Result<Outcome> {
     // A new session is seeded with the project instructions but writes them
     // to disk only with its first message, so an unused session leaves no file.
     let (session_id, history, writer, saved) = match &opts.resume {
@@ -104,7 +108,7 @@ pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> 
         cwd: opts.cwd.clone(),
         history: history.clone(),
         auth: auth_entries,
-        auth_provider: ACTIVE_PROVIDER.to_string(),
+        kinds: crate::auth_service::provider_kinds(),
         skills: opts
             .skills
             .iter()
@@ -123,18 +127,19 @@ pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> 
     config.max_turns = opts.max_turns;
     config.system = opts.system;
     config.cwd = opts.cwd;
-    let mut settings = RuntimeSettings::new(opts.model);
+    let mut settings = RuntimeSettings::new(opts.model.unwrap_or_else(|| active.borrow().clone()));
     settings.thinking = opts.thinking;
     let agent = Arc::new(AgentLoop::new(
         session_id,
-        provider.clone(),
+        providers.clone(),
         registry.clone(),
         event_tx.clone(),
         config.clone(),
         settings,
     ));
     let backend = Backend {
-        provider,
+        providers,
+        active,
         auth: opts.auth,
         mcp: opts.mcp.clone(),
         registry,
@@ -164,7 +169,9 @@ pub async fn run(provider: Arc<dyn Provider>, opts: Options) -> Result<Outcome> 
 }
 
 struct Backend {
-    provider: Arc<dyn Provider>,
+    providers: Arc<dyn ProviderResolver>,
+    /// Mirrors the agent's model for the web tools.
+    active: watch::Sender<ModelRef>,
     auth: Option<Arc<AuthService>>,
     mcp: Option<Arc<McpManager>>,
     registry: Arc<RwLock<ToolRegistry>>,
@@ -257,7 +264,7 @@ impl Backend {
                 }
             }
             UiCommand::Cancel => self.cancel.cancel(),
-            UiCommand::SetModel(model) => self.agent.update_settings(|s| s.model = model),
+            UiCommand::SetModel(model) => self.switch_model(model).await,
             UiCommand::SetThinking(level) => self.agent.update_settings(|s| s.thinking = level),
             UiCommand::Clear { reply } => {
                 if let Some(handle) = run.take() {
@@ -278,9 +285,9 @@ impl Backend {
                 let _ = reply.send(self.agent.session_id().to_string());
             }
             UiCommand::ListModels { reply } => {
-                let provider = self.provider.clone();
+                let providers = self.providers.clone();
                 tokio::spawn(async move {
-                    let _ = reply.send(provider.list_models().await.map_err(|e| e.to_string()));
+                    let _ = reply.send(crate::providers::list_models(&providers).await);
                 });
             }
             UiCommand::ListTools { reply } => {
@@ -338,22 +345,28 @@ impl Backend {
             }
             UiCommand::SaveApiKey {
                 provider,
+                new_kind,
                 key,
                 reply,
             } => self.spawn_auth(reply, move |auth| async move {
-                auth.save_api_key(&provider, key.expose()).await
+                auth.save_api_key(&provider, new_kind.as_deref(), key.expose())
+                    .await
             }),
-            UiCommand::BeginOAuth { provider, reply } => self
-                .spawn_auth(reply, move |auth| async move {
-                    auth.begin_oauth(&provider).await
-                }),
+            UiCommand::BeginOAuth {
+                provider,
+                new_kind,
+                reply,
+            } => self.spawn_auth(reply, move |auth| async move {
+                auth.begin_oauth(&provider, new_kind.as_deref()).await
+            }),
             UiCommand::CompleteOAuth {
                 provider,
+                new_kind,
                 start,
                 pasted,
                 reply,
             } => self.spawn_auth(reply, move |auth| async move {
-                auth.complete_oauth(&provider, &start, pasted.expose())
+                auth.complete_oauth(&provider, new_kind.as_deref(), &start, pasted.expose())
                     .await
             }),
             UiCommand::Logout { provider, reply } => self.spawn_auth(
@@ -395,11 +408,23 @@ impl Backend {
         })
     }
 
+    /// Switch to `<provider>/<model>`, but only if that provider can be used now.
+    /// A bad name or a missing login keeps the current model and says why.
+    async fn switch_model(&mut self, model: ModelRef) {
+        match crate::providers::validate_switch(&*self.providers, &model).await {
+            Ok(()) => {
+                self.agent.update_settings(|s| s.model = model.clone());
+                self.active.send_replace(model);
+            }
+            Err(e) => self.error(format!("cannot switch to {model}: {e}")),
+        }
+    }
+
     /// A new agent for session `id`, carrying over the current runtime settings.
     fn new_agent(&self, id: SessionId) -> Arc<AgentLoop> {
         Arc::new(AgentLoop::new(
             id,
-            self.provider.clone(),
+            self.providers.clone(),
             self.registry.clone(),
             self.events.clone(),
             self.config.clone(),
@@ -480,8 +505,11 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::testing::Fixed;
     use async_trait::async_trait;
-    use mot_core::{ChatRequest, ChunkStream, ModelInfo, ProviderError, StopReason, StreamChunk};
+    use mot_core::{
+        ChatRequest, ChunkStream, ModelInfo, Provider, ProviderError, StopReason, StreamChunk,
+    };
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use tokio::sync::oneshot;
@@ -587,6 +615,25 @@ mod tests {
         context: Option<Message>,
         skills: Vec<Skill>,
     ) -> Harness {
+        harness_over(
+            Fixed::only("fake", provider),
+            resume_messages,
+            auth,
+            context,
+            skills,
+        )
+        .0
+    }
+
+    /// Like `harness_full` over any providers; also returns what the web tools
+    /// would see as the active model.
+    fn harness_over(
+        providers: Arc<dyn ProviderResolver>,
+        resume_messages: Option<&[Message]>,
+        auth: Option<Arc<AuthService>>,
+        context: Option<Message>,
+        skills: Vec<Skill>,
+    ) -> (Harness, watch::Receiver<ModelRef>) {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path().join("sessions"));
         let session_id = SessionId::new();
@@ -608,17 +655,20 @@ mod tests {
         let mut config = AgentConfig::new();
         config.max_turns = 5;
         config.cwd = dir.path().to_path_buf();
+        let model = ModelRef::new("fake", "model-a");
+        let (active, active_rx) = watch::channel(model.clone());
         let agent = Arc::new(AgentLoop::new(
             session_id.clone(),
-            provider.clone(),
+            providers.clone(),
             registry.clone(),
             event_tx.clone(),
             config.clone(),
-            RuntimeSettings::new("model-a"),
+            RuntimeSettings::new(model.clone()),
         ));
         let session_id = session_id.to_string();
         let backend = Backend {
-            provider,
+            providers,
+            active,
             auth,
             mcp: None,
             registry,
@@ -634,14 +684,15 @@ mod tests {
             cancel: CancellationToken::new(),
             persisted: 0,
         };
-        Harness {
+        let harness = Harness {
             commands,
             events,
             backend: tokio::spawn(backend.serve(command_rx)),
             store,
             session_id,
             _dir: dir,
-        }
+        };
+        (harness, active_rx)
     }
 
     impl Harness {
@@ -707,7 +758,7 @@ mod tests {
         let mut h = harness(provider.clone(), None);
         h.send(UiCommand::Submit("first".into()));
         h.until_finished().await;
-        h.send(UiCommand::SetModel("model-b".into()));
+        h.send(UiCommand::SetModel(ModelRef::new("fake", "model-b")));
         h.send(UiCommand::Submit("second".into()));
         h.until_finished().await;
         h.finish().await;
@@ -1004,6 +1055,100 @@ mod tests {
         assert_eq!(outcome.saved, 1);
     }
 
+    /// Next event that is not a notification of an unrelated kind.
+    async fn next_model_event(h: &mut Harness) -> AgentEvent {
+        tokio::time::timeout(std::time::Duration::from_secs(5), h.events.recv())
+            .await
+            .expect("an event")
+            .expect("the backend is alive")
+    }
+
+    #[tokio::test]
+    async fn switching_models_announces_it_and_updates_the_active_model() {
+        let (a, b) = (Fake::new(&["from a"]), Fake::new(&["from b"]));
+        let (mut h, active) = harness_over(
+            Arc::new(
+                Fixed::default()
+                    .with("fake", a.clone())
+                    .with("other", b.clone()),
+            ),
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+        h.send(UiCommand::SetModel(ModelRef::new("other", "vendor/m2")));
+        match next_model_event(&mut h).await {
+            AgentEvent::ModelChanged(m) => assert_eq!(m, ModelRef::new("other", "vendor/m2")),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(*active.borrow(), ModelRef::new("other", "vendor/m2"));
+
+        // The next request goes to the other provider with the bare model id.
+        h.send(UiCommand::Submit("hi".into()));
+        let events = h.until_finished().await;
+        assert_eq!(text_of(&events), "from b");
+        assert!(a.seen.lock().unwrap().is_empty());
+        assert_eq!(b.seen.lock().unwrap()[0].0, "vendor/m2");
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_switch_keeps_the_current_model_and_reports_why() {
+        let a = Fake::new(&["still a"]);
+        let (mut h, active) = harness_over(
+            Arc::new(
+                Fixed::default()
+                    .with("fake", a.clone())
+                    .failing("idle", "not signed in to idle: run `mot login idle`"),
+            ),
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+        for (provider, expect) in [
+            ("idle", "mot login idle"),
+            ("ghost", "unknown provider \"ghost\""),
+        ] {
+            h.send(UiCommand::SetModel(ModelRef::new(provider, "m")));
+            match next_model_event(&mut h).await {
+                AgentEvent::Error(m) => assert!(
+                    m.starts_with(&format!("cannot switch to {provider}/m:")) && m.contains(expect),
+                    "{m}"
+                ),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(*active.borrow(), ModelRef::new("fake", "model-a"));
+
+        h.send(UiCommand::Submit("hi".into()));
+        assert_eq!(text_of(&h.until_finished().await), "still a");
+        assert_eq!(a.seen.lock().unwrap()[0].0, "model-a");
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn clearing_keeps_the_switched_model_and_provider() {
+        let (a, b) = (Fake::new(&[]), Fake::new(&["fresh"]));
+        let (mut h, _) = harness_over(
+            Arc::new(Fixed::default().with("fake", a).with("other", b.clone())),
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+        h.send(UiCommand::SetModel(ModelRef::new("other", "m2")));
+        next_model_event(&mut h).await;
+        let (tx, rx) = oneshot::channel();
+        h.send(UiCommand::Clear { reply: tx });
+        rx.await.unwrap();
+        h.send(UiCommand::Submit("again".into()));
+        assert_eq!(text_of(&h.until_finished().await), "fresh");
+        assert_eq!(b.seen.lock().unwrap()[0].0, "m2");
+        h.finish().await;
+    }
+
     #[tokio::test]
     async fn model_and_tool_listings_are_answered_through_reply_channels() {
         let h = harness(Fake::new(&[]), None);
@@ -1011,6 +1156,7 @@ mod tests {
         h.send(UiCommand::ListModels { reply: tx });
         let models = rx.await.unwrap().unwrap();
         assert_eq!(models[0].id, "fake-1");
+        assert_eq!(models[0].provider, "fake");
 
         let (tx, rx) = oneshot::channel();
         h.send(UiCommand::ListTools { reply: tx });
@@ -1023,23 +1169,10 @@ mod tests {
 
     // ---- credential management ----------------------------------------------------
 
-    use mot_providers::{AuthFlow, CredentialStore, MemoryBackend};
     use mot_tui::{AuthEntry, AuthSource, CredentialKind, Secret};
 
-    struct NoReload;
-
-    #[async_trait]
-    impl crate::auth_service::Reload for NoReload {
-        async fn reload(&self) {}
-    }
-
     fn auth_service() -> Arc<AuthService> {
-        let store = CredentialStore::with_backend(Arc::new(MemoryBackend::default()));
-        Arc::new(
-            AuthService::new(Arc::new(AuthFlow::new(store)), Arc::new(NoReload))
-                .with_env(|_| None)
-                .with_browser(|_| true),
-        )
+        crate::auth_service::for_test(&["anthropic"], None, &[]).0
     }
 
     fn anthropic(entries: &[AuthEntry]) -> AuthSource {
@@ -1062,6 +1195,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         h.send(UiCommand::SaveApiKey {
             provider: "anthropic".into(),
+            new_kind: None,
             key: Secret::new("sk-ant-api03-k"),
             reply: tx,
         });
@@ -1086,6 +1220,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         h.send(UiCommand::BeginOAuth {
             provider: "anthropic".into(),
+            new_kind: None,
             reply: tx,
         });
         let start = rx.await.unwrap().unwrap();
@@ -1094,6 +1229,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         h.send(UiCommand::CompleteOAuth {
             provider: "anthropic".into(),
+            new_kind: None,
             start,
             pasted: Secret::new("code#not-the-state"),
             reply: tx,
@@ -1109,6 +1245,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         h.send(UiCommand::SaveApiKey {
             provider: "anthropic".into(),
+            new_kind: None,
             key: Secret::new("k"),
             reply: tx,
         });

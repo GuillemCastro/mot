@@ -10,8 +10,8 @@ use std::time::Duration;
 use crate::anthropic::auth::{self, AuthError};
 use crate::anthropic::oauth::{self, OAuthError};
 use crate::credentials::{
-    AuthStatus, CredentialStore, ProviderAuth, StoreError, StoredCredential, normalize_provider,
-    resolve_secret,
+    AuthStatus, CredentialStore, ProviderAuth, StoreError, StoredCredential, env_vars,
+    normalize_provider, resolve_secret_with,
 };
 
 /// Providers shown in `auth status` even when nothing is configured.
@@ -44,6 +44,14 @@ impl std::fmt::Debug for OAuthStart {
             .field("state", &self.state)
             .finish()
     }
+}
+
+/// A provider the user configured: where its credentials may come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredProvider {
+    pub id: String,
+    /// Environment variables checked before the keyring, highest priority first.
+    pub env_vars: Vec<String>,
 }
 
 pub struct AuthFlow {
@@ -110,6 +118,7 @@ impl AuthFlow {
     /// checks `state`, exchanges the code and stores the tokens.
     pub async fn complete_anthropic_oauth(
         &self,
+        provider_id: &str,
         verifier: &str,
         expected_state: &str,
         pasted_code_and_state: &str,
@@ -122,7 +131,8 @@ impl AuthFlow {
         let tokens = oauth::exchange_code(client, &self.token_url, &code, &state, verifier).await?;
         let credential = tokens.into_stored(auth::now_secs(), None);
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.set(crate::anthropic::PROVIDER_ID, &credential))
+        let provider_id = normalize_provider(provider_id).map_err(AuthFlowError::Store)?;
+        tokio::task::spawn_blocking(move || store.set(&provider_id, &credential))
             .await
             .map_err(|e| StoreError::Backend(format!("keyring task failed: {e}")))??;
         Ok(())
@@ -154,20 +164,38 @@ impl AuthFlow {
     }
 
     pub fn auth_status_with(&self, env: &dyn Fn(&str) -> Option<String>) -> Vec<ProviderAuth> {
+        self.auth_status_for(env, &[])
+    }
+
+    /// Like [`auth_status_with`](Self::auth_status_with), also listing the
+    /// `configured` providers (signed in or not) and honouring their
+    /// environment variables.
+    pub fn auth_status_for(
+        &self,
+        env: &dyn Fn(&str) -> Option<String>,
+        configured: &[ConfiguredProvider],
+    ) -> Vec<ProviderAuth> {
         let mut ids: Vec<String> = KNOWN_PROVIDERS.iter().map(|s| s.to_string()).collect();
+        ids.extend(configured.iter().map(|c| c.id.clone()));
         ids.extend(self.store.providers());
         ids.sort();
         ids.dedup();
         ids.into_iter()
             .map(|provider| {
+                let vars = configured
+                    .iter()
+                    .find(|c| c.id == provider)
+                    .map_or_else(|| env_vars(&provider), |c| c.env_vars.clone());
                 let (status, expires_at, note) = if provider == crate::anthropic::PROVIDER_ID {
-                    match auth::resolve(env, Some(&self.store)) {
+                    match auth::resolve_for(&provider, &vars, env, Some(&self.store)) {
                         Ok(r) => (r.status, r.oauth.and_then(|m| m.expires_at), None),
-                        Err(AuthError::NotFound) => (AuthStatus::Unauthenticated, None, None),
+                        Err(AuthError::NotFound { .. }) => {
+                            (AuthStatus::Unauthenticated, None, None)
+                        }
                         Err(e) => (AuthStatus::Unauthenticated, None, Some(e.to_string())),
                     }
                 } else {
-                    match resolve_secret(&provider, env, &self.store) {
+                    match resolve_secret_with(&provider, &vars, env, &self.store) {
                         Ok(Some(r)) => (r.status, r.expires_at, None),
                         Ok(None) => (AuthStatus::Unauthenticated, None, None),
                         Err(e) => (AuthStatus::Unauthenticated, None, Some(e.to_string())),
@@ -276,6 +304,7 @@ mod tests {
 
         let before = auth::now_secs();
         flow.complete_anthropic_oauth(
+            "anthropic",
             &start.verifier,
             &start.state,
             &format!(" thecode#{} \n", start.state),
@@ -322,7 +351,12 @@ mod tests {
         let start = flow.begin_anthropic_oauth().unwrap();
 
         let err = flow
-            .complete_anthropic_oauth(&start.verifier, &start.state, "code#someone-elses-state")
+            .complete_anthropic_oauth(
+                "anthropic",
+                &start.verifier,
+                &start.state,
+                "code#someone-elses-state",
+            )
             .await
             .unwrap_err();
         assert!(
@@ -331,7 +365,7 @@ mod tests {
         );
 
         let err = flow
-            .complete_anthropic_oauth(&start.verifier, &start.state, "just-a-code")
+            .complete_anthropic_oauth("anthropic", &start.verifier, &start.state, "just-a-code")
             .await
             .unwrap_err();
         assert!(
@@ -352,6 +386,7 @@ mod tests {
         let start = flow.begin_anthropic_oauth().unwrap();
         let err = flow
             .complete_anthropic_oauth(
+                "anthropic",
                 &start.verifier,
                 &start.state,
                 &format!("bad#{}", start.state),

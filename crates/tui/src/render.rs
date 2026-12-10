@@ -17,11 +17,12 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::commands::COMMANDS;
-use crate::login::{self, CUSTOM_ROW, LoginModal, LoginStep, LogoutModal, PROVIDERS};
+use crate::login::{self, LoginModal, LoginStep, LogoutModal};
 use crate::markdown::{dim, hard_wrap, wrap};
 use crate::mcp::{McpModal, McpStep};
 use crate::state::{AppState, ModelPicker, Overlay};
 use crate::transcript::{Plan, ViewCache, plan, spinner, truncate};
+use crate::{AuthEntry, AuthSource, CredentialKind};
 
 const MAX_COMPOSER_ROWS: usize = 8;
 /// Tallest overlay box; longer content scrolls inside it.
@@ -222,7 +223,11 @@ fn draw_status(f: &mut Frame, state: &AppState, area: Rect) {
         Span::styled(" ", bar),
         Span::styled(
             state.model_label(),
-            bar.fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            if state.model.is_some() {
+                bar.fg(Color::Cyan).add_modifier(Modifier::BOLD)
+            } else {
+                bar.fg(Color::Red).add_modifier(Modifier::BOLD)
+            },
         ),
         sep.clone(),
         Span::styled(location, bar),
@@ -236,7 +241,9 @@ fn draw_status(f: &mut Frame, state: &AppState, area: Rect) {
     let usage = format!("{} ", usage_label(&state.usage));
     let badge = state.auth_badge();
     let existing: usize = left.iter().map(|s| s.content.width()).sum();
-    if badge_fits(existing, badge.width(), usage.width(), area.width as usize) {
+    if state.model.is_some()
+        && badge_fits(existing, badge.width(), usage.width(), area.width as usize)
+    {
         let style = if badge == "no-auth" {
             bar.fg(Color::Red)
         } else {
@@ -615,9 +622,10 @@ fn draw_model_picker(
     let selected = picker.selected.min(matches.len() - 1);
     let first = selected.saturating_sub(rows.saturating_sub(1));
     let hl = Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    let label = |m: &mot_core::ModelInfo| m.model_ref().to_string();
     let id_w = models
         .iter()
-        .map(|m| m.id.width())
+        .map(|m| label(m).width())
         .max()
         .unwrap_or(10)
         .min(32);
@@ -634,17 +642,16 @@ fn draw_model_picker(
         .take(rows)
         .map(|(i, (idx, m))| {
             let model = &models[*idx];
-            let id_len = model.id.chars().count();
-            let mark = if model.id == picker.current {
+            let id = label(model);
+            let id_len = id.chars().count();
+            let mark = if Some(model.model_ref()) == picker.current {
                 "✓ "
             } else {
                 "  "
             };
             let mut spans = vec![Span::styled(mark, Style::new().fg(Color::Green))];
-            spans.extend(highlight(&model.id, &m.indices, 0, Style::default(), hl));
-            spans.push(Span::raw(
-                " ".repeat((id_w + 2).saturating_sub(model.id.width())),
-            ));
+            spans.extend(highlight(&id, &m.indices, 0, Style::default(), hl));
+            spans.push(Span::raw(" ".repeat((id_w + 2).saturating_sub(id.width()))));
             spans.extend(highlight(
                 &model.display_name,
                 &m.indices,
@@ -735,39 +742,112 @@ struct ModalBody {
     hint: &'static str,
 }
 
+/// How a provider row says whether it is signed in.
+fn login_state(e: &AuthEntry) -> &'static str {
+    match e.source {
+        AuthSource::Keyring(CredentialKind::OAuth) => "Signed in with OAuth",
+        AuthSource::Keyring(CredentialKind::ApiKey) => "Signed in with an API key",
+        AuthSource::Env => "Using an environment variable",
+        AuthSource::None => "Not signed in",
+    }
+}
+
 fn login_body(m: &LoginModal, width: usize) -> ModalBody {
-    let label = PROVIDERS
-        .iter()
-        .find(|(id, _)| *id == m.provider)
-        .map_or(m.provider.as_str(), |(_, l)| *l);
+    let kind_label = m.kind.as_ref().map_or("", |k| k.label.as_str());
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut cursor = None;
     let hint = match &m.step {
         LoginStep::Provider { selected } => {
-            lines.push(Line::from(Span::styled("Choose a provider", dim())));
+            lines.push(Line::from(Span::styled("Sign in to", dim())));
             lines.push(Line::default());
-            for (i, (_, name)) in PROVIDERS.iter().enumerate() {
-                lines.push(list_row(name, *selected == i));
+            let name_width = m
+                .providers
+                .iter()
+                .map(|e| e.provider.len())
+                .max()
+                .unwrap_or(0)
+                + 2;
+            let kind_width = m
+                .providers
+                .iter()
+                .map(|e| m.kind_label(&e.kind).width())
+                .max()
+                .unwrap_or(0);
+            for (i, e) in m.providers.iter().enumerate() {
+                let name = format!("{:<name_width$}", format!("[{}]", e.provider));
+                let kind = format!("{:<kind_width$}", m.kind_label(&e.kind));
+                lines.push(list_row(
+                    &format!("{name}  {kind}  {}", login_state(e)),
+                    *selected == i,
+                ));
             }
-            lines.push(list_row("Custom provider…", *selected == CUSTOM_ROW));
+            if m.rows() > m.providers.len() {
+                lines.push(list_row(
+                    "Add another provider...",
+                    *selected == m.add_row(),
+                ));
+            }
+            if m.providers.iter().any(|e| e.source != AuthSource::None) {
+                lines.push(Line::default());
+                lines.push(Line::from(Span::styled(
+                    "Pick a signed-in provider to sign in again.",
+                    dim(),
+                )));
+            }
             " ↑↓ move · Enter select · Esc cancel "
         }
-        LoginStep::Custom { input } => {
+        LoginStep::Kind { selected } => {
+            if m.providers.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "No providers are configured yet. Let's add one.",
+                    dim(),
+                )));
+                lines.push(Line::default());
+            }
+            lines.push(Line::from(Span::styled("Provider type", dim())));
+            lines.push(Line::default());
+            for (i, k) in m.kinds.iter().enumerate() {
+                lines.push(list_row(&k.label, *selected == i));
+            }
+            " ↑↓ move · Enter select · Esc back "
+        }
+        LoginStep::Name { input } => {
+            if m.providers.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "No providers are configured yet. Let's add one.",
+                    dim(),
+                )));
+                lines.push(Line::default());
+            }
+            let default = m.kind.as_ref().map_or("", |k| k.id.as_str());
             lines.push(Line::from(Span::styled(
-                "Provider id (letters, digits, '.', '_', '-')",
+                format!("Name for this {kind_label} provider"),
                 dim(),
             )));
             lines.push(Line::default());
             let (row, col) = input_row(input, width);
             cursor = Some((col, lines.len()));
-            lines.push(row);
-            " Enter continue · Esc back "
+            if input.is_empty() {
+                // The default, as a placeholder after the prompt.
+                let mut spans = row.spans;
+                spans.push(Span::styled(default.to_string(), dim()));
+                lines.push(Line::from(spans));
+            } else {
+                lines.push(row);
+            }
+            " Enter continue · Ctrl+U clear · Esc back "
         }
         LoginStep::Method { selected } => {
             lines.push(Line::from(Span::styled(
-                format!("Sign in to {label} with"),
+                format!("Signing in to [{}] ({kind_label})", m.provider),
                 dim(),
             )));
+            if let Some(e) = m.existing().filter(|e| e.source != AuthSource::None) {
+                lines.push(Line::from(Span::styled(
+                    format!("{}. This replaces it.", login_state(e)),
+                    dim(),
+                )));
+            }
             lines.push(Line::default());
             lines.push(list_row("Claude Pro/Max OAuth (Browser)", *selected == 0));
             lines.push(list_row("API Key", *selected == 1));
@@ -775,7 +855,7 @@ fn login_body(m: &LoginModal, width: usize) -> ModalBody {
         }
         LoginStep::ApiKey { key } => {
             lines.push(Line::from(Span::styled(
-                format!("API key for {label}"),
+                format!("API key for [{}] ({kind_label})", m.provider),
                 dim(),
             )));
             lines.push(Line::default());
@@ -784,7 +864,7 @@ fn login_body(m: &LoginModal, width: usize) -> ModalBody {
             lines.push(row);
             lines.push(Line::default());
             lines.push(Line::from(Span::styled(
-                "Type or paste the key; it is never shown.",
+                "Type or paste the key. It is never shown.",
                 dim(),
             )));
             " Enter save · Ctrl+U clear · Esc back "
@@ -1046,15 +1126,16 @@ mod tests {
 
     fn state() -> AppState {
         AppState::new(&TuiConfig {
-            model: "claude-sonnet-5-5".into(),
+            kinds: Vec::new(),
+            model: Some(mot_core::ModelRef::new("anthropic", "claude-sonnet-5-5")),
             session_id: "sess-1".into(),
             cwd: PathBuf::from("/work/mot"),
             history: Vec::new(),
             auth: vec![AuthEntry {
                 provider: "anthropic".into(),
+                kind: "anthropic".into(),
                 source: AuthSource::Keyring(CredentialKind::OAuth),
             }],
-            auth_provider: "anthropic".into(),
             thinking: Default::default(),
             skills: Vec::new(),
         })
@@ -1151,7 +1232,7 @@ mod tests {
         };
         let out = screen(&mut s, 90, 10);
         let bar = out.last().unwrap();
-        assert!(bar.contains("claude-sonnet-5-5"), "{bar}");
+        assert!(bar.contains("anthropic/claude-sonnet-5-5"), "{bar}");
         assert!(bar.contains("mot (main)"), "{bar}");
         assert!(bar.contains("session sess-1"), "{bar}");
         assert!(bar.trim_end().ends_with("12.3k in / 678 out"), "{bar}");
@@ -1218,13 +1299,16 @@ mod tests {
         assert!(out.iter().any(|l| l.contains("Select model")));
         let active = out
             .iter()
-            .find(|l| l.contains("✓ claude-sonnet-5-5"))
+            .find(|l| l.contains("✓ anthropic/claude-sonnet-5-5"))
             .expect("active marked");
         assert!(
             active.contains("Claude Sonnet 5.5") && active.contains("200.0k"),
             "{active}"
         );
-        assert!(out.iter().any(|l| l.contains("  claude-haiku-5-5")));
+        assert!(
+            out.iter()
+                .any(|l| l.contains("  anthropic/claude-haiku-5-5"))
+        );
     }
 
     #[test]
@@ -1244,7 +1328,8 @@ mod tests {
     #[test]
     fn project_context_keeps_the_header_and_adds_a_line_to_the_welcome() {
         let mut s = AppState::new(&TuiConfig {
-            model: "claude-sonnet-5-5".into(),
+            kinds: Vec::new(),
+            model: Some(mot_core::ModelRef::new("anthropic", "claude-sonnet-5-5")),
             session_id: "sess-1".into(),
             cwd: PathBuf::from("/work/mot"),
             history: vec![mot_core::Message::project_context("rules")],
@@ -1252,7 +1337,6 @@ mod tests {
                 "anthropic",
                 AuthSource::Keyring(CredentialKind::OAuth),
             )],
-            auth_provider: "anthropic".into(),
             thinking: Default::default(),
             skills: Vec::new(),
         });
@@ -1272,12 +1356,25 @@ mod tests {
 
     fn state_with_auth(auth: Vec<AuthEntry>) -> AppState {
         AppState::new(&TuiConfig {
-            model: "claude-sonnet-5-5".into(),
+            kinds: vec![
+                crate::ProviderKind {
+                    id: "anthropic".into(),
+                    label: "Anthropic".into(),
+                    oauth: true,
+                    default_model: "claude-sonnet-5-5".into(),
+                },
+                crate::ProviderKind {
+                    id: "keyed".into(),
+                    label: "Keyed".into(),
+                    oauth: false,
+                    default_model: "k-1".into(),
+                },
+            ],
+            model: Some(mot_core::ModelRef::new("anthropic", "claude-sonnet-5-5")),
             session_id: "sess-1".into(),
             cwd: PathBuf::from("/work/mot"),
             history: Vec::new(),
             auth,
-            auth_provider: "anthropic".into(),
             thinking: Default::default(),
             skills: Vec::new(),
         })
@@ -1286,6 +1383,7 @@ mod tests {
     fn auth_entry(provider: &str, source: AuthSource) -> AuthEntry {
         AuthEntry {
             provider: provider.into(),
+            kind: "anthropic".into(),
             source,
         }
     }
@@ -1332,10 +1430,10 @@ mod tests {
         assert!(
             wide.last()
                 .unwrap()
-                .contains("claude-sonnet-5-5 (off) oauth")
+                .contains("anthropic/claude-sonnet-5-5 (off) oauth")
         );
 
-        let narrow = screen(&mut s, 52, 10);
+        let narrow = screen(&mut s, 62, 10);
         let bar = narrow.last().unwrap();
         assert!(bar.contains("claude-sonnet-5-5"), "{bar}");
         assert!(!bar.contains("oauth"), "{bar}");
@@ -1343,17 +1441,37 @@ mod tests {
     }
 
     #[test]
-    fn login_modal_draws_its_title_and_never_the_key() {
-        let mut s = state_with_auth(Vec::new());
+    fn login_modal_lists_providers_with_kind_and_state_and_never_shows_the_key() {
+        let mut s = state_with_auth(vec![
+            auth_entry("anthropic", AuthSource::Keyring(CredentialKind::OAuth)),
+            auth_entry("work", AuthSource::None),
+        ]);
         s.composer.insert_str("/login ");
         press(&mut s, crossterm::event::KeyCode::Enter);
         let list = screen(&mut s, 90, 30);
         assert!(list.iter().any(|l| l.contains("Login")), "{list:?}");
-        assert!(list.iter().any(|l| l.contains("Anthropic")));
-        assert!(list.iter().any(|l| l.contains("Custom provider…")));
+        assert!(
+            list.iter().any(|l| l.contains("[anthropic]")
+                && l.contains("Anthropic")
+                && l.contains("Signed in with OAuth")),
+            "{list:?}"
+        );
+        assert!(
+            list.iter()
+                .any(|l| l.contains("[work]") && l.contains("Not signed in")),
+            "{list:?}"
+        );
+        assert!(list.iter().any(|l| l.contains("Add another provider...")));
 
-        press(&mut s, crossterm::event::KeyCode::Down); // Custom provider…
+        press(&mut s, crossterm::event::KeyCode::Up); // Add another provider...
         press(&mut s, crossterm::event::KeyCode::Enter);
+        press(&mut s, crossterm::event::KeyCode::Down); // Keyed
+        press(&mut s, crossterm::event::KeyCode::Enter);
+        let name = screen(&mut s, 90, 30);
+        assert!(
+            name.iter().any(|l| l.contains("> keyed")),
+            "the default name is shown: {name:?}"
+        );
         for c in "my-gateway".chars() {
             press(&mut s, crossterm::event::KeyCode::Char(c));
         }
@@ -1362,10 +1480,45 @@ mod tests {
             press(&mut s, crossterm::event::KeyCode::Char(c));
         }
         let out = screen(&mut s, 90, 30);
-        assert!(out.iter().any(|l| l.contains("Login")), "{out:?}");
+        assert!(
+            out.iter().any(|l| l.contains("[my-gateway] (Keyed)")),
+            "{out:?}"
+        );
         assert!(out.iter().any(|l| l.contains("> ••••••••••")), "{out:?}");
         let all = out.join("\n");
         assert!(!all.contains("hunter2") && !all.contains("sk-h"), "{all}");
+    }
+
+    #[test]
+    fn signing_in_again_says_what_will_be_replaced() {
+        let mut s = state_with_auth(vec![auth_entry(
+            "work",
+            AuthSource::Keyring(CredentialKind::ApiKey),
+        )]);
+        s.composer.insert_str("/login ");
+        press(&mut s, crossterm::event::KeyCode::Enter);
+        press(&mut s, crossterm::event::KeyCode::Enter);
+        let out = screen(&mut s, 90, 30);
+        assert!(
+            out.iter()
+                .any(|l| l.contains("Signed in with an API key. This replaces it.")),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn with_no_provider_login_opens_on_the_kind_step_with_a_welcome() {
+        let mut s = state_with_auth(Vec::new());
+        s.composer.insert_str("/login ");
+        press(&mut s, crossterm::event::KeyCode::Enter);
+        let out = screen(&mut s, 90, 30);
+        assert!(
+            out.iter()
+                .any(|l| l.contains("No providers are configured yet")),
+            "{out:?}"
+        );
+        assert!(out.iter().any(|l| l.contains("Provider type")), "{out:?}");
+        assert!(out.iter().any(|l| l.contains("Anthropic")), "{out:?}");
     }
 
     #[test]
@@ -1408,10 +1561,10 @@ mod tests {
 
     #[test]
     fn oauth_code_step_wraps_the_url_and_truncates_the_pasted_code_to_its_tail() {
-        let mut s = state_with_auth(Vec::new());
+        let mut s = state_with_auth(vec![auth_entry("anthropic", AuthSource::None)]);
         s.composer.insert_str("/login ");
         press(&mut s, crossterm::event::KeyCode::Enter);
-        press(&mut s, crossterm::event::KeyCode::Enter); // anthropic
+        press(&mut s, crossterm::event::KeyCode::Enter); // [anthropic]
         press(&mut s, crossterm::event::KeyCode::Enter); // OAuth
         let starting = screen(&mut s, 60, 30);
         assert!(starting.iter().any(|l| l.contains("Starting…")));
@@ -1451,15 +1604,19 @@ mod tests {
 
     #[test]
     fn login_errors_render_inline() {
-        let mut s = state_with_auth(Vec::new());
+        let mut s = state_with_auth(vec![auth_entry("work", AuthSource::None)]);
         s.composer.insert_str("/login ");
         press(&mut s, crossterm::event::KeyCode::Enter);
-        press(&mut s, crossterm::event::KeyCode::Up); // Custom provider…
+        press(&mut s, crossterm::event::KeyCode::Up); // Add another provider...
         press(&mut s, crossterm::event::KeyCode::Enter);
-        press(&mut s, crossterm::event::KeyCode::Enter); // empty id
+        press(&mut s, crossterm::event::KeyCode::Enter); // Anthropic
+        for c in "work".chars() {
+            press(&mut s, crossterm::event::KeyCode::Char(c));
+        }
+        press(&mut s, crossterm::event::KeyCode::Enter); // taken
         let out = screen(&mut s, 90, 30);
         assert!(
-            out.iter().any(|l| l.contains("Enter a provider id.")),
+            out.iter().any(|l| l.contains("is already set up")),
             "{out:?}"
         );
     }
@@ -1664,5 +1821,23 @@ mod tests {
         assert_eq!(fg_of(&mut signed_in), Color::DarkGray);
         let mut anon = state_with_auth(Vec::new());
         assert_eq!(fg_of(&mut anon), Color::Red);
+    }
+
+    #[test]
+    fn without_a_provider_the_status_bar_says_in_red_to_log_in() {
+        let mut s = state();
+        s.model = None;
+        let mut off = Offscreen::default();
+        let mut cache = ViewCache::default();
+        let frame = off.render(&mut s, &mut cache, 100, 10, Instant::now(), false);
+        let buf = frame.buffer;
+        let row = rows(buf).pop().unwrap();
+        assert!(
+            row.contains("No provider. Run /login to add one │"),
+            "{row}"
+        );
+        assert!(!row.contains("no-auth"), "{row}");
+        let x = row[..row.find("No provider").unwrap()].chars().count() as u16;
+        assert_eq!(buf[(x, buf.area.height - 1)].fg, Color::Red);
     }
 }

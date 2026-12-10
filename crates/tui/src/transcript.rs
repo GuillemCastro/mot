@@ -581,15 +581,16 @@ mod tests {
 
     fn state() -> AppState {
         AppState::new(&TuiConfig {
-            model: "m".into(),
+            kinds: Vec::new(),
+            model: Some(mot_core::ModelRef::new("anthropic", "m")),
             session_id: "s".into(),
             cwd: PathBuf::from("/work/mot"),
             history: Vec::new(),
             auth: vec![AuthEntry {
                 provider: "anthropic".into(),
+                kind: "anthropic".into(),
                 source: AuthSource::Keyring(CredentialKind::OAuth),
             }],
-            auth_provider: "anthropic".into(),
             thinking: Default::default(),
             skills: Vec::new(),
         })
@@ -867,7 +868,7 @@ mod tests {
         );
         assert!(
             rows.iter()
-                .any(|r| r.contains('█') && r.trim_end().ends_with("  m (off)"))
+                .any(|r| r.contains('█') && r.trim_end().ends_with("  anthropic/m (off)"))
         );
         assert!(rows.last().unwrap().contains("/ opens commands"));
         assert!(p.scrollback.is_empty());

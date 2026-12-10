@@ -2,13 +2,17 @@
 //! `mot_providers::AuthFlow`, the same flow the TUI's `/login` modal drives.
 
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use mot_providers::credentials::env_secret;
-use mot_providers::{AuthFlow, AuthStatus, ProviderAuth};
+use mot_core::ProviderResolver;
+use mot_providers::credentials::env_secret_in;
+use mot_providers::{AuthFlow, AuthStatus, CredentialKind, ProviderAuth};
 
-const DEFAULT_PROVIDER: &str = "anthropic";
+use crate::config::Kind;
+use crate::provider_setup;
+use crate::providers::{NO_PROVIDERS, ProviderRegistry};
 
 /// The user-facing side of a login: prompts and the browser.
 pub trait Prompter {
@@ -54,27 +58,210 @@ enum Method {
     ApiKey,
 }
 
-fn choose_method(p: &mut dyn Prompter) -> Result<Method> {
-    let answer = p.line(
-        "Sign in with:\n  1) Claude Pro/Max account (browser OAuth)\n  2) API key\nChoose [1]: ",
-    )?;
-    match answer.to_ascii_lowercase().as_str() {
-        "" | "1" | "oauth" | "browser" => Ok(Method::OAuth),
-        "2" | "key" | "api" | "api key" | "api_key" => Ok(Method::ApiKey),
-        other => bail!("unknown choice {other:?}; enter 1 or 2"),
+/// Print a numbered menu and read the choice (1-based, Enter takes the first
+/// entry). Returns the zero-based index.
+fn pick(p: &mut dyn Prompter, title: &str, options: &[String]) -> Result<usize> {
+    let mut menu = format!("{title}\n");
+    for (i, o) in options.iter().enumerate() {
+        menu.push_str(&format!("  {}) {o}\n", i + 1));
+    }
+    menu.push_str("Choose [1]: ");
+    let answer = p.line(&menu)?;
+    if answer.is_empty() {
+        return Ok(0);
+    }
+    match answer.parse::<usize>() {
+        Ok(n) if (1..=options.len()).contains(&n) => Ok(n - 1),
+        _ => bail!(
+            "unknown choice {answer:?}. Enter a number from 1 to {}",
+            options.len()
+        ),
     }
 }
 
-/// `mot login [provider]`.
+fn choose_method(p: &mut dyn Prompter) -> Result<Method> {
+    let options = [
+        "Claude Pro/Max account (browser OAuth)".to_string(),
+        "API key".to_string(),
+    ];
+    Ok(match pick(p, "Sign in with:", &options)? {
+        0 => Method::OAuth,
+        _ => Method::ApiKey,
+    })
+}
+
+/// A configured provider's name, or an error listing the configured ones.
+fn configured_name(providers: &ProviderRegistry, given: &str) -> Result<String> {
+    let name = AuthFlow::normalize_provider_id(given)?;
+    if providers.kind(&name).is_none() {
+        let names = providers.names();
+        if names.is_empty() {
+            bail!("unknown provider {name:?}: {NO_PROVIDERS}");
+        }
+        bail!(
+            "unknown provider {name:?}. Configured providers: {}. Run `mot login` to add one",
+            names.join(", ")
+        );
+    }
+    Ok(name)
+}
+
+/// What a login needs to know about its provider.
+struct Target {
+    name: String,
+    kind: Kind,
+    env_vars: Vec<String>,
+    /// Still to be written to `config.toml`, once the login succeeded.
+    new_in: Option<PathBuf>,
+}
+
+impl Target {
+    fn configured(providers: &ProviderRegistry, name: String) -> Option<Self> {
+        Some(Self {
+            kind: providers.kind(&name)?,
+            env_vars: providers.env_vars(&name),
+            name,
+            new_in: None,
+        })
+    }
+}
+
+const ADD_PROVIDER: &str = "Add another provider...";
+
+/// Provider kinds the picker can add. OpenAI and OpenAI-compatible join once
+/// the OpenAI provider exists.
+const KINDS: [Kind; 1] = [Kind::Anthropic];
+
+/// One picker row: the name, its kind and whether it is signed in.
+fn provider_rows(flow: &AuthFlow, providers: &ProviderRegistry, env: Env<'_>) -> Vec<String> {
+    let status = flow.auth_status_for(env, &providers.configured());
+    let names = providers.names();
+    let width = names.iter().map(|n| n.len()).max().unwrap_or(0) + 2;
+    names
+        .iter()
+        .map(|name| {
+            let kind = providers.kind(name).map_or("", Kind::label);
+            let state = match status
+                .iter()
+                .find(|r| &r.provider == name)
+                .map(|r| &r.status)
+            {
+                Some(AuthStatus::Keyring(CredentialKind::OAuth)) => {
+                    "Signed in with OAuth. Pick to sign in again.".to_string()
+                }
+                Some(AuthStatus::Keyring(CredentialKind::ApiKey)) => {
+                    "Signed in with an API key. Pick to sign in again.".to_string()
+                }
+                Some(AuthStatus::Env { var }) => format!("Using {var} from the environment."),
+                _ => "Not signed in.".to_string(),
+            };
+            format!("{:<width$}  {kind:<10}  {state}", format!("[{name}]"))
+        })
+        .collect()
+}
+
+/// The "Add another provider" steps: its kind, then a name that is free. The
+/// `[providers.<name>]` table is written after the login succeeds.
+fn add_provider(
+    providers: &ProviderRegistry,
+    config_path: Option<&Path>,
+    p: &mut dyn Prompter,
+    out: &mut dyn Write,
+) -> Result<Target> {
+    let path = config_path.context("cannot locate config.toml (set HOME or XDG_CONFIG_HOME)")?;
+    let labels: Vec<String> = KINDS.iter().map(|k| k.label().to_string()).collect();
+    let kind = KINDS[pick(p, "Provider type:", &labels)?];
+    let default = kind.label().to_ascii_lowercase();
+    let taken = providers.names();
+    let name = loop {
+        let answer = p.line(&format!("Name for this provider [{default}]: "))?;
+        let name = if answer.is_empty() { &default } else { &answer };
+        if provider_setup::valid_name(name).is_none() {
+            writeln!(
+                out,
+                "Invalid name {name:?}: use lowercase letters, digits, '.', '_' or '-'."
+            )?;
+        } else if taken.contains(name) {
+            writeln!(
+                out,
+                "{name:?} is already set up. Pick another name, or choose it from the list to sign in again."
+            )?;
+        } else {
+            break name.clone();
+        }
+    };
+    Ok(Target {
+        env_vars: mot_providers::credentials::env_vars(&name),
+        name,
+        kind,
+        new_in: Some(path.to_path_buf()),
+    })
+}
+
+/// `mot login [provider]`: sign in to a configured provider, storing the
+/// credential under its name. Without a name, an interactive picker (needs
+/// `tty`) that can also add a provider to `config.toml`.
+#[allow(clippy::too_many_arguments)]
 pub async fn login(
     flow: &AuthFlow,
+    providers: &ProviderRegistry,
+    config_path: Option<&Path>,
     provider: Option<&str>,
+    tty: bool,
     p: &mut dyn Prompter,
     env: Env<'_>,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let provider = AuthFlow::normalize_provider_id(provider.unwrap_or(DEFAULT_PROVIDER))?;
-    let method = if provider == DEFAULT_PROVIDER {
+    let target = match provider {
+        Some(given) => {
+            let name = configured_name(providers, given)?;
+            Target::configured(providers, name).context("provider vanished")?
+        }
+        None => {
+            if !tty {
+                bail!(
+                    "no provider given and stdin is not a terminal. Pass a name: mot login <provider>"
+                );
+            }
+            let mut names = providers.names();
+            if names.is_empty() {
+                writeln!(out, "No providers are configured yet. Let's add one.")?;
+                add_provider(providers, config_path, p, out)?
+            } else {
+                let mut options = provider_rows(flow, providers, env);
+                options.push(ADD_PROVIDER.to_string());
+                let i = pick(p, "Sign in to:", &options)?;
+                if i == names.len() {
+                    add_provider(providers, config_path, p, out)?
+                } else {
+                    let name = names.swap_remove(i);
+                    Target::configured(providers, name).context("provider vanished")?
+                }
+            }
+        }
+    };
+    sign_in(flow, target, p, env, out).await
+}
+
+async fn sign_in(
+    flow: &AuthFlow,
+    target: Target,
+    p: &mut dyn Prompter,
+    env: Env<'_>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let provider = &target.name;
+    let kind = target.kind.label();
+    let existing = flow.store().get(provider).ok().flatten();
+    match existing {
+        Some(c) => writeln!(
+            out,
+            "Signing in to \"{provider}\" ({kind}). This replaces its stored {} login.",
+            c.kind()
+        )?,
+        None => writeln!(out, "Signing in to \"{provider}\" ({kind}).")?,
+    }
+    let method = if target.kind.supports_oauth() {
         choose_method(p)?
     } else {
         Method::ApiKey
@@ -83,7 +270,7 @@ pub async fn login(
     match method {
         Method::ApiKey => {
             let key = p.secret(&format!("{provider} API key (input hidden): "))?;
-            flow.save_api_key(&provider, &key)?;
+            flow.save_api_key(provider, &key)?;
             writeln!(out, "Saved the {provider} API key in the OS keyring.")?;
         }
         Method::OAuth => {
@@ -97,18 +284,15 @@ pub async fn login(
                 writeln!(out, "(opened in your browser)")?;
             }
             let pasted = p.line("Paste the code shown after authorizing (CODE#STATE): ")?;
-            flow.complete_anthropic_oauth(&start.verifier, &start.state, &pasted)
+            flow.complete_anthropic_oauth(provider, &start.verifier, &start.state, &pasted)
                 .await?;
             writeln!(out, "Signed in to {provider} (oauth).")?;
         }
     }
-    if provider != DEFAULT_PROVIDER {
-        writeln!(
-            out,
-            "Note: this build of mot can only use Anthropic; the key is stored for later."
-        )?;
+    if let Some(path) = &target.new_in {
+        provider_setup::append_provider(path, provider, target.kind)?;
     }
-    if let Some((var, _)) = env_secret(&provider, env) {
+    if let Some((var, _)) = env_secret_in(&target.env_vars, env) {
         writeln!(
             out,
             "Note: {var} is set and takes precedence over the stored login."
@@ -117,11 +301,16 @@ pub async fn login(
     Ok(())
 }
 
-/// `mot logout [provider] [--all]`.
+/// `mot logout [provider] [--all]`. Without a name, a picker of the providers
+/// that have stored credentials (needs `tty`).
+#[allow(clippy::too_many_arguments)]
 pub fn logout(
     flow: &AuthFlow,
+    providers: &ProviderRegistry,
     provider: Option<&str>,
     all: bool,
+    tty: bool,
+    p: &mut dyn Prompter,
     env: Env<'_>,
     out: &mut dyn Write,
 ) -> Result<()> {
@@ -138,13 +327,30 @@ pub fn logout(
         }
         return Ok(());
     }
-    let provider = AuthFlow::normalize_provider_id(provider.unwrap_or(DEFAULT_PROVIDER))?;
+    // A name that is no longer configured can still hold stored credentials.
+    let provider = match provider {
+        Some(given) => AuthFlow::normalize_provider_id(given)?,
+        None => {
+            if !tty {
+                bail!(
+                    "no provider given and stdin is not a terminal. Pass a name: mot logout <provider>"
+                );
+            }
+            let mut stored = flow.store().providers();
+            if stored.is_empty() {
+                writeln!(out, "No stored credentials.")?;
+                return Ok(());
+            }
+            let i = pick(p, "Sign out of:", &stored)?;
+            stored.swap_remove(i)
+        }
+    };
     if flow.logout(&provider)? {
         writeln!(out, "Signed out of {provider}.")?;
     } else {
         writeln!(out, "No stored credentials for {provider}.")?;
     }
-    if let Some((var, _)) = env_secret(&provider, env) {
+    if let Some((var, _)) = env_secret_in(&providers.env_vars(&provider), env) {
         writeln!(
             out,
             "Note: {var} is still set in the environment and will keep being used."
@@ -237,6 +443,58 @@ mod tests {
         None
     }
 
+    // Test shorthands: a terminal, no config file.
+    async fn login(
+        flow: &AuthFlow,
+        providers: &ProviderRegistry,
+        provider: Option<&str>,
+        p: &mut dyn Prompter,
+        env: Env<'_>,
+        out: &mut dyn Write,
+    ) -> Result<()> {
+        super::login(flow, providers, None, provider, true, p, env, out).await
+    }
+
+    fn logout(
+        flow: &AuthFlow,
+        providers: &ProviderRegistry,
+        provider: Option<&str>,
+        all: bool,
+        env: Env<'_>,
+        out: &mut dyn Write,
+    ) -> Result<()> {
+        super::logout(
+            flow,
+            providers,
+            provider,
+            all,
+            true,
+            &mut Script::new(&[], &[]),
+            env,
+            out,
+        )
+    }
+
+    /// `anthropic`, `personal` and `work` (own env var) and `personal`.
+    fn providers() -> ProviderRegistry {
+        let table = |env: Option<&str>| crate::config::ProviderConfig {
+            kind: crate::config::Kind::Anthropic,
+            base_url: None,
+            api_key_env: env.map(str::to_string),
+            web_search_model: None,
+        };
+        ProviderRegistry::new(
+            [
+                ("anthropic".to_string(), table(None)),
+                ("work".to_string(), table(Some("WORK_KEY"))),
+                ("personal".to_string(), table(None)),
+            ]
+            .into(),
+            CredentialStore::with_backend(Arc::new(MemoryBackend::default())),
+        )
+        .unwrap()
+    }
+
     /// Scripted answers; records what was asked.
     #[derive(Default)]
     struct Script {
@@ -280,7 +538,16 @@ mod tests {
         let flow = flow();
         let mut p = Script::new(&["2"], &["sk-ant-api03-SECRET"]);
         let mut out = Vec::new();
-        login(&flow, None, &mut p, &no_env, &mut out).await.unwrap();
+        login(
+            &flow,
+            &providers(),
+            Some("anthropic"),
+            &mut p,
+            &no_env,
+            &mut out,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             flow.store().get("anthropic").unwrap(),
@@ -295,25 +562,85 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn other_providers_skip_the_method_menu_and_say_they_are_not_usable_yet() {
+    async fn a_named_provider_logs_in_to_its_own_keyring_entry() {
         let flow = flow();
-        let mut p = Script::new(&[], &["or-key"]);
+        let mut p = Script::new(&["2"], &["sk-ant-api03-work"]);
         let mut out = Vec::new();
-        login(&flow, Some(" Gateway "), &mut p, &no_env, &mut out)
-            .await
-            .unwrap();
+        login(
+            &flow,
+            &providers(),
+            Some(" Work "),
+            &mut p,
+            &no_env,
+            &mut out,
+        )
+        .await
+        .unwrap();
         assert_eq!(
-            flow.store().get("gateway").unwrap(),
+            flow.store().get("work").unwrap(),
             Some(StoredCredential::ApiKey {
-                key: "or-key".into()
+                key: "sk-ant-api03-work".into()
             })
         );
+        assert_eq!(flow.store().get("anthropic").unwrap(), None);
+        let out = text(out);
+        assert!(out.contains("Saved the work API key"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_provider_lists_the_configured_ones_and_stores_nothing() {
+        let flow = flow();
+        let mut p = Script::new(&[], &["k"]);
+        let err = login(
+            &flow,
+            &providers(),
+            Some("gateway"),
+            &mut p,
+            &no_env,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(
-            p.asked.iter().all(|a| !a.contains("Sign in with")),
-            "{:?}",
-            p.asked
+            err.contains("gateway") && err.contains("anthropic, personal, work"),
+            "{err}"
         );
-        assert!(text(out).contains("can only use Anthropic"));
+        assert!(err.contains("mot login"), "{err}");
+        assert!(flow.store().providers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_providers_own_variable_is_the_one_that_shadows_its_login() {
+        let flow = flow();
+        let env = |k: &str| (k == "WORK_KEY").then(|| "sk-ant-api03-env".to_string());
+        let mut out = Vec::new();
+        login(
+            &flow,
+            &providers(),
+            Some("work"),
+            &mut Script::new(&["2"], &["k"]),
+            &env,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(text(out).contains("WORK_KEY is set and takes precedence"));
+
+        // Another provider's variable says nothing about `work`.
+        let env = |k: &str| (k == "ANTHROPIC_API_KEY").then(|| "sk-ant-api03-env".to_string());
+        let mut out = Vec::new();
+        login(
+            &flow,
+            &providers(),
+            Some("work"),
+            &mut Script::new(&["2"], &["k"]),
+            &env,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(!text(out).contains("takes precedence"));
     }
 
     #[tokio::test]
@@ -367,9 +694,16 @@ mod tests {
 
         let mut p = Paster { opened: Vec::new() };
         let mut out = Vec::new();
-        login(&flow, Some("anthropic"), &mut p, &no_env, &mut out)
-            .await
-            .unwrap();
+        login(
+            &flow,
+            &providers(),
+            Some("anthropic"),
+            &mut p,
+            &no_env,
+            &mut out,
+        )
+        .await
+        .unwrap();
 
         assert!(p.opened[0].starts_with("https://claude.ai/oauth/authorize?"));
         let out = text(out);
@@ -391,9 +725,16 @@ mod tests {
         let flow =
             flow().with_endpoints("https://claude.ai/oauth/authorize", "http://127.0.0.1:9/t");
         let mut p = Script::new(&["1", "code#forged-state"], &[]);
-        let err = login(&flow, None, &mut p, &no_env, &mut Vec::new())
-            .await
-            .unwrap_err();
+        let err = login(
+            &flow,
+            &providers(),
+            Some("anthropic"),
+            &mut p,
+            &no_env,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("does not match"), "{err}");
         assert_eq!(flow.store().get("anthropic").unwrap(), None);
     }
@@ -402,9 +743,16 @@ mod tests {
     async fn an_unknown_menu_choice_is_rejected_before_anything_is_stored() {
         let flow = flow();
         let mut p = Script::new(&["7"], &[]);
-        let err = login(&flow, None, &mut p, &no_env, &mut Vec::new())
-            .await
-            .unwrap_err();
+        let err = login(
+            &flow,
+            &providers(),
+            Some("anthropic"),
+            &mut p,
+            &no_env,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("unknown choice"), "{err}");
     }
 
@@ -415,7 +763,8 @@ mod tests {
         let mut out = Vec::new();
         login(
             &flow,
-            None,
+            &providers(),
+            Some("anthropic"),
             &mut Script::new(&["2"], &["k"]),
             &env,
             &mut out,
@@ -433,15 +782,15 @@ mod tests {
         flow.save_api_key("my-gateway", "g").unwrap();
 
         let mut out = Vec::new();
-        logout(&flow, Some("other"), false, &no_env, &mut out).unwrap();
-        logout(&flow, Some("other"), false, &no_env, &mut out).unwrap();
+        logout(&flow, &providers(), Some("other"), false, &no_env, &mut out).unwrap();
+        logout(&flow, &providers(), Some("other"), false, &no_env, &mut out).unwrap();
         let out = text(out);
         assert!(out.contains("Signed out of other."), "{out}");
         assert!(out.contains("No stored credentials for other."), "{out}");
 
         let mut out = Vec::new();
-        logout(&flow, None, true, &no_env, &mut out).unwrap();
-        logout(&flow, None, true, &no_env, &mut out).unwrap();
+        logout(&flow, &providers(), None, true, &no_env, &mut out).unwrap();
+        logout(&flow, &providers(), None, true, &no_env, &mut out).unwrap();
         let out = text(out);
         assert!(
             out.contains("Removed stored credentials for: anthropic, my-gateway."),
@@ -451,16 +800,239 @@ mod tests {
     }
 
     #[test]
-    fn logout_defaults_to_anthropic_and_mentions_a_lingering_env_var() {
+    fn logout_picker_lists_only_stored_credentials_and_mentions_a_lingering_env_var() {
         let flow = flow();
         flow.save_api_key("anthropic", "a").unwrap();
+        flow.save_api_key("work", "w").unwrap();
         let env = |k: &str| (k == "ANTHROPIC_API_KEY").then(|| "x".to_string());
         let mut out = Vec::new();
-        logout(&flow, None, false, &env, &mut out).unwrap();
+        let mut p = Script::new(&["1"], &[]);
+        super::logout(
+            &flow,
+            &providers(),
+            None,
+            false,
+            true,
+            &mut p,
+            &env,
+            &mut out,
+        )
+        .unwrap();
         let out = text(out);
         assert!(out.contains("Signed out of anthropic."), "{out}");
         assert!(out.contains("ANTHROPIC_API_KEY is still set"), "{out}");
+        assert!(p.asked[0].contains("1) anthropic") && p.asked[0].contains("2) work"));
         assert_eq!(flow.store().get("anthropic").unwrap(), None);
+        assert!(flow.store().get("work").unwrap().is_some());
+
+        // Nothing stored: no menu at all.
+        let flow = self::flow();
+        let mut out = Vec::new();
+        super::logout(
+            &flow,
+            &providers(),
+            None,
+            false,
+            true,
+            &mut Script::new(&[], &[]),
+            &no_env,
+            &mut out,
+        )
+        .unwrap();
+        assert!(text(out).contains("No stored credentials."));
+    }
+
+    #[tokio::test]
+    async fn without_a_terminal_a_bare_login_or_logout_asks_for_a_name() {
+        let flow = flow();
+        let mut p = Script::new(&[], &[]);
+        let err = super::login(
+            &flow,
+            &providers(),
+            None,
+            None,
+            false,
+            &mut p,
+            &no_env,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Pass a name: mot login <provider>"), "{err}");
+        let err = super::logout(
+            &flow,
+            &providers(),
+            None,
+            false,
+            false,
+            &mut p,
+            &no_env,
+            &mut Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Pass a name: mot logout <provider>"), "{err}");
+        assert!(p.asked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_login_picker_lists_providers_then_asks_for_the_method() {
+        let flow = flow();
+        // Providers: anthropic, personal, work, then "Add a new provider".
+        let mut p = Script::new(&["3", "2"], &["sk-work"]);
+        let mut out = Vec::new();
+        super::login(
+            &flow,
+            &providers(),
+            None,
+            None,
+            true,
+            &mut p,
+            &no_env,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(
+            p.asked[0].contains("1) [anthropic]  Anthropic   Not signed in.")
+                && p.asked[0].contains("3) [work]")
+                && p.asked[0].contains("4) Add another provider..."),
+            "{}",
+            p.asked[0]
+        );
+        assert!(flow.store().get("work").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn adding_a_provider_asks_the_name_until_valid_and_free_then_appends_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "# mine\nmax_turns = 3\n").unwrap();
+        let flow = flow();
+        // new provider, type 1, then: taken, invalid, valid, then the API key method.
+        let mut p = Script::new(&["4", "1", "", "Bad/Name", "team-claude", "2"], &["k"]);
+        let mut out = Vec::new();
+        super::login(
+            &flow,
+            &providers(),
+            Some(&path),
+            None,
+            true,
+            &mut p,
+            &no_env,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let out = text(out);
+        assert!(out.contains("\"anthropic\" is already set up"), "{out}");
+        assert!(out.contains("Invalid name"), "{out}");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.starts_with("# mine\nmax_turns = 3\n"), "{written}");
+        assert!(written.contains("[providers.team-claude]\nkind = \"anthropic\""));
+        assert!(flow.store().get("team-claude").unwrap().is_some());
+        assert_eq!(flow.store().get("anthropic").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn the_picker_shows_login_state_and_a_relogin_says_it_replaces_the_old_one() {
+        let flow = flow();
+        flow.save_api_key("work", "old").unwrap();
+        let mut p = Script::new(&["3", "2"], &["new"]);
+        let mut out = Vec::new();
+        super::login(
+            &flow,
+            &providers(),
+            None,
+            None,
+            true,
+            &mut p,
+            &no_env,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(
+            p.asked[0].contains(
+                "3) [work]       Anthropic   Signed in with an API key. Pick to sign in again."
+            ),
+            "{}",
+            p.asked[0]
+        );
+        let out = text(out);
+        assert!(
+            out.contains(
+                "Signing in to \"work\" (Anthropic). This replaces its stored api_key login."
+            ),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_no_providers_login_goes_straight_to_adding_one_and_writes_after_signing_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let empty = ProviderRegistry::new(
+            Default::default(),
+            CredentialStore::with_backend(Arc::new(MemoryBackend::default())),
+        )
+        .unwrap();
+        let flow = flow();
+
+        // Aborting at the method prompt writes nothing.
+        let mut p = Script::new(&["1", ""], &[]);
+        let err = super::login(
+            &flow,
+            &empty,
+            Some(&path),
+            None,
+            true,
+            &mut p,
+            &no_env,
+            &mut Vec::new(),
+        )
+        .await;
+        assert!(err.is_err());
+        assert!(!path.exists(), "no table without a login");
+
+        let mut p = Script::new(&["1", "", "2"], &["sk"]);
+        let mut out = Vec::new();
+        super::login(
+            &flow,
+            &empty,
+            Some(&path),
+            None,
+            true,
+            &mut p,
+            &no_env,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(p.asked[0].starts_with("Provider type:"), "{}", p.asked[0]);
+        assert!(text(out).contains("No providers are configured yet"));
+        let config = crate::config::Config::load_from(&path).unwrap();
+        assert!(config.providers.contains_key("anthropic"));
+        assert!(flow.store().get("anthropic").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn adding_a_provider_needs_a_config_location() {
+        let mut p = Script::new(&["4", "1"], &[]);
+        let err = super::login(
+            &flow(),
+            &providers(),
+            None,
+            None,
+            true,
+            &mut p,
+            &no_env,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("config.toml"), "{err}");
     }
 
     #[test]

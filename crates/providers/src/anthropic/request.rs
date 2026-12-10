@@ -137,8 +137,12 @@ fn is_false(b: &bool) -> bool {
 }
 
 /// `None` for blocks the API would reject: empty text, and thinking without a
-/// signature (it cannot be replayed).
-fn wire_block(block: &ContentBlock, claude_code: bool) -> Option<WireBlock<'_>> {
+/// signature of `provider`'s own (it cannot be replayed; see `signature`).
+fn wire_block<'a>(
+    block: &'a ContentBlock,
+    claude_code: bool,
+    provider: &str,
+) -> Option<WireBlock<'a>> {
     match block {
         ContentBlock::Text { text } if text.is_empty() => None,
         ContentBlock::Text { text } => Some(WireBlock::Text { text }),
@@ -147,7 +151,7 @@ fn wire_block(block: &ContentBlock, claude_code: bool) -> Option<WireBlock<'_>> 
             signature: Some(signature),
         } => Some(WireBlock::Thinking {
             thinking,
-            signature,
+            signature: super::signature::own(signature, provider)?,
         }),
         ContentBlock::Thinking { .. } => None,
         ContentBlock::ToolUse { id, name, input } => Some(WireBlock::ToolUse {
@@ -223,11 +227,13 @@ fn supports_adaptive_thinking(model: &str) -> bool {
 ///
 /// With `claude_code` (subscription OAuth) the Claude Code identity block is
 /// prepended to `system` and built-in tool names are sent PascalCase, in both
-/// tool definitions and replayed `tool_use` blocks.
+/// tool definitions and replayed `tool_use` blocks. Thinking blocks are replayed
+/// only when `provider` produced them.
 pub(super) fn build_body(
     request: &ChatRequest<'_>,
     default_max_tokens: u32,
     claude_code: bool,
+    provider: &str,
 ) -> serde_json::Result<Vec<u8>> {
     let mut system = Vec::new();
     if claude_code {
@@ -259,7 +265,7 @@ pub(super) fn build_body(
         let blocks = message
             .content
             .iter()
-            .filter_map(|b| wire_block(b, claude_code));
+            .filter_map(|b| wire_block(b, claude_code, provider));
         match messages.last_mut() {
             Some(last) if last.role == role => last.content.extend(blocks),
             _ => {
@@ -335,11 +341,11 @@ mod tests {
     use serde_json::json;
 
     fn body(req: ChatRequest<'_>) -> Value {
-        serde_json::from_slice(&build_body(&req, 1000, false).unwrap()).unwrap()
+        serde_json::from_slice(&build_body(&req, 1000, false, "anthropic").unwrap()).unwrap()
     }
 
     fn oauth_body(req: ChatRequest<'_>) -> Value {
-        serde_json::from_slice(&build_body(&req, 1000, true).unwrap()).unwrap()
+        serde_json::from_slice(&build_body(&req, 1000, true, "anthropic").unwrap()).unwrap()
     }
 
     fn req<'a>(messages: &'a [Message], tools: &'a [ToolSpec]) -> ChatRequest<'a> {
@@ -530,6 +536,47 @@ mod tests {
                 {"type":"tool_use","id":"toolu_1","name":"read","input":{"path":"a.rs"}},
             ]})
         );
+    }
+
+    fn replayed_thinking(provider: &str, stored: &[Option<&str>]) -> Vec<String> {
+        let blocks = stored
+            .iter()
+            .map(|sig| ContentBlock::Thinking {
+                thinking: "t".into(),
+                signature: sig.map(str::to_string),
+            })
+            .chain([ContentBlock::Text { text: "x".into() }])
+            .collect();
+        let msgs = [Message::user("q"), Message::assistant(blocks)];
+        let req = req(&msgs, &[]);
+        let b: Value =
+            serde_json::from_slice(&build_body(&req, 1000, false, provider).unwrap()).unwrap();
+        b["messages"][1]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == "thinking")
+            .map(|c| c["signature"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn only_thinking_signed_by_the_same_provider_is_replayed_without_its_tag() {
+        let stored = [
+            Some("anthropic:work:MINE"),
+            Some("anthropic:other:THEIRS"),
+            Some("anthropic:anthropic:BUILTIN"),
+            Some("openai:work:FOREIGN"),
+            Some("LEGACY"),
+            None,
+        ];
+        assert_eq!(replayed_thinking("work", &stored), ["MINE"]);
+        // Untagged signatures from before tagging belong to the built-in provider.
+        assert_eq!(
+            replayed_thinking("anthropic", &stored),
+            ["BUILTIN", "LEGACY"]
+        );
+        assert_eq!(replayed_thinking("other", &stored), ["THEIRS"]);
     }
 
     #[test]
