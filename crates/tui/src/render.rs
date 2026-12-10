@@ -5,7 +5,6 @@
 use std::convert::Infallible;
 use std::time::Instant;
 
-use mot_core::Usage;
 use ratatui::Frame;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -192,7 +191,7 @@ fn draw_composer(
     }
 }
 
-fn format_tokens(n: u32) -> String {
+pub(crate) fn format_tokens(n: u32) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1e6)
     } else if n >= 1_000 {
@@ -200,14 +199,6 @@ fn format_tokens(n: u32) -> String {
     } else {
         n.to_string()
     }
-}
-
-fn usage_label(u: &Usage) -> String {
-    format!(
-        "{} in / {} out",
-        format_tokens(u.input_tokens),
-        format_tokens(u.output_tokens)
-    )
 }
 
 /// Whether the auth badge fits beside everything that was already there.
@@ -231,14 +222,17 @@ fn draw_status(f: &mut Frame, state: &AppState, area: Rect) {
         ),
         sep.clone(),
         Span::styled(location, bar),
-        sep.clone(),
-        Span::styled(format!("session {}", state.session_id), bar),
     ];
     if let Some((hint, _)) = &state.hint {
         left.push(sep);
         left.push(Span::styled(hint.clone(), bar.fg(Color::Yellow)));
     }
-    let usage = format!("{} ", usage_label(&state.usage));
+    let context = state.context_label();
+    let usage = if context.is_empty() {
+        String::new()
+    } else {
+        format!("{context} ")
+    };
     let badge = state.auth_badge();
     let existing: usize = left.iter().map(|s| s.content.width()).sum();
     if state.model.is_some()
@@ -1405,20 +1399,17 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_shows_model_location_session_and_cumulative_usage() {
+    fn status_bar_shows_model_location_and_context() {
         let mut s = state();
         s.branch = Some("main".into());
-        s.usage = Usage {
-            input_tokens: 12_345,
-            output_tokens: 678,
-            ..Default::default()
-        };
+        s.stats.latest_in = Some(12_345);
+        s.stats.window = s.model.clone().map(|m| (m, 200_000));
         let out = screen(&mut s, 90, 10);
         let bar = out.last().unwrap();
         assert!(bar.contains("anthropic/claude-sonnet-5-5"), "{bar}");
         assert!(bar.contains("mot (main)"), "{bar}");
-        assert!(bar.contains("session sess-1"), "{bar}");
-        assert!(bar.trim_end().ends_with("12.3k in / 678 out"), "{bar}");
+        assert!(!bar.contains("session"), "{bar}");
+        assert!(bar.trim_end().ends_with("12.3k / 200.0k (6.2%)"), "{bar}");
     }
 
     #[test]
@@ -1609,6 +1600,8 @@ mod tests {
     fn narrow_status_bar_drops_the_badge_before_anything_else() {
         let mut s = state();
         s.branch = Some("main".into());
+        s.stats.latest_in = Some(12_345);
+        s.stats.window = s.model.clone().map(|m| (m, 200_000));
         let wide = screen(&mut s, 100, 10);
         assert!(
             wide.last()
@@ -1616,7 +1609,7 @@ mod tests {
                 .contains("anthropic/claude-sonnet-5-5 (off) oauth")
         );
 
-        let narrow = screen(&mut s, 62, 10);
+        let narrow = screen(&mut s, 70, 10);
         let bar = narrow.last().unwrap();
         assert!(bar.contains("claude-sonnet-5-5"), "{bar}");
         assert!(!bar.contains("oauth"), "{bar}");

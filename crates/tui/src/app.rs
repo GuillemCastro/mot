@@ -213,6 +213,11 @@ pub async fn run(
             }
         }
 
+        // The context window comes from the model list, fetched once the
+        // first request has completed.
+        if models_rx.is_none() && state.stats.latest_in.is_some() && state.wants_window() {
+            effects.push(Effect::RequestModels);
+        }
         for effect in effects {
             let sent = match effect {
                 Effect::Submit(text) => commands.send(UiCommand::Submit(text)),
