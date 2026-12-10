@@ -75,7 +75,7 @@ cargo install --path crates/cli --locked
 ### Sign in
 
 ```bash
-mot login        # Claude Pro/Max (browser OAuth) or an API key, stored in the OS keyring
+mot login        # pick or add a provider, then sign in (Claude Pro/Max OAuth or an API key, kept in the OS keyring)
 mot              # opens the terminal UI in the current directory
 ```
 
@@ -123,7 +123,7 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 | `/thinking [level]` | show or set the thinking level (`off`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `/clear` | clear the conversation and start a new session |
 | `/tools` | list the registered tools |
-| `/login` | sign in to a provider (OAuth or API key) |
+| `/login` | sign in to a provider, or add a new one (same steps as `mot login`) |
 | `/logout` | remove a stored credential |
 | `/help` | show commands and key bindings |
 | `/quit` | exit (`/exit` also works) |
@@ -136,13 +136,13 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 | Flag / command | Description |
 |---|---|
 | `-p, --prompt <TEXT>` | Run non-interactively and stream the reply to stdout. Must be non-empty. |
-| `-m, --model <MODEL>` | Model to use, as `<provider>/<model>`. Default: `anthropic/claude-sonnet-5-5`. |
+| `-m, --model <MODEL>` | Model to use, as `<provider>/<model>`. Default: the first configured provider with its default model. |
 | `--max-turns <N>` | Maximum model requests per run (`N >= 1`). Default: `50`. |
 | `--thinking <LEVEL>` | Reasoning effort: `off`, `low`, `medium`, `high`, `xhigh`, or `max` (providers clamp to what the model supports). Default: `off`. |
 | `--resume <SESSION_ID>` | Reopen a session in the interactive UI. Conflicts with `--prompt`. |
 | `-V, --version` / `-h, --help` | Version / help. |
 | `mot models` | Print provider, id, name, context window and max output for each model. |
-| `mot login [provider]` | Sign in. Provider defaults to `anthropic`. Choose browser OAuth (PKCE) or an API key. |
+| `mot login [provider]` | Sign in to a configured provider. Without a name, pick one (shown with its kind and login state) or add a new one, which is written to `config.toml` once the login succeeds. |
 | `mot logout [provider]` | Remove one provider's credentials from the keyring. |
 | `mot logout --all` | Remove every provider's credentials. Conflicts with `provider`. |
 | `mot auth status` | Show each provider's credential source. Never prints secrets. |
@@ -164,7 +164,7 @@ model = "anthropic/claude-sonnet-5-5"   # default model, as <provider>/<model>
 max_turns = 50                # max model requests per run (>= 1)
 thinking = "off"              # reasoning effort: off, low, medium, high, xhigh, or max
 
-# Named providers; "anthropic" exists without an entry. The name is the <provider>
+# Named providers. None exist until you add one: `mot login` creates the entry for you. The name is the <provider>
 # in <provider>/<model> and the keyring account, so you can have several accounts.
 [providers.work-claude]
 kind = "anthropic"                         # only "anthropic" is supported

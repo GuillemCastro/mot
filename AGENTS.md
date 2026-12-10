@@ -36,6 +36,8 @@ Goals: sub-millisecond startup, minimal time-to-first-token, clean module bounda
 - Credentials resolve env var, then OS keyring; only keyring OAuth logins are auto-refreshed. Secrets never appear in `Debug` output, logs or rendered text. `mot login` and the TUI's `/login` drive the same `AuthFlow`; the TUI reaches it only through `UiCommand`s answered by the `mot` crate.
 - Web access is a provider capability (`Provider::supports_web_search`/`web_fetch`), exposed to the model only through tools in `ToolRegistry`; `AgentLoop` knows nothing about it.
 
+- User-facing text (CLI output, prompts, error messages, TUI strings, README) uses no em dashes and no semicolons. Write shorter sentences instead.
+
 ## Workflow
 
 - Build milestone by milestone; each ends with `cargo check --workspace` (and `cargo test --workspace` once tests exist) green.

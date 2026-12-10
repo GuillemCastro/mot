@@ -1,69 +1,110 @@
 //! Backend side of the TUI's `/login` and `/logout`: the same `AuthFlow` the
-//! CLI commands use, plus hot-reloading of the running provider.
+//! CLI commands use, plus adding providers to `config.toml` and the running
+//! registry, and hot-reloading credentials.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use mot_providers::anthropic::AnthropicProvider;
-use mot_providers::{AuthFlow, AuthStatus, ConfiguredProvider, CredentialKind, ProviderAuth};
-use mot_tui::{AuthEntry, AuthSource, CredentialKind as UiKind, OAuthStart};
+use mot_providers::{AuthFlow, AuthStatus, CredentialKind, ProviderAuth};
+use mot_tui::{AuthEntry, AuthSource, CredentialKind as UiKind, OAuthStart, ProviderKind};
 
-/// Something that re-reads its credentials after a login or logout.
-#[async_trait]
-pub trait Reload: Send + Sync {
-    async fn reload(&self);
-}
-
-#[async_trait]
-impl Reload for AnthropicProvider {
-    async fn reload(&self) {
-        self.reload_credentials().await;
-    }
-}
+use crate::config::{Kind, ProviderConfig};
+use crate::provider_setup;
+use crate::providers::ProviderRegistry;
 
 type Env = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// The provider kinds `/login` offers, for the TUI.
+pub fn provider_kinds() -> Vec<ProviderKind> {
+    Kind::ALL
+        .into_iter()
+        .map(|k| ProviderKind {
+            id: k.id().to_string(),
+            label: k.label().to_string(),
+            oauth: k.supports_oauth(),
+            default_model: k.default_model().to_string(),
+        })
+        .collect()
+}
+
 pub struct AuthService {
     flow: Arc<AuthFlow>,
-    reload: Arc<dyn Reload>,
+    providers: Arc<ProviderRegistry>,
+    /// Where new providers are written. `None` when it cannot be located.
+    config_path: Option<PathBuf>,
     env: Env,
     open_browser: fn(&str) -> bool,
-    /// Configured providers and where their credentials may come from.
-    configured: Vec<ConfiguredProvider>,
-    /// Providers that offer the browser login.
-    oauth: Vec<String>,
 }
 
 impl AuthService {
-    pub fn new(flow: Arc<AuthFlow>, reload: Arc<dyn Reload>) -> Self {
+    pub fn new(
+        flow: Arc<AuthFlow>,
+        providers: Arc<ProviderRegistry>,
+        config_path: Option<PathBuf>,
+    ) -> Self {
         Self {
             flow,
-            reload,
+            providers,
+            config_path,
             env: Box::new(|k| std::env::var(k).ok()),
             open_browser: crate::browser::open,
-            configured: Vec::new(),
-            oauth: vec!["anthropic".to_string()],
         }
     }
 
-    /// The providers from `config.toml`: listed even when signed out, with
-    /// their own environment variables, and `oauth` ones may use the browser login.
-    pub fn with_providers(
-        mut self,
-        configured: Vec<ConfiguredProvider>,
-        oauth: Vec<String>,
-    ) -> Self {
-        self.configured = configured;
-        self.oauth = oauth;
-        self
+    /// The kind a login targets: the configured provider's, or the one a new
+    /// provider is being added with. New names must be valid and free.
+    fn target(&self, provider: &str, new_kind: Option<&str>) -> Result<Kind, String> {
+        match new_kind {
+            None => self
+                .providers
+                .kind(provider)
+                .ok_or_else(|| format!("unknown provider {provider:?}")),
+            Some(id) => {
+                let kind =
+                    Kind::from_id(id).ok_or_else(|| format!("unknown provider type {id:?}"))?;
+                if provider_setup::valid_name(provider).is_none() {
+                    return Err(format!("invalid provider name {provider:?}"));
+                }
+                if self.providers.kind(provider).is_some() {
+                    return Err(format!("{provider:?} is already set up"));
+                }
+                if self.config_path.is_none() {
+                    return Err("cannot locate config.toml (set HOME or XDG_CONFIG_HOME)".into());
+                }
+                Ok(kind)
+            }
+        }
     }
 
-    fn check_oauth(&self, provider: &str) -> Result<(), String> {
-        if self.oauth.iter().any(|p| p == provider) {
+    fn check_oauth(&self, kind: Kind, provider: &str) -> Result<(), String> {
+        if kind.supports_oauth() {
             Ok(())
         } else {
             Err(format!("OAuth login is not available for {provider}"))
         }
+    }
+
+    /// After a login: write a new provider to `config.toml` and start using
+    /// it, make running providers re-read credentials, report the new state.
+    async fn finish(
+        self: &Arc<Self>,
+        provider: &str,
+        new_kind: Option<Kind>,
+    ) -> Result<Vec<AuthEntry>, String> {
+        if let (Some(kind), Some(path)) = (new_kind, self.config_path.clone()) {
+            let name = provider.to_string();
+            tokio::task::spawn_blocking(move || {
+                provider_setup::append_provider(&path, &name, kind)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("Signed in, but config.toml was not updated: {e:#}"))?;
+            self.providers
+                .add(provider, ProviderConfig::of(kind))
+                .map_err(|e| format!("Signed in, but {e}"))?;
+        }
+        self.providers.reload().await;
+        Ok(self.entries().await)
     }
 
     #[cfg(test)]
@@ -81,8 +122,9 @@ impl AuthService {
         self
     }
 
-    /// Current source of each provider's credentials (keyring IO runs off the
-    /// async workers).
+    /// Current source of each configured provider's credentials, plus stored
+    /// logins of providers that are no longer configured (empty `kind`).
+    /// Keyring IO runs off the async workers.
     pub async fn entries(self: &Arc<Self>) -> Vec<AuthEntry> {
         let this = self.clone();
         tokio::task::spawn_blocking(move || this.entries_blocking())
@@ -92,34 +134,47 @@ impl AuthService {
 
     fn entries_blocking(&self) -> Vec<AuthEntry> {
         self.flow
-            .auth_status_for(&self.env, &self.configured)
+            .auth_status_for(&self.env, &self.providers.configured())
             .iter()
-            .map(entry)
+            .filter_map(|row| {
+                let kind = self.providers.kind(&row.provider);
+                // Leftover keyring logins of providers that are not configured
+                // stay listed so `/logout` can remove them.
+                let orphan = matches!(row.status, AuthStatus::Keyring(_));
+                (kind.is_some() || orphan).then(|| entry(row, kind))
+            })
             .collect()
     }
 
     pub async fn save_api_key(
         self: &Arc<Self>,
         provider: &str,
+        new_kind: Option<&str>,
         key: &str,
     ) -> Result<Vec<AuthEntry>, String> {
-        let (this, provider, key) = (self.clone(), provider.to_string(), key.to_string());
-        tokio::task::spawn_blocking(move || this.flow.save_api_key(&provider, &key))
+        let kind = self.target(provider, new_kind)?;
+        let (this, name, key) = (self.clone(), provider.to_string(), key.to_string());
+        tokio::task::spawn_blocking(move || this.flow.save_api_key(&name, &key))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        Ok(self.after_change().await)
+        self.finish(provider, new_kind.map(|_| kind)).await
     }
 
-    /// Start the browser login; opens the URL best-effort.
-    pub async fn begin_oauth(self: &Arc<Self>, provider: &str) -> Result<OAuthStart, String> {
-        self.check_oauth(provider)?;
+    /// Start the browser login. Opens the URL best-effort.
+    pub async fn begin_oauth(
+        self: &Arc<Self>,
+        provider: &str,
+        new_kind: Option<&str>,
+    ) -> Result<OAuthStart, String> {
+        let kind = self.target(provider, new_kind)?;
+        self.check_oauth(kind, provider)?;
         let start = self
             .flow
             .begin_anthropic_oauth()
             .map_err(|e| e.to_string())?;
         let (open, url) = (self.open_browser, start.auth_url.clone());
-        // Launching a browser can take a moment; the URL is shown regardless.
+        // Launching a browser can take a moment. The URL is shown regardless.
         let _ = tokio::task::spawn_blocking(move || open(&url)).await;
         Ok(OAuthStart {
             auth_url: start.auth_url,
@@ -131,76 +186,86 @@ impl AuthService {
     pub async fn complete_oauth(
         self: &Arc<Self>,
         provider: &str,
+        new_kind: Option<&str>,
         start: &OAuthStart,
         pasted: &str,
     ) -> Result<Vec<AuthEntry>, String> {
-        self.check_oauth(provider)?;
+        let kind = self.target(provider, new_kind)?;
+        self.check_oauth(kind, provider)?;
         self.flow
             .complete_anthropic_oauth(provider, &start.verifier, &start.state, pasted)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(self.after_change().await)
+        self.finish(provider, new_kind.map(|_| kind)).await
     }
 
     pub async fn logout(self: &Arc<Self>, provider: &str) -> Result<Vec<AuthEntry>, String> {
-        let (this, provider) = (self.clone(), provider.to_string());
-        tokio::task::spawn_blocking(move || this.flow.logout(&provider))
+        let (this, name) = (self.clone(), provider.to_string());
+        tokio::task::spawn_blocking(move || this.flow.logout(&name))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        Ok(self.after_change().await)
-    }
-
-    /// Make the running provider see the change, then report the new state.
-    async fn after_change(self: &Arc<Self>) -> Vec<AuthEntry> {
-        self.reload.reload().await;
-        self.entries().await
+        self.finish(provider, None).await
     }
 }
 
-fn entry(row: &ProviderAuth) -> AuthEntry {
-    let kind = |k: CredentialKind| match k {
+fn entry(row: &ProviderAuth, kind: Option<Kind>) -> AuthEntry {
+    let ui = |k: CredentialKind| match k {
         CredentialKind::OAuth => UiKind::OAuth,
         CredentialKind::ApiKey => UiKind::ApiKey,
     };
     AuthEntry {
         provider: row.provider.clone(),
+        kind: kind.map_or_else(String::new, |k| k.id().to_string()),
         source: match &row.status {
-            AuthStatus::Keyring(k) => AuthSource::Keyring(kind(*k)),
+            AuthStatus::Keyring(k) => AuthSource::Keyring(ui(*k)),
             AuthStatus::Env { .. } => AuthSource::Env,
             AuthStatus::Unauthenticated => AuthSource::None,
         },
     }
 }
 
+/// A service over an in-memory keyring and a registry with the given
+/// `anthropic`-kind providers, for tests here and in `interactive`.
+#[cfg(test)]
+pub(crate) fn for_test(
+    providers: &[&str],
+    config_path: Option<PathBuf>,
+    env: &'static [(&'static str, &'static str)],
+) -> (Arc<AuthService>, Arc<ProviderRegistry>) {
+    use mot_providers::{CredentialStore, MemoryBackend};
+    let store = CredentialStore::with_backend(Arc::new(MemoryBackend::default()));
+    let lookup = move |k: &str| {
+        env.iter()
+            .find(|(n, _)| *n == k)
+            .map(|(_, v)| v.to_string())
+    };
+    let configured = providers
+        .iter()
+        .map(|n| (n.to_string(), ProviderConfig::of(Kind::Anthropic)))
+        .collect();
+    let registry = Arc::new(
+        ProviderRegistry::new(configured, store.clone())
+            .unwrap()
+            .with_env(lookup),
+    );
+    let service = AuthService::new(
+        Arc::new(AuthFlow::new(store)),
+        registry.clone(),
+        config_path,
+    )
+    .with_env(lookup)
+    .with_browser(|_| true);
+    (Arc::new(service), registry)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mot_providers::{CredentialStore, MemoryBackend, StoredCredential};
+    use crate::config::Config;
+    use mot_core::ProviderResolver;
+    use mot_providers::StoredCredential;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[derive(Default)]
-    struct Counter(AtomicUsize);
-
-    #[async_trait]
-    impl Reload for Counter {
-        async fn reload(&self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    fn service(env: &'static [(&'static str, &'static str)]) -> (Arc<AuthService>, Arc<Counter>) {
-        let store = CredentialStore::with_backend(Arc::new(MemoryBackend::default()));
-        let counter = Arc::new(Counter::default());
-        let service = AuthService::new(Arc::new(AuthFlow::new(store)), counter.clone())
-            .with_env(move |k| {
-                env.iter()
-                    .find(|(n, _)| *n == k)
-                    .map(|(_, v)| v.to_string())
-            })
-            .with_browser(|_| true);
-        (Arc::new(service), counter)
-    }
 
     fn source(entries: &[AuthEntry], provider: &str) -> AuthSource {
         entries
@@ -212,21 +277,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn entries_list_only_configured_providers_with_their_kind() {
+        let (svc, _) = for_test(&["work"], None, &[]);
+        let entries = svc.entries().await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            (entries[0].provider.as_str(), entries[0].kind.as_str()),
+            ("work", "anthropic")
+        );
+        assert_eq!(entries[0].source, AuthSource::None);
+        let (empty, _) = for_test(&[], None, &[]);
+        assert!(empty.entries().await.is_empty());
+
+        // A stored login nobody configured is kept, without a kind.
+        empty.flow.save_api_key("old", "k").unwrap();
+        let entries = empty.entries().await;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            (entries[0].provider.as_str(), entries[0].kind.as_str()),
+            ("old", "")
+        );
+    }
+
+    #[tokio::test]
     async fn saving_a_key_reloads_the_provider_and_reports_the_new_source() {
-        let (svc, reloads) = service(&[]);
-        assert_eq!(source(&svc.entries().await, "anthropic"), AuthSource::None);
+        let (svc, registry) = for_test(&["work"], None, &[]);
+        assert!(registry.resolve("work").await.is_err(), "not signed in yet");
 
         let entries = svc
-            .save_api_key("anthropic", " sk-ant-api03-k ")
+            .save_api_key("work", None, " sk-ant-api03-k ")
             .await
             .unwrap();
         assert_eq!(
-            source(&entries, "anthropic"),
+            source(&entries, "work"),
             AuthSource::Keyring(UiKind::ApiKey)
         );
-        assert_eq!(reloads.0.load(Ordering::SeqCst), 1);
+        assert!(
+            registry.resolve("work").await.is_ok(),
+            "reload picked it up"
+        );
         assert_eq!(
-            svc.flow.store().get("anthropic").unwrap(),
+            svc.flow.store().get("work").unwrap(),
             Some(StoredCredential::ApiKey {
                 key: "sk-ant-api03-k".into()
             })
@@ -235,17 +326,22 @@ mod tests {
 
     #[tokio::test]
     async fn logout_reloads_and_flips_the_badge_to_no_auth() {
-        let (svc, reloads) = service(&[]);
-        svc.save_api_key("anthropic", "k").await.unwrap();
-        let entries = svc.logout("anthropic").await.unwrap();
-        assert_eq!(source(&entries, "anthropic"), AuthSource::None);
-        assert_eq!(reloads.0.load(Ordering::SeqCst), 2);
+        let (svc, registry) = for_test(&["work"], None, &[]);
+        svc.save_api_key("work", None, "k").await.unwrap();
+        assert!(registry.resolve("work").await.is_ok());
+        let entries = svc.logout("work").await.unwrap();
+        assert_eq!(source(&entries, "work"), AuthSource::None);
+        assert!(registry.resolve("work").await.is_err());
     }
 
     #[tokio::test]
     async fn environment_credentials_show_as_env_and_survive_logout() {
-        let (svc, _) = service(&[("ANTHROPIC_API_KEY", "sk-ant-api03-e")]);
-        svc.save_api_key("anthropic", "k").await.unwrap();
+        let (svc, _) = for_test(
+            &["anthropic"],
+            None,
+            &[("ANTHROPIC_API_KEY", "sk-ant-api03-e")],
+        );
+        svc.save_api_key("anthropic", None, "k").await.unwrap();
         assert_eq!(source(&svc.entries().await, "anthropic"), AuthSource::Env);
         let entries = svc.logout("anthropic").await.unwrap();
         assert_eq!(source(&entries, "anthropic"), AuthSource::Env);
@@ -253,34 +349,103 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_input_is_an_error_string_and_changes_nothing() {
-        let (svc, reloads) = service(&[]);
-        assert!(svc.save_api_key("anthropic", "   ").await.is_err());
-        assert!(svc.save_api_key("not valid!", "k").await.is_err());
-        assert_eq!(reloads.0.load(Ordering::SeqCst), 0);
-        assert_eq!(source(&svc.entries().await, "anthropic"), AuthSource::None);
+        let (svc, _) = for_test(&["work"], None, &[]);
+        assert!(svc.save_api_key("work", None, "   ").await.is_err());
+        assert!(svc.save_api_key("not valid!", None, "k").await.is_err());
+        let err = svc.save_api_key("ghost", None, "k").await.unwrap_err();
+        assert!(err.contains("unknown provider"), "{err}");
+        assert_eq!(svc.flow.store().get("ghost").unwrap(), None);
+        assert_eq!(source(&svc.entries().await, "work"), AuthSource::None);
     }
 
     #[tokio::test]
-    async fn oauth_begin_opens_the_browser_and_only_exists_for_anthropic() {
-        static OPENED: AtomicUsize = AtomicUsize::new(0);
-        let store = CredentialStore::with_backend(Arc::new(MemoryBackend::default()));
-        let svc = Arc::new(
-            AuthService::new(Arc::new(AuthFlow::new(store)), Arc::new(Counter::default()))
-                .with_browser(|url| {
-                    assert!(url.starts_with("https://claude.ai/oauth/authorize?"));
-                    OPENED.fetch_add(1, Ordering::SeqCst);
-                    true
-                }),
+    async fn adding_a_provider_writes_the_config_and_registers_it_after_the_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mot/config.toml");
+        let (svc, registry) = for_test(&[], Some(path.clone()), &[]);
+
+        let entries = svc
+            .save_api_key("team", Some("anthropic"), "sk-ant-api03-k")
+            .await
+            .unwrap();
+        assert_eq!(
+            source(&entries, "team"),
+            AuthSource::Keyring(UiKind::ApiKey)
         );
-        let start = svc.begin_oauth("anthropic").await.unwrap();
+        assert_eq!(registry.kind("team"), Some(Kind::Anthropic));
+        assert!(registry.resolve("team").await.is_ok());
+        let config = Config::load_from(&path).unwrap();
+        assert_eq!(config.providers["team"].kind, Kind::Anthropic);
+    }
+
+    #[tokio::test]
+    async fn adding_a_provider_is_refused_before_anything_is_stored_when_it_cannot_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let (svc, _) = for_test(&["taken"], Some(path.clone()), &[]);
+        for (name, kind, expect) in [
+            ("taken", "anthropic", "already set up"),
+            ("Bad/Name", "anthropic", "invalid provider name"),
+            ("fresh", "nope", "unknown provider type"),
+        ] {
+            let err = svc.save_api_key(name, Some(kind), "k").await.unwrap_err();
+            assert!(err.contains(expect), "{err}");
+            if name != "Bad/Name" {
+                assert_eq!(svc.flow.store().get(name).unwrap(), None, "{name}");
+            }
+        }
+        assert!(!path.exists());
+
+        let (no_path, _) = for_test(&[], None, &[]);
+        let err = no_path
+            .save_api_key("fresh", Some("anthropic"), "k")
+            .await
+            .unwrap_err();
+        assert!(err.contains("config.toml"), "{err}");
+        assert_eq!(no_path.flow.store().get("fresh").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_config_write_is_reported_after_the_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "= broken").unwrap();
+        let (svc, registry) = for_test(&[], Some(path), &[]);
+        let err = svc
+            .save_api_key("team", Some("anthropic"), "k")
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Signed in, but config.toml was not updated"),
+            "{err}"
+        );
+        assert_eq!(registry.kind("team"), None);
+    }
+
+    #[tokio::test]
+    async fn oauth_begin_opens_the_browser_for_kinds_that_have_it() {
+        static OPENED: AtomicUsize = AtomicUsize::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _) = for_test(&["work"], Some(dir.path().join("c.toml")), &[]);
+        let svc = Arc::new(Arc::try_unwrap(svc).ok().unwrap().with_browser(|url| {
+            assert!(url.starts_with("https://claude.ai/oauth/authorize?"));
+            OPENED.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        let start = svc.begin_oauth("work", None).await.unwrap();
         assert_eq!(OPENED.load(Ordering::SeqCst), 1);
         assert!(start.auth_url.contains(&format!("state={}", start.state)));
+        svc.begin_oauth("fresh", Some("anthropic")).await.unwrap();
 
-        assert!(svc.begin_oauth("gateway").await.is_err());
-        assert!(svc.complete_oauth("gateway", &start, "c#s").await.is_err());
+        assert!(svc.begin_oauth("gateway", None).await.is_err());
+        assert!(
+            svc.complete_oauth("gateway", None, &start, "c#s")
+                .await
+                .is_err()
+        );
         // A forged state fails locally, before any network access.
         let err = svc
-            .complete_oauth("anthropic", &start, "code#forged")
+            .complete_oauth("work", None, &start, "code#forged")
             .await
             .unwrap_err();
         assert!(err.contains("does not match"), "{err}");

@@ -176,7 +176,7 @@ pub async fn run(
                 }
             }
             Some((req, r)) = auth_rx.recv() => {
-                state.auth_reply(req, r);
+                effects.extend(state.auth_reply(req, r));
                 dirty = true;
             }
             r = reply(&mut mcp_welcome_rx) => {
@@ -242,26 +242,38 @@ pub async fn run(
                     forward(rx, req, &auth_tx, AuthReply::Dropped, AuthReply::Status);
                     commands.send(UiCommand::AuthStatus { reply: tx })
                 }
-                Effect::SaveApiKey { req, provider, key } => {
+                Effect::SaveApiKey {
+                    req,
+                    provider,
+                    new_kind,
+                    key,
+                } => {
                     let (tx, rx) = oneshot::channel();
                     forward(rx, req, &auth_tx, AuthReply::Dropped, AuthReply::Entries);
                     commands.send(UiCommand::SaveApiKey {
                         provider,
+                        new_kind,
                         key,
                         reply: tx,
                     })
                 }
-                Effect::BeginOAuth { req, provider } => {
+                Effect::BeginOAuth {
+                    req,
+                    provider,
+                    new_kind,
+                } => {
                     let (tx, rx) = oneshot::channel();
                     forward(rx, req, &auth_tx, AuthReply::Dropped, AuthReply::Oauth);
                     commands.send(UiCommand::BeginOAuth {
                         provider,
+                        new_kind,
                         reply: tx,
                     })
                 }
                 Effect::CompleteOAuth {
                     req,
                     provider,
+                    new_kind,
                     start,
                     pasted,
                 } => {
@@ -269,6 +281,7 @@ pub async fn run(
                     forward(rx, req, &auth_tx, AuthReply::Dropped, AuthReply::Entries);
                     commands.send(UiCommand::CompleteOAuth {
                         provider,
+                        new_kind,
                         start,
                         pasted,
                         reply: tx,

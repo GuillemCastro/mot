@@ -9,17 +9,9 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::state::Effect;
-use crate::{AuthEntry, AuthSource, OAuthStart, Secret};
+use crate::{AuthEntry, AuthSource, OAuthStart, ProviderKind, Secret};
 
-/// Appended to the success notice for providers the build cannot use yet.
-pub const UNSUPPORTED_HINT: &str = "(stored; only Anthropic is usable in this build)";
 const BACKEND_STOPPED: &str = "The backend stopped responding.";
-
-const ANTHROPIC: &str = "anthropic";
-/// `(id, label)` of the providers offered in the list, before "Custom provider…".
-pub const PROVIDERS: [(&str, &str); 1] = [(ANTHROPIC, "Anthropic")];
-/// Index of the "Custom provider…" row.
-pub const CUSTOM_ROW: usize = PROVIDERS.len();
 
 /// Source of unique request ids.
 #[derive(Debug, Default)]
@@ -56,6 +48,8 @@ pub enum ModalKey {
 pub struct AuthDone {
     pub entries: Vec<AuthEntry>,
     pub notice: String,
+    /// The provider that was just signed in to, for a login.
+    pub signed_in: Option<String>,
 }
 
 /// One `•` per character, never the characters.
@@ -63,19 +57,17 @@ pub fn masked(secret: &Secret) -> String {
     "•".repeat(secret.char_count())
 }
 
-/// Trim and lowercase a custom provider id; it must be `[a-z0-9._-]+`.
-pub fn normalise_provider(input: &str) -> Result<String, &'static str> {
-    let id = input.trim().to_lowercase();
-    if id.is_empty() {
-        return Err("Enter a provider id.");
-    }
-    if !id
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
-    {
-        return Err("Use only letters, digits, '.', '_' and '-'.");
-    }
-    Ok(id)
+/// Why `name` cannot be a provider name, if it cannot. Same rule as
+/// `mot login`: lowercase letters, digits, '.', '_' and '-', starting with a
+/// letter or digit.
+pub fn name_problem(name: &str) -> Option<&'static str> {
+    let mut chars = name.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && chars
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
+    (!valid).then_some("Use lowercase letters, digits, '.', '_' or '-'.")
 }
 
 fn cycle(i: usize, n: usize, down: bool) -> usize {
@@ -94,13 +86,19 @@ fn is_ctrl_u(key: &KeyEvent) -> bool {
 // ---- /login ----------------------------------------------------------------
 
 pub enum LoginStep {
+    /// The configured providers, then "Add another provider...".
     Provider {
         selected: usize,
     },
-    Custom {
+    /// Which kind of provider to add.
+    Kind {
+        selected: usize,
+    },
+    /// Name for the provider being added.
+    Name {
         input: String,
     },
-    /// Anthropic only: `0` = OAuth, `1` = API key.
+    /// Kinds with a browser login only: `0` = OAuth, `1` = API key.
     Method {
         selected: usize,
     },
@@ -115,7 +113,7 @@ pub enum LoginStep {
     },
     /// `SaveApiKey` in flight.
     Saving,
-    /// `CompleteOAuth` in flight; the start is kept so a failure can retry.
+    /// `CompleteOAuth` in flight. The start is kept so a failure can retry.
     SigningIn {
         start: OAuthStart,
     },
@@ -123,32 +121,69 @@ pub enum LoginStep {
 
 pub struct LoginModal {
     pub step: LoginStep,
-    /// Provider chosen so far (empty on the first steps).
+    /// Configured providers when the modal opened.
+    pub providers: Vec<AuthEntry>,
+    pub kinds: Vec<ProviderKind>,
+    /// Provider chosen or named so far (empty on the first steps).
     pub provider: String,
+    /// Kind of the chosen provider.
+    pub kind: Option<ProviderKind>,
+    /// The provider is being added, not just signed in to again.
+    pub is_new: bool,
     pub error: Option<String>,
-    /// The provider came from "Custom provider…".
-    custom: bool,
     pending: Option<u64>,
 }
 
-impl Default for LoginModal {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl LoginModal {
-    pub fn new() -> Self {
-        Self {
+    /// With no provider yet, goes straight to adding one.
+    pub fn new(providers: &[AuthEntry], kinds: &[ProviderKind]) -> Self {
+        let mut modal = Self {
             step: LoginStep::Provider { selected: 0 },
+            providers: providers
+                .iter()
+                .filter(|e| !e.kind.is_empty())
+                .cloned()
+                .collect(),
+            kinds: kinds.to_vec(),
             provider: String::new(),
+            kind: None,
+            is_new: false,
             error: None,
-            custom: false,
             pending: None,
+        };
+        if modal.providers.is_empty() {
+            modal.begin_add();
         }
+        modal
     }
 
-    /// Waiting for the backend; only Esc does anything.
+    /// Rows of the provider list: one per provider, plus the add row when a
+    /// kind can be added.
+    pub fn rows(&self) -> usize {
+        self.providers.len() + usize::from(!self.kinds.is_empty())
+    }
+
+    /// Index of the "Add another provider..." row.
+    pub fn add_row(&self) -> usize {
+        self.providers.len()
+    }
+
+    /// Label of a kind id, falling back to the id.
+    pub fn kind_label<'a>(&'a self, id: &'a str) -> &'a str {
+        self.kinds
+            .iter()
+            .find(|k| k.id == id)
+            .map_or(id, |k| k.label.as_str())
+    }
+
+    /// The stored login the chosen provider already has, if any.
+    pub fn existing(&self) -> Option<&AuthEntry> {
+        self.providers
+            .iter()
+            .find(|e| e.provider == self.provider && !self.is_new)
+    }
+
+    /// Waiting for the backend. Only Esc does anything.
     pub fn is_busy(&self) -> bool {
         matches!(
             self.step,
@@ -178,7 +213,7 @@ impl LoginModal {
         ModalKey::Stay
     }
 
-    /// Bracketed paste into the focused input; line breaks are dropped.
+    /// Bracketed paste into the focused input. Line breaks are dropped.
     pub fn paste(&mut self, text: &str) {
         if self.is_busy() {
             return;
@@ -190,10 +225,13 @@ impl LoginModal {
     }
 
     fn select(&mut self, down: bool) {
+        let rows = self.rows();
+        let kinds = self.kinds.len();
         match &mut self.step {
-            LoginStep::Provider { selected } => {
-                *selected = cycle(*selected, PROVIDERS.len() + 1, down)
+            LoginStep::Provider { selected } if rows > 0 => {
+                *selected = cycle(*selected, rows, down)
             }
+            LoginStep::Kind { selected } if kinds > 0 => *selected = cycle(*selected, kinds, down),
             LoginStep::Method { selected } => *selected = cycle(*selected, 2, down),
             _ => {}
         }
@@ -201,7 +239,7 @@ impl LoginModal {
 
     fn type_char(&mut self, c: char) {
         match &mut self.step {
-            LoginStep::Custom { input } | LoginStep::Code { input, .. } => input.push(c),
+            LoginStep::Name { input } | LoginStep::Code { input, .. } => input.push(c),
             LoginStep::ApiKey { key } => key.push(c),
             _ => {}
         }
@@ -209,7 +247,7 @@ impl LoginModal {
 
     fn backspace(&mut self) {
         match &mut self.step {
-            LoginStep::Custom { input } | LoginStep::Code { input, .. } => {
+            LoginStep::Name { input } | LoginStep::Code { input, .. } => {
                 input.pop();
             }
             LoginStep::ApiKey { key } => key.pop(),
@@ -219,38 +257,77 @@ impl LoginModal {
 
     fn clear_input(&mut self) {
         match &mut self.step {
-            LoginStep::Custom { input } | LoginStep::Code { input, .. } => input.clear(),
+            LoginStep::Name { input } | LoginStep::Code { input, .. } => input.clear(),
             LoginStep::ApiKey { key } => key.clear(),
             _ => {}
         }
     }
 
-    /// The step the provider choice was made on.
-    fn provider_step(&self) -> LoginStep {
-        if self.custom {
-            LoginStep::Custom {
+    /// The kind id to send along when the provider does not exist yet.
+    fn new_kind(&self) -> Option<String> {
+        self.kind
+            .as_ref()
+            .filter(|_| self.is_new)
+            .map(|k| k.id.clone())
+    }
+
+    fn oauth(&self) -> bool {
+        self.kind.as_ref().is_some_and(|k| k.oauth)
+    }
+
+    /// Start adding a provider: its kind first.
+    fn begin_add(&mut self) {
+        self.is_new = true;
+        self.provider.clear();
+        if self.kinds.is_empty() {
+            self.is_new = false;
+            self.step = LoginStep::Provider { selected: 0 };
+        } else {
+            self.step = LoginStep::Kind { selected: 0 };
+        }
+    }
+
+    /// The step the provider was chosen or named on.
+    fn before_method(&self) -> LoginStep {
+        if self.is_new {
+            LoginStep::Name {
                 input: self.provider.clone(),
             }
         } else {
-            let selected = PROVIDERS
+            let selected = self
+                .providers
                 .iter()
-                .position(|(id, _)| *id == self.provider)
+                .position(|e| e.provider == self.provider)
                 .unwrap_or(0);
             LoginStep::Provider { selected }
+        }
+    }
+
+    /// Back to the provider list, on its "Add" row.
+    fn list(&self) -> LoginStep {
+        LoginStep::Provider {
+            selected: self.add_row(),
         }
     }
 
     fn back(&mut self) -> ModalKey {
         self.step = match &self.step {
             LoginStep::Provider { .. } => return ModalKey::Close,
-            LoginStep::Custom { .. } => LoginStep::Provider {
-                selected: CUSTOM_ROW,
-            },
-            LoginStep::Method { .. } => self.provider_step(),
-            LoginStep::ApiKey { .. } if self.provider == ANTHROPIC => {
-                LoginStep::Method { selected: 1 }
+            LoginStep::Kind { .. } if self.providers.is_empty() => return ModalKey::Close,
+            LoginStep::Kind { .. } => self.list(),
+            LoginStep::Name { .. } if self.kind.is_some() => {
+                let selected = self
+                    .kinds
+                    .iter()
+                    .position(|k| Some(&k.id) == self.kind.as_ref().map(|k| &k.id))
+                    .unwrap_or(0);
+                LoginStep::Kind { selected }
             }
-            LoginStep::ApiKey { .. } => self.provider_step(),
+            LoginStep::Name { .. } if self.providers.is_empty() => return ModalKey::Close,
+            LoginStep::Name { .. } => self.list(),
+            LoginStep::Method { .. } => self.before_method(),
+            LoginStep::ApiKey { .. } if self.oauth() => LoginStep::Method { selected: 1 },
+            LoginStep::ApiKey { .. } => self.before_method(),
             LoginStep::Code { .. } => LoginStep::Method { selected: 0 },
             LoginStep::Starting | LoginStep::Saving | LoginStep::SigningIn { .. } => {
                 return ModalKey::Close;
@@ -259,9 +336,9 @@ impl LoginModal {
         ModalKey::Stay
     }
 
-    /// Provider is decided: Anthropic offers a method, the rest take a key.
-    fn after_provider(&mut self) {
-        self.step = if self.provider == ANTHROPIC {
+    /// The provider is decided: kinds with a browser login offer a method.
+    fn after_target(&mut self) {
+        self.step = if self.oauth() {
             LoginStep::Method { selected: 0 }
         } else {
             LoginStep::ApiKey {
@@ -280,29 +357,50 @@ impl LoginModal {
         match &mut self.step {
             LoginStep::Provider { selected } => {
                 let selected = *selected;
-                if let Some((id, _)) = PROVIDERS.get(selected) {
-                    self.custom = false;
-                    self.provider = (*id).to_string();
-                    self.after_provider();
-                } else {
-                    self.custom = true;
-                    self.step = LoginStep::Custom {
+                if let Some(entry) = self.providers.get(selected) {
+                    self.provider = entry.provider.clone();
+                    self.kind = self.kinds.iter().find(|k| k.id == entry.kind).cloned();
+                    self.is_new = false;
+                    self.after_target();
+                } else if !self.kinds.is_empty() {
+                    self.begin_add();
+                }
+            }
+            LoginStep::Kind { selected } => {
+                if let Some(kind) = self.kinds.get(*selected) {
+                    self.kind = Some(kind.clone());
+                    self.step = LoginStep::Name {
                         input: String::new(),
                     };
                 }
             }
-            LoginStep::Custom { input } => match normalise_provider(input) {
-                Ok(id) => {
-                    self.provider = id;
-                    self.after_provider();
+            LoginStep::Name { input } => {
+                let default = self.kind.as_ref().map_or("", |k| k.id.as_str());
+                let name = match input.trim() {
+                    "" => default.to_string(),
+                    typed => typed.to_string(),
+                };
+                if let Some(problem) = name_problem(&name) {
+                    self.error = Some(format!("Invalid name {name:?}. {problem}"));
+                } else if self.providers.iter().any(|e| e.provider == name) {
+                    self.error = Some(format!(
+                        "{name:?} is already set up. Pick another name, or choose it from the list to sign in again."
+                    ));
+                } else {
+                    self.provider = name;
+                    self.after_target();
                 }
-                Err(e) => self.error = Some(e.to_string()),
-            },
+            }
             LoginStep::Method { selected } => {
                 if *selected == 0 {
                     self.step = LoginStep::Starting;
                     let provider = self.provider.clone();
-                    return self.send(ids, |req| Effect::BeginOAuth { req, provider });
+                    let new_kind = self.new_kind();
+                    return self.send(ids, |req| Effect::BeginOAuth {
+                        req,
+                        provider,
+                        new_kind,
+                    });
                 }
                 self.step = LoginStep::ApiKey {
                     key: Secret::new(""),
@@ -312,11 +410,17 @@ impl LoginModal {
                 if key.is_empty() {
                     return ModalKey::Stay;
                 }
-                // The key leaves the state here; only the command holds it.
+                // The key leaves the state here. Only the command holds it.
                 let key = key.take();
                 self.step = LoginStep::Saving;
                 let provider = self.provider.clone();
-                return self.send(ids, |req| Effect::SaveApiKey { req, provider, key });
+                let new_kind = self.new_kind();
+                return self.send(ids, |req| Effect::SaveApiKey {
+                    req,
+                    provider,
+                    new_kind,
+                    key,
+                });
             }
             LoginStep::Code { start, input } => {
                 let pasted = input.trim();
@@ -329,9 +433,11 @@ impl LoginModal {
                     start: start.clone(),
                 };
                 let provider = self.provider.clone();
+                let new_kind = self.new_kind();
                 return self.send(ids, |req| Effect::CompleteOAuth {
                     req,
                     provider,
+                    new_kind,
                     start,
                     pasted,
                 });
@@ -341,7 +447,7 @@ impl LoginModal {
         ModalKey::Stay
     }
 
-    /// Apply a backend reply. Returns the finished flow on success; failures
+    /// Apply a backend reply. Returns the finished flow on success. Failures
     /// become an inline error on the step that can retry.
     pub fn reply(&mut self, req: u64, reply: AuthReply) -> Option<AuthDone> {
         if self.pending != Some(req) {
@@ -353,13 +459,6 @@ impl LoginModal {
             }
             AuthReply::Dropped => AuthReply::Entries(Err(BACKEND_STOPPED.into())),
             other => other,
-        };
-        let hint = |base: String, provider: &str| {
-            if provider == ANTHROPIC {
-                base
-            } else {
-                format!("{base} {UNSUPPORTED_HINT}")
-            }
         };
         match (&self.step, reply) {
             (LoginStep::Starting, AuthReply::Oauth(result)) => {
@@ -381,13 +480,10 @@ impl LoginModal {
             (LoginStep::Saving, AuthReply::Entries(result)) => {
                 self.pending = None;
                 match result {
-                    Ok(entries) => Some(AuthDone {
+                    Ok(entries) => Some(self.done(
                         entries,
-                        notice: hint(
-                            format!("Saved API key for {} (api-key).", self.provider),
-                            &self.provider,
-                        ),
-                    }),
+                        format!("Saved API key for {} (api-key).", self.provider),
+                    )),
                     Err(e) => {
                         self.step = LoginStep::ApiKey {
                             key: Secret::new(""),
@@ -400,13 +496,9 @@ impl LoginModal {
             (LoginStep::SigningIn { start }, AuthReply::Entries(result)) => {
                 self.pending = None;
                 match result {
-                    Ok(entries) => Some(AuthDone {
-                        entries,
-                        notice: hint(
-                            format!("Signed in to {} (oauth).", self.provider),
-                            &self.provider,
-                        ),
-                    }),
+                    Ok(entries) => {
+                        Some(self.done(entries, format!("Signed in to {} (oauth).", self.provider)))
+                    }
                     Err(e) => {
                         self.step = LoginStep::Code {
                             start: start.clone(),
@@ -418,6 +510,14 @@ impl LoginModal {
                 }
             }
             _ => None,
+        }
+    }
+
+    fn done(&self, entries: Vec<AuthEntry>, notice: String) -> AuthDone {
+        AuthDone {
+            entries,
+            notice,
+            signed_in: Some(self.provider.clone()),
         }
     }
 }
@@ -524,7 +624,11 @@ impl LogoutModal {
             (Some(provider), AuthReply::Entries(Ok(entries))) => {
                 let notice = format!("Signed out of {provider}.");
                 self.pending = None;
-                Some(AuthDone { entries, notice })
+                Some(AuthDone {
+                    entries,
+                    notice,
+                    signed_in: None,
+                })
             }
             (Some(_), AuthReply::Entries(Err(e))) => {
                 self.pending = None;
@@ -546,7 +650,7 @@ impl LogoutModal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CredentialKind;
+    use crate::{CredentialKind, ProviderKind};
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -565,6 +669,7 @@ mod tests {
     fn entry(provider: &str, source: AuthSource) -> AuthEntry {
         AuthEntry {
             provider: provider.into(),
+            kind: "anthropic".into(),
             source,
         }
     }
@@ -577,169 +682,298 @@ mod tests {
         }
     }
 
-    /// A modal on the API key step for the custom provider `my-gateway`.
-    fn at_custom_key() -> (LoginModal, ReqIds) {
-        let mut ids = ReqIds::default();
-        let mut m = LoginModal::new();
-        press(&mut m, &mut ids, KeyCode::Down); // Custom provider…
+    fn anthropic() -> ProviderKind {
+        ProviderKind {
+            id: "anthropic".into(),
+            label: "Anthropic".into(),
+            oauth: true,
+            default_model: "claude-sonnet-5-5".into(),
+        }
+    }
+
+    /// A kind that only takes API keys.
+    fn keyed() -> ProviderKind {
+        ProviderKind {
+            id: "keyed".into(),
+            label: "Keyed".into(),
+            oauth: false,
+            default_model: "k-1".into(),
+        }
+    }
+
+    fn entry_of(provider: &str, kind: &str, source: AuthSource) -> AuthEntry {
+        AuthEntry {
+            provider: provider.into(),
+            kind: kind.into(),
+            source,
+        }
+    }
+
+    /// `work` (Anthropic, not signed in) and `gw` (Keyed, signed in with a key).
+    fn configured() -> Vec<AuthEntry> {
+        vec![
+            entry_of("work", "anthropic", AuthSource::None),
+            entry_of("gw", "keyed", AuthSource::Keyring(CredentialKind::ApiKey)),
+        ]
+    }
+
+    fn modal() -> (LoginModal, ReqIds) {
+        (
+            LoginModal::new(&configured(), &[anthropic(), keyed()]),
+            ReqIds::default(),
+        )
+    }
+
+    /// Open on `work`, pick API key, type `k` and send it.
+    fn sent_key() -> (LoginModal, ReqIds) {
+        let (mut m, mut ids) = modal();
+        press(&mut m, &mut ids, KeyCode::Enter); // work -> method
+        press(&mut m, &mut ids, KeyCode::Down);
+        press(&mut m, &mut ids, KeyCode::Enter); // API key
+        type_str(&mut m, &mut ids, "k");
         press(&mut m, &mut ids, KeyCode::Enter);
-        type_str(&mut m, &mut ids, "my-gateway");
+        (m, ids)
+    }
+
+    /// Add a provider called `name` of the second kind (`keyed`), up to its key step.
+    fn at_new_key(name: &str) -> (LoginModal, ReqIds) {
+        let (mut m, mut ids) = modal();
+        press(&mut m, &mut ids, KeyCode::Up); // Add another provider...
         press(&mut m, &mut ids, KeyCode::Enter);
-        assert!(matches!(m.step, LoginStep::ApiKey { .. }));
+        press(&mut m, &mut ids, KeyCode::Down); // Keyed
+        press(&mut m, &mut ids, KeyCode::Enter);
+        type_str(&mut m, &mut ids, name);
+        press(&mut m, &mut ids, KeyCode::Enter);
+        assert!(matches!(m.step, LoginStep::ApiKey { .. }), "name step done");
         (m, ids)
     }
 
     fn selected(m: &LoginModal) -> usize {
         match m.step {
-            LoginStep::Provider { selected } | LoginStep::Method { selected } => selected,
+            LoginStep::Provider { selected }
+            | LoginStep::Kind { selected }
+            | LoginStep::Method { selected } => selected,
             _ => panic!("not a list step"),
         }
     }
 
     #[test]
-    fn provider_list_wraps_in_both_directions() {
-        let mut ids = ReqIds::default();
-        let mut m = LoginModal::new();
+    fn provider_list_ends_with_the_add_row_and_wraps() {
+        let (mut m, mut ids) = modal();
+        assert_eq!(m.rows(), 3);
+        assert_eq!(m.add_row(), 2);
         assert_eq!(selected(&m), 0);
         press(&mut m, &mut ids, KeyCode::Up);
-        assert_eq!(selected(&m), CUSTOM_ROW, "wraps up to Custom provider…");
+        assert_eq!(selected(&m), 2, "wraps up to the add row");
         press(&mut m, &mut ids, KeyCode::Down);
         assert_eq!(selected(&m), 0);
-        press(&mut m, &mut ids, KeyCode::Down);
-        assert_eq!(selected(&m), CUSTOM_ROW);
-        press(&mut m, &mut ids, KeyCode::Down);
-        assert_eq!(selected(&m), 0, "wraps down to Anthropic");
         assert_eq!(press(&mut m, &mut ids, KeyCode::Esc), ModalKey::Close);
+
+        // Nothing can be added without a kind: no add row.
+        let m = LoginModal::new(&configured(), &[]);
+        assert_eq!(m.rows(), 2);
     }
 
     #[test]
-    fn anthropic_asks_for_a_method_other_providers_go_straight_to_the_key() {
-        let mut ids = ReqIds::default();
-        let mut m = LoginModal::new();
+    fn picking_a_provider_asks_for_a_method_only_when_its_kind_has_a_browser_login() {
+        let (mut m, mut ids) = modal();
         press(&mut m, &mut ids, KeyCode::Enter);
-        assert_eq!(m.provider, "anthropic");
+        assert_eq!((m.provider.as_str(), m.is_new), ("work", false));
         assert!(matches!(m.step, LoginStep::Method { selected: 0 }));
 
-        let (m, _) = at_custom_key();
-        assert_eq!(m.provider, "my-gateway");
+        let (mut m, mut ids) = modal();
+        press(&mut m, &mut ids, KeyCode::Down);
+        press(&mut m, &mut ids, KeyCode::Enter);
+        assert_eq!(m.provider, "gw");
         assert!(matches!(m.step, LoginStep::ApiKey { .. }));
+    }
+
+    #[test]
+    fn leftover_logins_of_unconfigured_providers_are_not_login_targets() {
+        let old = entry_of("old", "", AuthSource::Keyring(CredentialKind::ApiKey));
+        let m = LoginModal::new(&[old], &[anthropic()]);
+        assert!(m.providers.is_empty());
+        assert!(matches!(m.step, LoginStep::Kind { .. }));
+    }
+
+    #[test]
+    fn with_no_provider_it_starts_by_adding_one() {
+        let m = LoginModal::new(&[], &[anthropic(), keyed()]);
+        assert!(matches!(m.step, LoginStep::Kind { selected: 0 }));
+        assert!(m.is_new);
+
+        // Even a single kind is asked, so more can join later.
+        let mut m = LoginModal::new(&[], &[anthropic()]);
+        assert!(matches!(m.step, LoginStep::Kind { selected: 0 }));
+        press(&mut m, &mut ReqIds::default(), KeyCode::Enter);
+        assert!(matches!(&m.step, LoginStep::Name { input } if input.is_empty()));
+        assert_eq!(m.kind, Some(anthropic()));
     }
 
     #[test]
     fn esc_goes_back_one_step_at_a_time() {
-        let mut ids = ReqIds::default();
-        let mut m = LoginModal::new();
-        press(&mut m, &mut ids, KeyCode::Enter); // anthropic -> method
+        let (mut m, mut ids) = modal();
+        press(&mut m, &mut ids, KeyCode::Enter); // work -> method
         press(&mut m, &mut ids, KeyCode::Down);
         press(&mut m, &mut ids, KeyCode::Enter); // api key
-        assert!(matches!(m.step, LoginStep::ApiKey { .. }));
         assert_eq!(press(&mut m, &mut ids, KeyCode::Esc), ModalKey::Stay);
         assert!(matches!(m.step, LoginStep::Method { selected: 1 }));
         press(&mut m, &mut ids, KeyCode::Esc);
         assert!(matches!(m.step, LoginStep::Provider { selected: 0 }));
-
-        // Esc on the provider list closes the modal.
         assert_eq!(press(&mut m, &mut ids, KeyCode::Esc), ModalKey::Close);
 
-        // custom provider: key -> id input (id kept) -> list -> closed.
-        let (mut m, mut ids) = at_custom_key();
+        // Adding: key -> name (kept) -> kind -> list -> closed.
+        let (mut m, mut ids) = at_new_key("mine");
         press(&mut m, &mut ids, KeyCode::Esc);
-        assert!(matches!(&m.step, LoginStep::Custom { input } if input == "my-gateway"));
+        assert!(matches!(&m.step, LoginStep::Name { input } if input == "mine"));
         press(&mut m, &mut ids, KeyCode::Esc);
-        assert!(matches!(
-            m.step,
-            LoginStep::Provider {
-                selected: CUSTOM_ROW
-            }
-        ));
+        assert!(matches!(m.step, LoginStep::Kind { selected: 1 }));
+        press(&mut m, &mut ids, KeyCode::Esc);
+        assert!(matches!(m.step, LoginStep::Provider { selected: 2 }));
+        assert_eq!(press(&mut m, &mut ids, KeyCode::Esc), ModalKey::Close);
+
+        // With nothing configured, backing out of the first step closes.
+        let mut m = LoginModal::new(&[], &[anthropic()]);
+        press(&mut m, &mut ids, KeyCode::Enter);
+        press(&mut m, &mut ids, KeyCode::Esc);
+        assert_eq!(press(&mut m, &mut ids, KeyCode::Esc), ModalKey::Close);
+        let mut m = LoginModal::new(&[], &[anthropic(), keyed()]);
         assert_eq!(press(&mut m, &mut ids, KeyCode::Esc), ModalKey::Close);
     }
 
     #[test]
-    fn custom_provider_ids_are_validated_and_normalised() {
-        assert_eq!(
-            normalise_provider("  My-Prov.1_x "),
-            Ok("my-prov.1_x".into())
-        );
-        assert!(normalise_provider("   ").is_err());
-        assert!(normalise_provider("has space").is_err());
-        assert!(normalise_provider("a/b").is_err());
-        assert!(normalise_provider("é").is_err());
-
+    fn names_default_to_the_kind_and_are_checked_before_moving_on() {
         let mut ids = ReqIds::default();
-        let mut m = LoginModal::new();
+        let mut m = LoginModal::new(&configured(), &[anthropic()]);
         press(&mut m, &mut ids, KeyCode::Up);
         press(&mut m, &mut ids, KeyCode::Enter);
-        assert!(matches!(m.step, LoginStep::Custom { .. }));
+        press(&mut m, &mut ids, KeyCode::Enter); // Anthropic
+        assert!(matches!(m.step, LoginStep::Name { .. }));
 
-        // Empty: inline error, stays put.
+        // Enter on an empty input takes the default, here the kind id.
         press(&mut m, &mut ids, KeyCode::Enter);
-        assert!(m.error.is_some());
-        assert!(matches!(m.step, LoginStep::Custom { .. }));
+        assert_eq!(m.provider, "anthropic");
+        assert!(matches!(m.step, LoginStep::Method { selected: 0 }));
+        assert!(m.is_new && m.existing().is_none());
 
-        // Invalid: inline error, input kept; the next key clears the error.
-        type_str(&mut m, &mut ids, "Bad Id!");
+        // Taken: inline error that says what to do, input kept.
+        let mut m = LoginModal::new(&configured(), &[anthropic()]);
+        press(&mut m, &mut ids, KeyCode::Up);
         press(&mut m, &mut ids, KeyCode::Enter);
-        assert!(m.error.is_some());
-        assert!(matches!(m.step, LoginStep::Custom { .. }));
+        press(&mut m, &mut ids, KeyCode::Enter);
+        type_str(&mut m, &mut ids, "work");
+        press(&mut m, &mut ids, KeyCode::Enter);
+        let error = m.error.clone().unwrap();
+        assert!(error.contains("already set up"), "{error}");
+        assert!(!error.contains(';'));
+        assert!(matches!(&m.step, LoginStep::Name { input } if input == "work"));
+
+        // Invalid is rejected, never fixed. The next key clears the message.
         m.key(
             KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
             &mut ids,
         );
         assert!(m.error.is_none());
-        assert!(matches!(&m.step, LoginStep::Custom { input } if input.is_empty()));
-
-        // Normalised: trimmed + lowercased.
-        type_str(&mut m, &mut ids, "  My-Gateway ");
+        type_str(&mut m, &mut ids, "Bad/Name");
         press(&mut m, &mut ids, KeyCode::Enter);
-        assert_eq!(m.provider, "my-gateway");
-        assert!(matches!(m.step, LoginStep::ApiKey { .. }));
+        assert!(m.error.as_deref().unwrap().contains("Invalid name"));
+        assert!(matches!(&m.step, LoginStep::Name { input } if input == "Bad/Name"));
+        for bad in ["", "-x", "has space", "é"] {
+            assert!(name_problem(bad).is_some(), "{bad:?}");
+        }
+        for good in ["a", "my-claude", "x.y_z", "9lives"] {
+            assert!(name_problem(good).is_none(), "{good:?}");
+        }
+    }
 
-        // A custom id of "anthropic" still gets the method step.
-        let mut m = LoginModal::new();
+    #[test]
+    fn effects_name_the_provider_and_carry_the_kind_only_when_it_is_new() {
+        // Existing provider: no kind.
+        let (mut m, mut ids) = modal();
+        let sent = press(&mut m, &mut ids, KeyCode::Enter);
+        assert_eq!(sent, ModalKey::Stay);
+        let sent = press(&mut m, &mut ids, KeyCode::Enter); // OAuth
+        assert_eq!(
+            sent,
+            ModalKey::Send(Effect::BeginOAuth {
+                req: 1,
+                provider: "work".into(),
+                new_kind: None,
+            })
+        );
+
+        // New provider: the kind id, for OAuth and for a key.
+        let (mut m, mut ids) = modal();
         press(&mut m, &mut ids, KeyCode::Up);
         press(&mut m, &mut ids, KeyCode::Enter);
-        type_str(&mut m, &mut ids, "ANTHROPIC");
+        press(&mut m, &mut ids, KeyCode::Enter); // Anthropic
+        type_str(&mut m, &mut ids, "team");
         press(&mut m, &mut ids, KeyCode::Enter);
-        assert!(matches!(m.step, LoginStep::Method { .. }));
+        let sent = press(&mut m, &mut ids, KeyCode::Enter);
+        assert_eq!(
+            sent,
+            ModalKey::Send(Effect::BeginOAuth {
+                req: 1,
+                provider: "team".into(),
+                new_kind: Some("anthropic".into()),
+            })
+        );
+        m.reply(1, AuthReply::Oauth(Ok(start())));
+        m.paste("abc#state-1");
+        let sent = press(&mut m, &mut ids, KeyCode::Enter);
+        assert!(matches!(
+            sent,
+            ModalKey::Send(Effect::CompleteOAuth { new_kind: Some(ref k), .. }) if k == "anthropic"
+        ));
+
+        let (mut m, mut ids) = at_new_key("gw2");
+        type_str(&mut m, &mut ids, "sk");
+        let sent = press(&mut m, &mut ids, KeyCode::Enter);
+        assert!(matches!(
+            sent,
+            ModalKey::Send(Effect::SaveApiKey { provider: ref p, new_kind: Some(ref k), .. })
+                if p == "gw2" && k == "keyed"
+        ));
+    }
+
+    #[test]
+    fn a_known_login_is_reported_so_the_ui_can_say_it_will_be_replaced() {
+        let (mut m, mut ids) = modal();
+        press(&mut m, &mut ids, KeyCode::Down);
+        press(&mut m, &mut ids, KeyCode::Enter);
+        assert_eq!(
+            m.existing().map(|e| &e.source),
+            Some(&AuthSource::Keyring(CredentialKind::ApiKey))
+        );
     }
 
     #[test]
     fn api_key_enter_moves_the_exact_key_into_the_effect() {
-        let (mut m, mut ids) = at_custom_key();
-        // Empty key: Enter does nothing.
+        let (mut m, mut ids) = at_new_key("gw2");
+        // Empty: nothing happens.
         assert_eq!(press(&mut m, &mut ids, KeyCode::Enter), ModalKey::Stay);
-
-        type_str(&mut m, &mut ids, "sk-abcX");
-        press(&mut m, &mut ids, KeyCode::Backspace);
-        type_str(&mut m, &mut ids, "Z");
-        m.paste("  -tail\r\n");
+        m.paste("  sk-secret\n");
         let sent = press(&mut m, &mut ids, KeyCode::Enter);
         assert_eq!(
             sent,
             ModalKey::Send(Effect::SaveApiKey {
                 req: 1,
-                provider: "my-gateway".into(),
-                key: Secret::new("sk-abcZ-tail"),
+                provider: "gw2".into(),
+                new_kind: Some("keyed".into()),
+                key: Secret::new("sk-secret"),
             })
-        );
-        assert!(
-            matches!(m.step, LoginStep::Saving),
-            "the key is no longer held by the state"
         );
         assert!(m.is_busy());
     }
 
     #[test]
     fn ctrl_u_clears_the_key_and_masking_never_shows_it() {
-        let (mut m, mut ids) = at_custom_key();
-        type_str(&mut m, &mut ids, "sk-secret");
-        let LoginStep::ApiKey { key: k } = &m.step else {
+        let (mut m, mut ids) = at_new_key("gw2");
+        type_str(&mut m, &mut ids, "hunter2");
+        let LoginStep::ApiKey { key } = &m.step else {
             panic!("api key step");
         };
-        let shown = masked(k);
-        assert_eq!(shown, "•".repeat(9));
-        assert!(!shown.chars().any(|c| "sk-secret".contains(c)));
+        assert_eq!(masked(key), "•••••••");
         m.key(
             KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
             &mut ids,
@@ -751,42 +985,26 @@ mod tests {
     }
 
     #[test]
-    fn saving_a_key_succeeds_with_a_notice_and_the_unsupported_hint() {
-        let (mut m, mut ids) = at_custom_key();
+    fn saving_a_key_finishes_with_a_notice_and_names_the_provider() {
+        let (mut m, mut ids) = at_new_key("gw2");
         type_str(&mut m, &mut ids, "k");
         press(&mut m, &mut ids, KeyCode::Enter);
-        // Typing while busy is ignored; Esc is not (abandon).
+        // Typing while busy is ignored.
         type_str(&mut m, &mut ids, "zzz");
-        let entries = vec![entry(
-            "my-gateway",
+        let entries = vec![entry_of(
+            "gw2",
+            "keyed",
             AuthSource::Keyring(CredentialKind::ApiKey),
         )];
         let done = m.reply(1, AuthReply::Entries(Ok(entries.clone()))).unwrap();
         assert_eq!(done.entries, entries);
-        assert_eq!(
-            done.notice,
-            format!("Saved API key for my-gateway (api-key). {UNSUPPORTED_HINT}")
-        );
-    }
-
-    #[test]
-    fn anthropic_key_notice_has_no_hint() {
-        let mut ids = ReqIds::default();
-        let mut m = LoginModal::new();
-        press(&mut m, &mut ids, KeyCode::Enter);
-        press(&mut m, &mut ids, KeyCode::Down);
-        press(&mut m, &mut ids, KeyCode::Enter);
-        type_str(&mut m, &mut ids, "k");
-        press(&mut m, &mut ids, KeyCode::Enter);
-        let done = m.reply(1, AuthReply::Entries(Ok(Vec::new()))).unwrap();
-        assert_eq!(done.notice, "Saved API key for anthropic (api-key).");
+        assert_eq!(done.notice, "Saved API key for gw2 (api-key).");
+        assert_eq!(done.signed_in.as_deref(), Some("gw2"));
     }
 
     #[test]
     fn key_save_errors_show_inline_and_allow_retry() {
-        let (mut m, mut ids) = at_custom_key();
-        type_str(&mut m, &mut ids, "bad");
-        press(&mut m, &mut ids, KeyCode::Enter);
+        let (mut m, mut ids) = sent_key();
         assert!(
             m.reply(1, AuthReply::Entries(Err("keyring locked".into())))
                 .is_none()
@@ -806,17 +1024,13 @@ mod tests {
 
     #[test]
     fn oauth_flow_begin_then_code_then_complete() {
-        let mut ids = ReqIds::default();
-        let mut m = LoginModal::new();
-        press(&mut m, &mut ids, KeyCode::Enter); // anthropic
+        let (mut m, mut ids) = modal();
+        press(&mut m, &mut ids, KeyCode::Enter); // work
         let sent = press(&mut m, &mut ids, KeyCode::Enter); // OAuth
-        assert_eq!(
+        assert!(matches!(
             sent,
-            ModalKey::Send(Effect::BeginOAuth {
-                req: 1,
-                provider: "anthropic".into()
-            })
-        );
+            ModalKey::Send(Effect::BeginOAuth { req: 1, .. })
+        ));
         assert!(matches!(m.step, LoginStep::Starting));
 
         assert!(m.reply(1, AuthReply::Oauth(Ok(start()))).is_none());
@@ -830,26 +1044,24 @@ mod tests {
             sent,
             ModalKey::Send(Effect::CompleteOAuth {
                 req: 2,
-                provider: "anthropic".into(),
+                provider: "work".into(),
+                new_kind: None,
                 start: start(),
                 pasted: Secret::new("abc#state-1"),
             })
         );
         assert!(matches!(m.step, LoginStep::SigningIn { .. }));
 
-        let entries = vec![entry(
-            "anthropic",
-            AuthSource::Keyring(CredentialKind::OAuth),
-        )];
+        let entries = vec![entry("work", AuthSource::Keyring(CredentialKind::OAuth))];
         let done = m.reply(2, AuthReply::Entries(Ok(entries.clone()))).unwrap();
         assert_eq!(done.entries, entries);
-        assert_eq!(done.notice, "Signed in to anthropic (oauth).");
+        assert_eq!(done.notice, "Signed in to work (oauth).");
+        assert_eq!(done.signed_in.as_deref(), Some("work"));
     }
 
     #[test]
     fn oauth_errors_show_inline_and_allow_retry() {
-        let mut ids = ReqIds::default();
-        let mut m = LoginModal::new();
+        let (mut m, mut ids) = modal();
         press(&mut m, &mut ids, KeyCode::Enter);
         press(&mut m, &mut ids, KeyCode::Enter);
         m.reply(1, AuthReply::Oauth(Err("no browser".into())));
@@ -887,8 +1099,7 @@ mod tests {
 
     #[test]
     fn dropped_replies_surface_as_errors() {
-        let mut ids = ReqIds::default();
-        let mut m = LoginModal::new();
+        let (mut m, mut ids) = modal();
         press(&mut m, &mut ids, KeyCode::Enter);
         press(&mut m, &mut ids, KeyCode::Enter);
         m.reply(1, AuthReply::Dropped);
@@ -898,14 +1109,13 @@ mod tests {
 
     #[test]
     fn stale_and_mismatched_replies_are_ignored() {
-        let mut ids = ReqIds::default();
-        let mut old = LoginModal::new();
+        let (mut old, mut ids) = modal();
         press(&mut old, &mut ids, KeyCode::Enter);
         press(&mut old, &mut ids, KeyCode::Enter); // BeginOAuth req 1
         assert_eq!(press(&mut old, &mut ids, KeyCode::Esc), ModalKey::Close);
 
         // A new flow starts its own request...
-        let mut new = LoginModal::new();
+        let (mut new, _) = modal();
         press(&mut new, &mut ids, KeyCode::Enter);
         press(&mut new, &mut ids, KeyCode::Enter); // req 2
         // ...and the abandoned flow's late reply must not touch it.
