@@ -760,7 +760,7 @@ mod tests {
     async fn a_given_session_id_is_kept() {
         let provider = Scripted::new(vec![vec![text("hi")]]);
         let (tx, _rx) = mpsc::unbounded_channel();
-        let id = SessionId::parse("abc-123").unwrap();
+        let id = SessionId::parse("01900000-0000-7000-8000-000000000001").unwrap();
         let agent = AgentLoop::new(
             id,
             Arc::new(Fixed::default().with("test", provider.clone())),
@@ -769,13 +769,19 @@ mod tests {
             AgentConfig::new(),
             RuntimeSettings::new(model("test", "m")),
         );
-        assert_eq!(agent.session_id().as_str(), "abc-123");
+        assert_eq!(
+            agent.session_id().as_str(),
+            "01900000-0000-7000-8000-000000000001"
+        );
         let mut history = vec![Message::user("go")];
         agent
             .run(&mut history, &CancellationToken::new())
             .await
             .unwrap();
-        assert_eq!(*provider.sessions.lock().unwrap(), [Some("abc-123".into())]);
+        assert_eq!(
+            *provider.sessions.lock().unwrap(),
+            [Some("01900000-0000-7000-8000-000000000001".into())]
+        );
     }
 
     #[tokio::test]
