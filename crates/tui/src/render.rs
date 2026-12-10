@@ -65,7 +65,7 @@ impl Offscreen {
     ) -> Rendered<'_> {
         let w = width.max(1);
         let h = height.max(1);
-        let overlay_open = !matches!(state.overlay, Overlay::None);
+        let overlay_open = !matches!(state.overlay, Overlay::None | Overlay::Stats { .. });
 
         let visual = state.composer.visual(w.saturating_sub(2) as usize);
         let rows = if overlay_open {
@@ -184,7 +184,7 @@ fn draw_composer(
     };
     f.render_widget(Paragraph::new(lines), inner);
 
-    if matches!(state.overlay, Overlay::None) {
+    if matches!(state.overlay, Overlay::None | Overlay::Stats { .. }) {
         *cursor = Some(Position::new(
             inner.x + (visual.cursor_col as u16).min(inner.width.saturating_sub(1)),
             inner.y + (visual.cursor_row - top) as u16,
@@ -397,6 +397,128 @@ fn skills_lines(skills: &[crate::SkillSummary]) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// Milliseconds with one decimal below 10ms, so sub-millisecond work shows.
+fn harness_label(d: std::time::Duration) -> String {
+    let ms = d.as_secs_f64() * 1000.0;
+    if ms < 10.0 {
+        format!("{ms:.1}ms")
+    } else {
+        format!("{ms:.0}ms")
+    }
+}
+
+fn stats_lines(state: &AppState) -> Vec<Line<'static>> {
+    use crate::stats::{SECTIONS, cache_hit_rate, total_in};
+    let st = &state.stats;
+    let u = &state.usage;
+    let head = |s: &str| {
+        Line::from(Span::styled(
+            s.to_string(),
+            Style::new().add_modifier(Modifier::BOLD),
+        ))
+    };
+    let row = |k: &str, v: String| {
+        Line::from(vec![
+            Span::styled(format!("  {k:<20}"), Style::new().fg(Color::Cyan)),
+            Span::raw(v),
+        ])
+    };
+    let secs = |d: Option<std::time::Duration>| {
+        d.map_or("-".to_string(), |d| format!("{:.2}s", d.as_secs_f64()))
+    };
+    let tps = |t: Option<f64>| t.map_or("-".to_string(), |t| format!("{t:.1} tok/s"));
+    let tok = |n: u64| format_tokens(u32::try_from(n).unwrap_or(u32::MAX));
+    let harness = st.harness_last.map_or(String::new(), |h| {
+        format!(" (harness {})", harness_label(h))
+    });
+    let mut lines = vec![head("Speed")];
+    lines.push(row(
+        "TTFT",
+        format!(
+            "{}{harness} last, {} avg",
+            secs(st.ttft_last),
+            secs(st.ttft_avg())
+        ),
+    ));
+    lines.push(row(
+        "Output speed",
+        format!("{} last, {} avg", tps(st.tps_last), tps(st.tps_avg())),
+    ));
+    lines.push(Line::default());
+    lines.push(head("Tokens"));
+    let input = total_in(u);
+    let output = u64::from(u.output_tokens);
+    lines.push(row(
+        "Total processed",
+        format!(
+            "{} ({} in, {} out)",
+            tok(input + output),
+            tok(input),
+            tok(output)
+        ),
+    ));
+    lines.push(row(
+        "Input breakdown",
+        format!(
+            "{} uncached · {} cache read · {} cache write",
+            format_tokens(u.input_tokens),
+            format_tokens(u.cache_read_tokens),
+            format_tokens(u.cache_write_tokens)
+        ),
+    ));
+    lines.push(row(
+        "Cache hit rate",
+        cache_hit_rate(u).map_or("-".to_string(), |r| format!("{r:.1}%")),
+    ));
+    let current = match (st.latest_in, st.window_of(state.model.as_ref())) {
+        (Some(n), Some(w)) => format!(
+            "{} / {} ({:.1}%)",
+            tok(n),
+            format_tokens(w),
+            n as f64 * 100.0 / f64::from(w.max(1))
+        ),
+        (Some(n), None) => format!("{} / ?", tok(n)),
+        (None, _) => "-".to_string(),
+    };
+    lines.push(row("Current context", current));
+    lines.push(row("Model requests", st.turns.to_string()));
+    let mut calls = format!("{} ({} failed)", st.tool_calls, st.tool_errors);
+    let by_tool: Vec<String> = st
+        .tool_breakdown()
+        .iter()
+        .map(|(name, n)| format!("{name} {n}"))
+        .collect();
+    if !by_tool.is_empty() {
+        calls.push_str(" · ");
+        calls.push_str(&by_tool.join(", "));
+    }
+    lines.push(row("Tool calls", calls));
+    lines.push(Line::default());
+    lines.push(head(
+        "Prompt burn by source (cached / total, in request order)",
+    ));
+    let total: f64 = st.burn.iter().map(|b| b.total).sum();
+    if total <= 0.0 {
+        lines.push(Line::from(Span::styled("  No requests yet.", dim())));
+        return lines;
+    }
+    for (label, b) in SECTIONS.iter().zip(&st.burn) {
+        let share = b.total / total;
+        let bar = "█".repeat((share * 20.0).round() as usize);
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {label:<20}"), Style::new().fg(Color::Cyan)),
+            Span::raw(format!(
+                "{:>6} / {:<6} {:>5.1}% ",
+                tok(b.cached.round() as u64),
+                tok(b.total.round() as u64),
+                share * 100.0
+            )),
+            Span::styled(bar, dim()),
+        ]));
+    }
+    lines
+}
+
 fn help_lines(state: &AppState) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let head = |s: &str| {
@@ -449,6 +571,7 @@ fn want_overlay(state: &AppState, width: u16) -> u16 {
         Overlay::Tools { specs, .. } => boxed(tools_lines(specs).len()),
         Overlay::Skills { .. } => boxed(skills_lines(&state.skills).len()),
         Overlay::Help { .. } => boxed(help_lines(state).len()),
+        Overlay::Stats { .. } => boxed(stats_lines(state).len()),
         Overlay::Approval(_) => 8,
         Overlay::Login(m) => boxed(login_body(m, modal_inner(width)).lines.len()),
         Overlay::Logout(m) => boxed(logout_body(m, modal_inner(width)).lines.len()),
@@ -466,6 +589,7 @@ fn draw_overlay(f: &mut Frame, state: &mut AppState, room: Rect, cursor: &mut Op
         return;
     }
     let help = matches!(state.overlay, Overlay::Help { .. }).then(|| help_lines(state));
+    let stats = matches!(state.overlay, Overlay::Stats { .. }).then(|| stats_lines(state));
     match &mut state.overlay {
         Overlay::None => {}
         Overlay::Models(picker) => draw_model_picker(f, picker, room, cursor),
@@ -477,6 +601,11 @@ fn draw_overlay(f: &mut Frame, state: &mut AppState, room: Rect, cursor: &mut Op
         Overlay::Skills { scroll } => {
             let lines = skills_lines(&state.skills);
             let rows = draw_scroll_box(f, room, " Skills ", lines, scroll, " Esc close ");
+            state.view.overlay_rows = rows;
+        }
+        Overlay::Stats { scroll } => {
+            let lines = stats.unwrap_or_default();
+            let rows = draw_scroll_box(f, room, " Nerd Stats ", lines, scroll, " Esc close ");
             state.view.overlay_rows = rows;
         }
         Overlay::Help { scroll } => {
@@ -1123,6 +1252,60 @@ mod tests {
     use crate::{AuthEntry, CredentialKind};
     use mot_core::AgentEvent;
     use std::path::PathBuf;
+
+    #[test]
+    fn stats_show_totals_cached_prefix_and_tool_counts() {
+        let mut s = state();
+        s.stats.window = Some((s.model.clone().unwrap(), 200_000));
+        s.apply(AgentEvent::TurnStarted {
+            turn: 1,
+            context: mot_core::ContextSizes {
+                tools: 4000,
+                conversation: 4000,
+                ..Default::default()
+            },
+        });
+        s.apply(AgentEvent::RequestSent {
+            harness: std::time::Duration::from_millis(7),
+        });
+        s.apply(AgentEvent::TokenDelta("x".into()));
+        for (id, name) in [("1", "read"), ("2", "read"), ("3", "bash")] {
+            s.apply(AgentEvent::ToolCallStarted {
+                id: id.into(),
+                name: name.into(),
+                input: serde_json::json!({}),
+            });
+            s.apply(AgentEvent::ToolCallFinished {
+                id: id.into(),
+                output: String::new(),
+                is_error: false,
+            });
+        }
+        s.apply(AgentEvent::TurnCompleted {
+            usage: mot_core::Usage {
+                input_tokens: 500,
+                output_tokens: 100,
+                cache_read_tokens: 1000,
+                cache_write_tokens: 500,
+            },
+        });
+        let text: Vec<String> = stats_lines(&s)
+            .iter()
+            .map(|l| l.spans.iter().map(|sp| sp.content.as_ref()).collect())
+            .collect();
+        let all = text.join("\n");
+        assert!(all.contains("2.1k (2.0k in, 100 out)"), "{all}");
+        assert!(all.contains("500 uncached · 1.0k cache read · 500 cache write"));
+        assert!(all.contains("2.0k / 200.0k (1.0%)"));
+        assert!(all.contains("(harness 7.0ms)"));
+        assert!(all.contains("3 (0 failed) · read 2, bash 1"));
+        let tools = text
+            .iter()
+            .position(|l| l.contains("tool definitions"))
+            .unwrap();
+        assert!(text[tools].contains("1.0k / 1.0k"), "{}", text[tools]);
+        assert!(text[tools + 3].contains("conversation") && text[tools + 3].contains("0 / 1.0k"));
+    }
 
     fn state() -> AppState {
         AppState::new(&TuiConfig {

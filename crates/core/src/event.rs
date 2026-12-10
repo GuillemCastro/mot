@@ -6,6 +6,21 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use crate::model_ref::ModelRef;
 use crate::provider::Usage;
 
+/// Bytes of each part of a model request. Consumers estimate tokens from these.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContextSizes {
+    /// The system prompt.
+    pub system: usize,
+    /// Project context message (`AGENTS.md`, skill index).
+    pub project_context: usize,
+    /// Tool definitions.
+    pub tools: usize,
+    /// User and assistant messages, including tool calls.
+    pub conversation: usize,
+    /// Tool results.
+    pub tool_output: usize,
+}
+
 pub type EventSender = UnboundedSender<AgentEvent>;
 
 #[derive(Debug)]
@@ -13,6 +28,13 @@ pub enum AgentEvent {
     /// One model request plus the execution of its tool calls begins.
     TurnStarted {
         turn: u32,
+        /// Rough size of the request about to be sent, by source.
+        context: ContextSizes,
+    },
+    /// The request is about to go out. `harness` is the local time spent since
+    /// the turn began (pruning, tool specs, provider lookup, request assembly).
+    RequestSent {
+        harness: std::time::Duration,
     },
     TokenDelta(String),
     ThinkingDelta(String),

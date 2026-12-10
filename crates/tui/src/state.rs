@@ -21,6 +21,7 @@ use crate::fuzzy::{self, Match};
 use crate::keymap::{Action, Context, Keymap};
 use crate::login::{AuthReply, LoginModal, LogoutModal, ModalKey, ReqIds};
 use crate::mcp::{McpModal, McpReply};
+use crate::stats::Stats;
 use crate::status;
 use crate::{
     AuthEntry, McpAction, McpEntry, McpStatus, OAuthStart, ProviderKind, Secret, SkillSummary,
@@ -128,6 +129,9 @@ pub enum Overlay {
     Help {
         scroll: usize,
     },
+    Stats {
+        scroll: usize,
+    },
     Approval(Approval),
     Login(LoginModal),
     Logout(LogoutModal),
@@ -204,6 +208,7 @@ pub struct AppState {
     pub branch: Option<String>,
     /// Cumulative over the session.
     pub usage: Usage,
+    pub stats: Stats,
     pub busy: bool,
     pub composer: Composer,
     pub overlay: Overlay,
@@ -305,6 +310,7 @@ impl AppState {
             dir_label: status::dir_label(&config.cwd),
             branch: status::git_branch(&config.cwd),
             usage: Usage::default(),
+            stats: Stats::default(),
             busy: false,
             composer: Composer::default(),
             overlay: Overlay::None,
@@ -450,9 +456,14 @@ impl AppState {
             return;
         }
         match event {
-            AgentEvent::TurnStarted { .. } => self.busy = true,
+            AgentEvent::TurnStarted { context, .. } => {
+                self.busy = true;
+                self.stats.turn_started(context);
+            }
+            AgentEvent::RequestSent { harness } => self.stats.request_sent(harness),
             AgentEvent::TokenDelta(text) => {
                 self.busy = true;
+                self.stats.delta();
                 self.thinking_open = false;
                 if self.assistant_open
                     && let Some(Entry {
@@ -469,6 +480,7 @@ impl AppState {
                 }
             }
             AgentEvent::ThinkingDelta(text) => {
+                self.stats.delta();
                 self.busy = true;
                 self.assistant_open = false;
                 if self.thinking_open
@@ -486,6 +498,7 @@ impl AppState {
                 }
             }
             AgentEvent::ToolCallStarted { id, name, input } => {
+                self.stats.tool_started(&id, &name);
                 self.close_streams();
                 self.push(Kind::Tool(ToolEntry {
                     call_id: id,
@@ -502,6 +515,7 @@ impl AppState {
                 output,
                 is_error,
             } => {
+                self.stats.tool_finished(&id, is_error);
                 if let Some(entry) = self
                     .entries
                     .iter_mut()
@@ -531,7 +545,10 @@ impl AppState {
                 });
                 self.show_next_approval();
             }
-            AgentEvent::TurnCompleted { usage } => self.usage.add(&usage),
+            AgentEvent::TurnCompleted { usage } => {
+                self.stats.turn_completed(&usage);
+                self.usage.add(&usage);
+            }
             AgentEvent::ModelChanged(model) => {
                 self.push_notice(format!("Model set to {model}"), false);
                 self.model = Some(model);
@@ -602,6 +619,20 @@ impl AppState {
     // ---- replies from the backend ----------------------------------------
 
     pub fn models_loaded(&mut self, result: Result<Vec<ModelInfo>, String>) {
+        if matches!(self.overlay, Overlay::Stats { .. }) {
+            let window = result.ok().and_then(|models| {
+                let cur = self.model.as_ref()?;
+                models
+                    .iter()
+                    .find(|m| &m.model_ref() == cur)
+                    .and_then(|m| m.context_window)
+                    .map(|w| (cur.clone(), w))
+            });
+            if window.is_some() {
+                self.stats.window = window;
+            }
+            return;
+        }
         let Overlay::Models(picker) = &mut self.overlay else {
             return;
         };
@@ -748,10 +779,23 @@ impl AppState {
     pub fn handle_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let ctx = Context {
             // Overlays have no composer to protect.
-            input_empty: !matches!(self.overlay, Overlay::None) || self.composer.is_empty(),
+            // The stats overlay shares the keyboard with the composer.
+            input_empty: !matches!(self.overlay, Overlay::None | Overlay::Stats { .. })
+                || self.composer.is_empty(),
         };
         if let Some(action) = self.keymap.resolve(&key, ctx) {
             return self.run_action(action);
+        }
+        if let Overlay::Stats { scroll } = &mut self.overlay {
+            // Typing goes to the composer. Only these keys belong to the overlay.
+            let page = self.view.overlay_rows.max(1);
+            match key.code {
+                KeyCode::Esc => self.overlay = Overlay::None,
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(page),
+                KeyCode::PageDown => *scroll += page,
+                _ => return self.main_key(key),
+            }
+            return Vec::new();
         }
         if !matches!(self.overlay, Overlay::None) {
             return self.overlay_key(key);
@@ -839,6 +883,7 @@ impl AppState {
                         "mcp" => Command::Mcp,
                         "login" => Command::Login,
                         "logout" => Command::Logout,
+                        "stats" => Command::NerdStats,
                         "help" => Command::Help,
                         _ => Command::Quit,
                     });
@@ -1005,6 +1050,7 @@ impl AppState {
                 self.flushed_lines = 0;
                 self.needs_screen_clear = true;
                 self.usage = Usage::default();
+                self.stats = Stats::default();
                 self.close_streams();
                 if self.busy {
                     self.busy = false;
@@ -1037,6 +1083,15 @@ impl AppState {
                 let (modal, effect) = LogoutModal::open(&mut self.auth_ids);
                 self.overlay = Overlay::Logout(modal);
                 vec![effect]
+            }
+            Command::NerdStats => {
+                self.overlay = Overlay::Stats { scroll: 0 };
+                // The context window comes from the model list.
+                if self.model.is_some() && self.stats.window_of(self.model.as_ref()).is_none() {
+                    vec![Effect::RequestModels]
+                } else {
+                    Vec::new()
+                }
             }
             Command::Help => {
                 self.overlay = Overlay::Help { scroll: 0 };
@@ -1081,7 +1136,7 @@ impl AppState {
     fn overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let page = self.page().unsigned_abs();
         match &mut self.overlay {
-            Overlay::None => Vec::new(),
+            Overlay::None | Overlay::Stats { .. } => Vec::new(),
             Overlay::Approval(_) => {
                 match key.code {
                     KeyCode::Char('y' | 'Y') | KeyCode::Enter => self.answer_approval(true),
@@ -1269,7 +1324,10 @@ mod tests {
     #[test]
     fn token_deltas_accumulate_into_one_assistant_entry() {
         let mut s = state();
-        s.apply(AgentEvent::TurnStarted { turn: 1 });
+        s.apply(AgentEvent::TurnStarted {
+            turn: 1,
+            context: Default::default(),
+        });
         for t in ["Hel", "lo ", "world"] {
             s.apply(AgentEvent::TokenDelta(t.into()));
         }
@@ -1552,11 +1610,25 @@ mod tests {
     }
 
     #[test]
+    fn the_stats_overlay_lets_you_keep_typing() {
+        let mut s = state();
+        s.overlay = Overlay::Stats { scroll: 0 };
+        type_str(&mut s, "hi");
+        assert!(matches!(s.overlay, Overlay::Stats { .. }));
+        assert_eq!(s.composer.text(), "hi");
+        // Sending a prompt leaves it open, so the numbers stay in view.
+        s.handle_key(key(KeyCode::Enter));
+        assert!(matches!(s.overlay, Overlay::Stats { .. }));
+        s.handle_key(key(KeyCode::Esc));
+        assert!(matches!(s.overlay, Overlay::None));
+    }
+
+    #[test]
     fn typing_a_slash_opens_a_fuzzy_popup_that_closes_after_the_name() {
         let mut s = state();
         assert!(s.popup().is_none());
         type_str(&mut s, "/");
-        assert_eq!(s.popup().unwrap().len(), 10);
+        assert_eq!(s.popup().unwrap().len(), 11);
         type_str(&mut s, "mo");
         let names: Vec<_> = s
             .popup()

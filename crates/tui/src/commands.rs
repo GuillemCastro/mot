@@ -8,7 +8,7 @@ pub struct CommandSpec {
     pub description: &'static str,
 }
 
-pub const COMMANDS: [CommandSpec; 10] = [
+pub const COMMANDS: [CommandSpec; 11] = [
     CommandSpec {
         name: "model",
         description: "Switch the active model",
@@ -42,6 +42,10 @@ pub const COMMANDS: [CommandSpec; 10] = [
         description: "Remove a stored credential",
     },
     CommandSpec {
+        name: "stats",
+        description: "Show timing, token, cache and prompt burn stats",
+    },
+    CommandSpec {
         name: "help",
         description: "Show commands and key bindings",
     },
@@ -73,6 +77,7 @@ pub enum Command {
     },
     Login,
     Logout,
+    NerdStats,
     Help,
     Quit,
 }
@@ -117,6 +122,7 @@ pub fn parse(line: &str) -> Input {
         }),
         "login" => Input::Command(Command::Login),
         "logout" => Input::Command(Command::Logout),
+        "stats" => Input::Command(Command::NerdStats),
         "help" | "?" => Input::Command(Command::Help),
         "quit" | "exit" => Input::Command(Command::Quit),
         other => Input::Unknown(other.to_string()),
@@ -237,8 +243,8 @@ mod tests {
         assert_eq!(
             names(""),
             [
-                "model", "thinking", "clear", "tools", "skills", "mcp", "login", "logout", "help",
-                "quit"
+                "model", "thinking", "clear", "tools", "skills", "mcp", "login", "logout", "stats",
+                "help", "quit"
             ]
         );
         assert_eq!(names("mo"), ["model"]);
@@ -250,7 +256,7 @@ mod tests {
         let t = names("t");
         let has = |range: &[String], n: &str| range.iter().any(|x| x == n);
         assert!(has(&t[..2], "thinking") && has(&t[..2], "tools"));
-        assert_eq!(t.len(), 4);
+        assert_eq!(t.len(), 5);
         assert!(has(&t, "quit") && has(&t, "logout"));
         assert!(names("zzz").is_empty());
     }

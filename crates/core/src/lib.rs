@@ -14,7 +14,7 @@ pub mod session;
 pub mod tool;
 
 pub use agent::{AgentConfig, AgentError, AgentLoop, RunSummary, RuntimeSettings};
-pub use event::{AgentEvent, EventSender};
+pub use event::{AgentEvent, ContextSizes, EventSender};
 pub use message::{ContentBlock, ImageData, Message, ProjectContextInfo, Role};
 pub use model_ref::{ModelRef, ModelRefError};
 pub use provider::{
