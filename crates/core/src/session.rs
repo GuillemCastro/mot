@@ -37,31 +37,26 @@ pub enum SessionError {
 
 /// Identity of a conversation: the session file name and the provider cache key.
 ///
-/// Only characters that are safe in a file name are allowed, so an id can never
+/// Only canonical UUIDv7 strings are allowed, so an id can never
 /// escape the sessions directory.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct SessionId(String);
 
 impl SessionId {
-    /// A fresh id. Fixed-width hex millis keep ids sortable by creation time.
+    /// A fresh UUIDv7. Its leading timestamp keeps ids sortable by creation time.
     pub fn new() -> Self {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let salt = (now.subsec_nanos() ^ std::process::id()) & 0xffff;
-        Self(format!("{:011x}-{:04x}", now.as_millis(), salt))
+        Self(uuid::Uuid::now_v7().hyphenated().to_string())
     }
 
     /// Validate an externally supplied id (for example from `--resume`).
+    /// Only the canonical lowercase hyphenated UUIDv7 form is accepted.
     pub fn parse(s: &str) -> Result<Self, SessionError> {
-        let ok = !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if ok {
-            Ok(Self(s.to_string()))
-        } else {
-            Err(SessionError::InvalidId(s.to_string()))
+        match uuid::Uuid::try_parse(s) {
+            Ok(u) if u.get_version_num() == 7 && u.hyphenated().to_string() == s => {
+                Ok(Self(s.to_string()))
+            }
+            _ => Err(SessionError::InvalidId(s.to_string())),
         }
     }
 
@@ -396,13 +391,32 @@ mod tests {
     }
 
     #[test]
-    fn ids_cannot_escape_the_sessions_dir() {
-        for bad in ["", "../x", "a/b", "a.b", "x\0"] {
+    fn only_canonical_uuidv7_ids_parse() {
+        let v4 = "67e55044-10b1-426f-9247-bb680e5fe0c8";
+        let upper = SessionId::new().as_str().to_uppercase();
+        for bad in [
+            "",
+            "../x",
+            "a/b",
+            "a.b",
+            "x\0",
+            "abc-123",
+            "0190a1b2c3d4-ab12",
+            v4,
+            upper.as_str(),
+        ] {
             assert!(
                 matches!(SessionId::parse(bad), Err(SessionError::InvalidId(_))),
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn new_ids_are_uuidv7() {
+        let id = SessionId::new();
+        let uuid = uuid::Uuid::parse_str(id.as_str()).unwrap();
+        assert_eq!(uuid.get_version_num(), 7);
     }
 
     #[test]
@@ -412,14 +426,16 @@ mod tests {
         assert!(store.list().unwrap().is_empty());
 
         let store = SessionStore::new(dir.path());
-        for id in ["00000000001-aaaa", "00000000003-aaaa", "00000000002-aaaa"] {
+        let ids = [
+            "01900000-0000-7000-8000-000000000001",
+            "01900000-0000-7000-8000-000000000003",
+            "01900000-0000-7000-8000-000000000002",
+        ];
+        for id in ids {
             fs::write(dir.path().join(format!("{id}.jsonl")), "").unwrap();
         }
         fs::write(dir.path().join("ignored.txt"), "").unwrap();
-        assert_eq!(
-            store.list().unwrap(),
-            ["00000000003-aaaa", "00000000002-aaaa", "00000000001-aaaa"]
-        );
+        assert_eq!(store.list().unwrap(), [ids[1], ids[2], ids[0]]);
     }
 
     #[test]
