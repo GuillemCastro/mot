@@ -30,8 +30,9 @@ pub use app::run;
 
 /// Everything the TUI needs to start.
 pub struct TuiConfig {
-    /// Active model, shown in the status bar and marked in `/model`.
-    pub model: ModelRef,
+    /// Active model, shown in the status bar and marked in `/model`. `None`
+    /// when no provider is configured.
+    pub model: Option<ModelRef>,
     /// Active thinking level, reported by `/thinking`.
     pub thinking: ThinkingLevel,
     pub session_id: String,
@@ -39,8 +40,10 @@ pub struct TuiConfig {
     pub cwd: PathBuf,
     /// Conversation to show on startup (`--resume`).
     pub history: Vec<Message>,
-    /// Current credential status of every known provider.
+    /// Current credential status of every configured provider.
     pub auth: Vec<AuthEntry>,
+    /// Provider kinds `/login` can add.
+    pub kinds: Vec<ProviderKind>,
     /// Skills found at startup, listed by `/skills` and activated by
     /// `/skill:<name>`.
     pub skills: Vec<SkillSummary>,
@@ -84,20 +87,25 @@ pub enum UiCommand {
     AuthStatus {
         reply: oneshot::Sender<Vec<AuthEntry>>,
     },
-    /// Store an API key. Replies with the refreshed status of all providers.
+    /// Store an API key, adding the provider first if `new_kind` is set. Replies with the refreshed status of all providers.
     SaveApiKey {
         provider: String,
+        /// Set when `provider` does not exist yet: its kind id. The backend
+        /// adds it to the configuration once the login succeeded.
+        new_kind: Option<String>,
         key: Secret,
         reply: oneshot::Sender<Result<Vec<AuthEntry>, String>>,
     },
     /// Start a browser OAuth flow; the backend also opens the browser.
     BeginOAuth {
         provider: String,
+        new_kind: Option<String>,
         reply: oneshot::Sender<Result<OAuthStart, String>>,
     },
     /// Finish an OAuth flow with the pasted `CODE#STATE`.
     CompleteOAuth {
         provider: String,
+        new_kind: Option<String>,
         start: OAuthStart,
         pasted: Secret,
         reply: oneshot::Sender<Result<Vec<AuthEntry>, String>>,
@@ -219,9 +227,26 @@ pub enum AuthSource {
     None,
 }
 
+/// A kind of provider the user can add from `/login`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderKind {
+    /// Id used in `config.toml`, e.g. `anthropic`.
+    pub id: String,
+    /// Shown in lists, e.g. `Anthropic`.
+    pub label: String,
+    /// Whether it offers a browser login besides API keys.
+    pub oauth: bool,
+    /// Model to start with when this is the first provider.
+    pub default_model: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthEntry {
+    /// Name of the configured provider.
     pub provider: String,
+    /// Id of its [`ProviderKind`]. Empty for a stored login whose provider is
+    /// no longer configured, which only `/logout` shows.
+    pub kind: String,
     pub source: AuthSource,
 }
 
@@ -264,6 +289,7 @@ mod tests {
         let badge = |source| {
             AuthEntry {
                 provider: "p".into(),
+                kind: "anthropic".into(),
                 source,
             }
             .badge()

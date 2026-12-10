@@ -1,7 +1,7 @@
 //! The named providers behind [`ProviderResolver`].
 //!
-//! [`ProviderRegistry`] is built from `[providers.*]` and the built-in
-//! `anthropic`. It constructs each provider the first time it is asked for
+//! [`ProviderRegistry`] is built from `[providers.*]` alone: there are no
+//! built-in providers, `mot login` adds them. It constructs each provider the first time it is asked for
 //! (keyring access never happens at startup) and keeps it. The agent, `/model`
 //! and the web tools all reach providers through it, by name.
 
@@ -15,12 +15,10 @@ use mot_providers::anthropic::AnthropicProvider;
 use mot_providers::credentials::{env_vars, normalize_provider};
 use mot_providers::{AuthFlow, AuthStatus, ConfiguredProvider, CredentialStore};
 
-use crate::auth_service::Reload;
 use crate::config::{Kind, ProviderConfig};
 
-/// Provider of the built-in default model, and the one `mot login` assumes.
-pub const DEFAULT_PROVIDER: &str = "anthropic";
-pub const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-5-5";
+/// What to tell a user who has no provider yet.
+pub const NO_PROVIDERS: &str = "no providers are configured. Run `mot login` to add one";
 
 type Env = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
@@ -31,12 +29,16 @@ pub fn parse_model(names: &[String], id: &str, source: &str) -> Result<ModelRef,
         Ok(model) => model,
         Err(ModelRefError::MissingProvider(_)) => {
             return Err(format!(
-                "{source} {id:?} has no provider. Use <provider>/<model>, e.g. {DEFAULT_PROVIDER}/{}",
+                "{source} {id:?} has no provider. Use <provider>/<model>, e.g. {}/{}",
+                names.first().map_or("<provider>", String::as_str),
                 id.trim_matches('/')
             ));
         }
         Err(e) => return Err(format!("{source} {e}")),
     };
+    if names.is_empty() {
+        return Err(format!("{source} {id:?}: {NO_PROVIDERS}"));
+    }
     if !names.contains(&model.provider) {
         return Err(format!(
             "{source} {id:?}: unknown provider {:?}. Configured providers: {}",
@@ -125,14 +127,15 @@ pub struct Listing {
 }
 
 pub struct ProviderRegistry {
-    specs: BTreeMap<String, ProviderConfig>,
+    /// Grows when `/login` adds a provider.
+    specs: Mutex<BTreeMap<String, ProviderConfig>>,
     store: CredentialStore,
     env: Env,
     built: Mutex<HashMap<String, Built>>,
 }
 
 impl ProviderRegistry {
-    /// The configured providers plus the built-in `anthropic`.
+    /// The configured providers.
     pub fn new(
         configured: BTreeMap<String, ProviderConfig>,
         store: CredentialStore,
@@ -147,16 +150,8 @@ impl ProviderRegistry {
             }
             specs.insert(name, spec);
         }
-        specs
-            .entry(DEFAULT_PROVIDER.to_string())
-            .or_insert(ProviderConfig {
-                kind: Kind::Anthropic,
-                base_url: None,
-                api_key_env: None,
-                web_search_model: None,
-            });
         Ok(Self {
-            specs,
+            specs: Mutex::new(specs),
             store,
             env: Arc::new(|k| std::env::var(k).ok()),
             built: Mutex::default(),
@@ -173,32 +168,51 @@ impl ProviderRegistry {
     }
 
     pub fn kind(&self, name: &str) -> Option<Kind> {
-        self.specs.get(name).map(|s| s.kind)
+        lock(&self.specs).get(name).map(|s| s.kind)
     }
 
-    /// Providers that can sign in with a browser (OAuth).
-    pub fn oauth_providers(&self) -> Vec<String> {
-        self.specs
+    /// Add a provider while running. The name must be valid and free.
+    pub fn add(&self, name: &str, spec: ProviderConfig) -> Result<(), String> {
+        if normalize_provider(name).ok().as_deref() != Some(name) {
+            return Err(format!("invalid provider name {name:?}"));
+        }
+        match lock(&self.specs).entry(name.to_string()) {
+            std::collections::btree_map::Entry::Occupied(_) => {
+                Err(format!("provider {name:?} already exists"))
+            }
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(spec);
+                Ok(())
+            }
+        }
+    }
+
+    /// The model to start with when none is named: the first provider's
+    /// default, or `None` when nothing is configured.
+    pub fn default_model(&self) -> Option<ModelRef> {
+        lock(&self.specs)
             .iter()
-            .filter(|(_, s)| s.kind == Kind::Anthropic)
-            .map(|(n, _)| n.clone())
-            .collect()
+            .next()
+            .map(|(name, s)| ModelRef::new(name, s.kind.default_model()))
     }
 
     /// Environment variables that authenticate `name`, highest priority first.
     pub fn env_vars(&self, name: &str) -> Vec<String> {
-        match self.specs.get(name).and_then(|s| s.api_key_env.clone()) {
+        match lock(&self.specs)
+            .get(name)
+            .and_then(|s| s.api_key_env.clone())
+        {
             Some(var) => vec![var],
             None => env_vars(name),
         }
     }
 
     pub fn configured(&self) -> Vec<ConfiguredProvider> {
-        self.specs
-            .keys()
+        self.names()
+            .into_iter()
             .map(|name| ConfiguredProvider {
-                id: name.clone(),
-                env_vars: self.env_vars(name),
+                env_vars: self.env_vars(&name),
+                id: name,
             })
             .collect()
     }
@@ -210,13 +224,16 @@ impl ProviderRegistry {
 
     /// Whether `name` has native web search and fetch.
     pub fn supports_web(&self, name: &str) -> bool {
-        self.specs.get(name).is_some_and(|s| s.kind.supports_web())
+        lock(&self.specs)
+            .get(name)
+            .is_some_and(|s| s.kind.supports_web())
     }
 
     /// The model `name` uses for web requests: its `web_search_model`, else the
     /// session's model when `name` is the active provider, else a small default.
     pub fn web_model(&self, name: &str, active: &ModelRef) -> String {
-        let Some(spec) = self.specs.get(name) else {
+        let specs = lock(&self.specs);
+        let Some(spec) = specs.get(name) else {
             return String::new();
         };
         spec.web_search_model
@@ -231,7 +248,8 @@ impl ProviderRegistry {
         if let Some(built) = lock(&self.built).get(name) {
             return Ok(built.clone());
         }
-        let Some(spec) = self.specs.get(name).cloned() else {
+        let spec = lock(&self.specs).get(name).cloned();
+        let Some(spec) = spec else {
             return Err(ProviderError::Request(format!(
                 "unknown provider {name:?}. Configured providers: {}",
                 self.names().join(", ")
@@ -339,14 +357,13 @@ impl ProviderResolver for ProviderRegistry {
     }
 
     fn names(&self) -> Vec<String> {
-        self.specs.keys().cloned().collect()
+        lock(&self.specs).keys().cloned().collect()
     }
 }
 
-/// After a login or logout, providers re-read their credentials.
-#[async_trait]
-impl Reload for ProviderRegistry {
-    async fn reload(&self) {
+impl ProviderRegistry {
+    /// After a login or logout, built providers re-read their credentials.
+    pub async fn reload(&self) {
         let built: Vec<Built> = lock(&self.built).values().cloned().collect();
         for b in built {
             b.reload().await;
@@ -552,9 +569,18 @@ mod tests {
     }
 
     #[test]
-    fn provider_names_must_be_valid_and_the_builtin_always_exists() {
+    fn provider_names_must_be_valid_and_nothing_exists_unless_configured() {
         let (r, store) = registry(&[("work-claude", spec(None, None))], &[]);
-        assert_eq!(r.names(), ["anthropic", "work-claude"]);
+        assert_eq!(r.names(), ["work-claude"]);
+        let (none, _) = registry(&[], &[]);
+        assert!(none.names().is_empty() && none.default_model().is_none());
+        assert_eq!(
+            r.default_model(),
+            Some(ModelRef::new(
+                "work-claude",
+                Kind::Anthropic.default_model()
+            ))
+        );
         for bad in ["a/b", "Work", "has space", ""] {
             let err =
                 ProviderRegistry::new([(bad.to_string(), spec(None, None))].into(), store.clone())
@@ -563,12 +589,13 @@ mod tests {
                     .to_string();
             assert!(err.contains("invalid name"), "{bad}: {err}");
         }
-        // A table named `anthropic` overrides the built-in.
-        let (r, _) = registry(
-            &[("anthropic", spec(Some("http://proxy.invalid"), None))],
-            &[],
-        );
-        assert_eq!(r.names(), ["anthropic"]);
+    }
+
+    #[test]
+    fn without_any_provider_a_model_id_says_to_log_in() {
+        let (r, _) = registry(&[], &[]);
+        let err = r.check_model("a/b", "--model").unwrap_err().to_string();
+        assert!(err.contains("mot login"), "{err}");
     }
 
     #[test]
@@ -584,7 +611,7 @@ mod tests {
             .to_string();
         assert_eq!(
             err,
-            "--model \"claude-x\" has no provider. Use <provider>/<model>, e.g. anthropic/claude-x"
+            "--model \"claude-x\" has no provider. Use <provider>/<model>, e.g. work/claude-x"
         );
         let err = r
             .check_model("nope/claude-x", "config.toml model")
@@ -592,7 +619,7 @@ mod tests {
             .to_string();
         assert!(
             err.starts_with("config.toml model \"nope/claude-x\": unknown provider \"nope\"")
-                && err.contains("anthropic, work"),
+                && err.contains("Configured providers: work"),
             "{err}"
         );
         let err = r.check_model("work/", "--model").unwrap_err().to_string();
@@ -614,7 +641,7 @@ mod tests {
         let (r, _) = registry(&[("work", spec(None, None))], &[]);
         let err = r.resolve("nope").await.err().unwrap().to_string();
         assert!(
-            err.contains("unknown provider \"nope\"") && err.contains("anthropic, work"),
+            err.contains("unknown provider \"nope\"") && err.contains("work"),
             "{err}"
         );
     }
@@ -706,10 +733,7 @@ mod tests {
         let (r, _) = registry(&[("work", spec(None, None))], &[]);
         let resolver: Arc<dyn ProviderResolver> = r;
         let err = list_models(&resolver).await.unwrap_err();
-        assert!(
-            err.contains("mot login") && err.contains("anthropic, work"),
-            "{err}"
-        );
+        assert!(err.contains("mot login") && err.contains("work"), "{err}");
     }
 
     #[tokio::test]
@@ -731,7 +755,7 @@ mod tests {
     async fn discovery_with_nobody_signed_in_still_lists_every_provider() {
         let (r, _) = registry(&[("work", spec(Some("http://127.0.0.1:9"), None))], &[]);
         let names: Vec<String> = r.discover().await.into_iter().map(|l| l.provider).collect();
-        assert_eq!(names, ["anthropic", "work"]);
+        assert_eq!(names, ["work"]);
     }
 
     #[test]

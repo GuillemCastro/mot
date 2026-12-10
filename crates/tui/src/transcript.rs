@@ -581,12 +581,14 @@ mod tests {
 
     fn state() -> AppState {
         AppState::new(&TuiConfig {
-            model: mot_core::ModelRef::new("anthropic", "m"),
+            kinds: Vec::new(),
+            model: Some(mot_core::ModelRef::new("anthropic", "m")),
             session_id: "s".into(),
             cwd: PathBuf::from("/work/mot"),
             history: Vec::new(),
             auth: vec![AuthEntry {
                 provider: "anthropic".into(),
+                kind: "anthropic".into(),
                 source: AuthSource::Keyring(CredentialKind::OAuth),
             }],
             thinking: Default::default(),

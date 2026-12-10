@@ -40,8 +40,15 @@ mod tests {
 
     fn providers() -> Arc<dyn Provider> {
         let store = CredentialStore::with_backend(Arc::new(MemoryBackend::default()));
-        let registry = Arc::new(ProviderRegistry::new(Default::default(), store).unwrap());
-        let (_tx, rx) = tokio::sync::watch::channel(ModelRef::new("anthropic", "m"));
+        let work = crate::config::ProviderConfig {
+            kind: crate::config::Kind::Anthropic,
+            base_url: None,
+            api_key_env: None,
+            web_search_model: None,
+        };
+        let registry =
+            Arc::new(ProviderRegistry::new([("work".to_string(), work)].into(), store).unwrap());
+        let (_tx, rx) = tokio::sync::watch::channel(ModelRef::new("work", "m"));
         Arc::new(WebSearch::new(registry, rx))
     }
 

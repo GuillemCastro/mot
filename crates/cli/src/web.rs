@@ -154,20 +154,14 @@ mod tests {
             &[],
         );
         let (w, tx) = web(r, ModelRef::new("zed", "m"));
-        assert_eq!(
-            w.order(&ModelRef::new("zed", "m")),
-            ["zed", "alpha", "anthropic", "mid"]
-        );
+        assert_eq!(w.order(&ModelRef::new("zed", "m")), ["zed", "alpha", "mid"]);
         // Following the conversation's model.
         tx.send_replace(ModelRef::new("mid", "m"));
-        assert_eq!(
-            w.order(&w.active.borrow().clone()),
-            ["mid", "alpha", "anthropic", "zed"]
-        );
+        assert_eq!(w.order(&w.active.borrow().clone()), ["mid", "alpha", "zed"]);
         // An unknown active provider is ignored, not an error.
         assert_eq!(
             w.order(&ModelRef::new("ghost", "m")),
-            ["alpha", "anthropic", "mid", "zed"]
+            ["alpha", "mid", "zed"]
         );
     }
 
@@ -221,9 +215,7 @@ mod tests {
         assert!(matches!(err, ProviderError::Auth(_)), "{err}");
         let msg = err.to_string();
         assert!(
-            msg.contains("web search needs a signed-in provider")
-                && msg.contains("mot login work")
-                && msg.contains("mot login anthropic"),
+            msg.contains("web search needs a signed-in provider") && msg.contains("mot login work"),
             "{msg}"
         );
     }
@@ -249,8 +241,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_web_provider_never_chats_but_advertises_web_support() {
-        let (r, _) = registry(&[], &[]);
-        let (w, _tx) = web(r, ModelRef::new("anthropic", "m"));
+        let (r, _) = registry(&[("work", spec(None, None))], &[]);
+        let (w, _tx) = web(r, ModelRef::new("work", "m"));
         assert!(w.supports_web_search() && w.supports_web_fetch());
         let messages = [mot_core::Message::user("hi")];
         let err = w

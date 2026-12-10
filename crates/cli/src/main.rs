@@ -9,6 +9,7 @@ mod headless;
 mod interactive;
 mod mcp;
 mod models;
+mod provider_setup;
 mod providers;
 mod tools;
 mod update;
@@ -28,7 +29,7 @@ use mot_providers::{AuthFlow, CredentialStore};
 use auth_service::AuthService;
 use config::Config;
 use headless::{Options, Status};
-use providers::{DEFAULT_MODEL, ProviderRegistry};
+use providers::{NO_PROVIDERS, ProviderRegistry};
 use web::WebSearch;
 
 const DEFAULT_MAX_TURNS: u32 = 50;
@@ -158,7 +159,9 @@ fn real_main() -> Result<ExitCode> {
             runtime()?.block_on(auth::login(
                 &flow,
                 &providers,
+                config::default_path().as_deref(),
                 provider.as_deref(),
+                std::io::stdin().is_terminal(),
                 &mut auth::Terminal,
                 &|k| std::env::var(k).ok(),
                 &mut std::io::stdout(),
@@ -173,6 +176,8 @@ fn real_main() -> Result<ExitCode> {
                 &providers,
                 provider.as_deref(),
                 all,
+                std::io::stdin().is_terminal(),
+                &mut auth::Terminal,
                 &|k| std::env::var(k).ok(),
                 &mut std::io::stdout(),
             )?;
@@ -232,6 +237,7 @@ fn headless_mode(
     let mut config = Config::load()?;
     let providers = load_providers(&mut config)?;
     let (model, max_turns, thinking) = resolve(model, max_turns, thinking, config, &providers)?;
+    let model = model.context(NO_PROVIDERS)?;
     let (_active, active_rx) = tokio::sync::watch::channel(model.clone());
     let web = Arc::new(WebSearch::new(providers.clone(), active_rx));
     let cwd = std::env::current_dir().context("cannot determine working directory")?;
@@ -299,18 +305,22 @@ fn interactive_mode(
     let mut config = Config::load()?;
     let providers = load_providers(&mut config)?;
     let (model, max_turns, thinking) = resolve(model, max_turns, thinking, config, &providers)?;
-    let (active, active_rx) = tokio::sync::watch::channel(model.clone());
+    // With no provider there is no model: the web tools see a name that matches
+    // nothing, and the TUI refuses prompts until one is added.
+    let (active, active_rx) = tokio::sync::watch::channel(
+        model
+            .clone()
+            .unwrap_or_else(|| ModelRef::new("none", "none")),
+    );
     let web = Arc::new(WebSearch::new(providers.clone(), active_rx));
     let cwd = std::env::current_dir().context("cannot determine working directory")?;
     let project = agents_md::load_project(&cwd);
     let registry = tools::build_registry(web, project.read_roots);
-    let auth = Arc::new(
-        AuthService::new(
-            Arc::new(AuthFlow::new(CredentialStore::os())),
-            providers.clone(),
-        )
-        .with_providers(providers.configured(), providers.oauth_providers()),
-    );
+    let auth = Arc::new(AuthService::new(
+        Arc::new(AuthFlow::new(CredentialStore::os())),
+        providers.clone(),
+        config::default_path(),
+    ));
     let mcp = mcp::load()?;
     let store = SessionStore::default_location().context("cannot locate the session directory")?;
 
@@ -390,7 +400,7 @@ fn spawn_ctrl_c_handler(cancel: CancellationToken) {
     });
 }
 
-/// The configured providers (plus the built-in `anthropic`) behind one `Provider`.
+/// The configured providers behind one `Provider`.
 fn load_providers(config: &mut Config) -> Result<Arc<ProviderRegistry>> {
     Ok(Arc::new(ProviderRegistry::new(
         std::mem::take(&mut config.providers),
@@ -398,21 +408,23 @@ fn load_providers(config: &mut Config) -> Result<Arc<ProviderRegistry>> {
     )?))
 }
 
-/// Precedence: command line, then config file, then built-in defaults.
+/// Precedence: command line, then config file, then built-in defaults. The model
+/// is `None` only when no provider is configured and none was asked for.
 fn resolve(
     cli_model: Option<String>,
     cli_max_turns: Option<u32>,
     cli_thinking: Option<ThinkingLevel>,
     config: Config,
     providers: &ProviderRegistry,
-) -> Result<(ModelRef, u32, ThinkingLevel)> {
+) -> Result<(Option<ModelRef>, u32, ThinkingLevel)> {
     if config.max_turns == Some(0) {
         bail!("config: max_turns must be at least 1");
     }
     let model = match (cli_model, config.model) {
-        (Some(model), _) => providers.check_model(&model, "--model")?,
-        (None, Some(model)) => providers.check_model(&model, "config.toml model")?,
-        (None, None) => providers.check_model(DEFAULT_MODEL, "default model")?,
+        (Some(model), _) => Some(providers.check_model(&model, "--model")?),
+        (None, Some(model)) => Some(providers.check_model(&model, "config.toml model")?),
+        // `None` while nothing is configured: the TUI starts and asks for `/login`.
+        (None, None) => providers.default_model(),
     };
     Ok((
         model,
@@ -507,7 +519,7 @@ mod tests {
         let p = providers();
         assert_eq!(
             resolve(
-                Some("anthropic/from-cli".into()),
+                Some("work/from-cli".into()),
                 Some(2),
                 Some(ThinkingLevel::High),
                 cfg(),
@@ -515,19 +527,23 @@ mod tests {
             )
             .unwrap(),
             (
-                ModelRef::new("anthropic", "from-cli"),
+                Some(ModelRef::new("work", "from-cli")),
                 2,
                 ThinkingLevel::High
             )
         );
         assert_eq!(
             resolve(None, None, None, cfg(), &p).unwrap(),
-            (ModelRef::new("work", "from-config"), 9, ThinkingLevel::Low)
+            (
+                Some(ModelRef::new("work", "from-config")),
+                9,
+                ThinkingLevel::Low
+            )
         );
         assert_eq!(
             resolve(None, None, None, Config::default(), &p).unwrap(),
             (
-                ModelRef::new("anthropic", "claude-sonnet-5-5"),
+                Some(ModelRef::new("work", "claude-sonnet-5-5")),
                 50,
                 ThinkingLevel::Off
             )
@@ -549,7 +565,7 @@ mod tests {
         assert_eq!(
             err,
             "--model \"claude-sonnet-5-5\" has no provider. Use <provider>/<model>, \
-             e.g. anthropic/claude-sonnet-5-5"
+             e.g. work/claude-sonnet-5-5"
         );
 
         let config = Config {
@@ -577,9 +593,21 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            err.contains("unknown provider \"antropic\"") && err.contains("anthropic, work"),
+            err.contains("unknown provider \"antropic\"")
+                && err.contains("Configured providers: work"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn with_no_provider_and_no_model_resolution_gives_none_for_the_tui_to_handle() {
+        let empty = ProviderRegistry::new(
+            Default::default(),
+            CredentialStore::with_backend(Arc::new(mot_providers::MemoryBackend::default())),
+        )
+        .unwrap();
+        let (model, ..) = resolve(None, None, None, Config::default(), &empty).unwrap();
+        assert_eq!(model, None);
     }
 
     #[test]

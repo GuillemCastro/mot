@@ -21,7 +21,8 @@ use tokio::sync::{RwLock, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
 
 pub struct Options {
-    pub model: ModelRef,
+    /// `None` when no provider is configured.
+    pub model: Option<ModelRef>,
     pub max_turns: u32,
     pub thinking: ThinkingLevel,
     pub system: Option<String>,
@@ -107,6 +108,7 @@ pub async fn run(
         cwd: opts.cwd.clone(),
         history: history.clone(),
         auth: auth_entries,
+        kinds: crate::auth_service::provider_kinds(),
         skills: opts
             .skills
             .iter()
@@ -125,7 +127,7 @@ pub async fn run(
     config.max_turns = opts.max_turns;
     config.system = opts.system;
     config.cwd = opts.cwd;
-    let mut settings = RuntimeSettings::new(opts.model);
+    let mut settings = RuntimeSettings::new(opts.model.unwrap_or_else(|| active.borrow().clone()));
     settings.thinking = opts.thinking;
     let agent = Arc::new(AgentLoop::new(
         session_id,
@@ -343,22 +345,28 @@ impl Backend {
             }
             UiCommand::SaveApiKey {
                 provider,
+                new_kind,
                 key,
                 reply,
             } => self.spawn_auth(reply, move |auth| async move {
-                auth.save_api_key(&provider, key.expose()).await
+                auth.save_api_key(&provider, new_kind.as_deref(), key.expose())
+                    .await
             }),
-            UiCommand::BeginOAuth { provider, reply } => self
-                .spawn_auth(reply, move |auth| async move {
-                    auth.begin_oauth(&provider).await
-                }),
+            UiCommand::BeginOAuth {
+                provider,
+                new_kind,
+                reply,
+            } => self.spawn_auth(reply, move |auth| async move {
+                auth.begin_oauth(&provider, new_kind.as_deref()).await
+            }),
             UiCommand::CompleteOAuth {
                 provider,
+                new_kind,
                 start,
                 pasted,
                 reply,
             } => self.spawn_auth(reply, move |auth| async move {
-                auth.complete_oauth(&provider, &start, pasted.expose())
+                auth.complete_oauth(&provider, new_kind.as_deref(), &start, pasted.expose())
                     .await
             }),
             UiCommand::Logout { provider, reply } => self.spawn_auth(
@@ -1161,23 +1169,10 @@ mod tests {
 
     // ---- credential management ----------------------------------------------------
 
-    use mot_providers::{AuthFlow, CredentialStore, MemoryBackend};
     use mot_tui::{AuthEntry, AuthSource, CredentialKind, Secret};
 
-    struct NoReload;
-
-    #[async_trait]
-    impl crate::auth_service::Reload for NoReload {
-        async fn reload(&self) {}
-    }
-
     fn auth_service() -> Arc<AuthService> {
-        let store = CredentialStore::with_backend(Arc::new(MemoryBackend::default()));
-        Arc::new(
-            AuthService::new(Arc::new(AuthFlow::new(store)), Arc::new(NoReload))
-                .with_env(|_| None)
-                .with_browser(|_| true),
-        )
+        crate::auth_service::for_test(&["anthropic"], None, &[]).0
     }
 
     fn anthropic(entries: &[AuthEntry]) -> AuthSource {
@@ -1200,6 +1195,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         h.send(UiCommand::SaveApiKey {
             provider: "anthropic".into(),
+            new_kind: None,
             key: Secret::new("sk-ant-api03-k"),
             reply: tx,
         });
@@ -1224,6 +1220,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         h.send(UiCommand::BeginOAuth {
             provider: "anthropic".into(),
+            new_kind: None,
             reply: tx,
         });
         let start = rx.await.unwrap().unwrap();
@@ -1232,6 +1229,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         h.send(UiCommand::CompleteOAuth {
             provider: "anthropic".into(),
+            new_kind: None,
             start,
             pasted: Secret::new("code#not-the-state"),
             reply: tx,
@@ -1247,6 +1245,7 @@ mod tests {
         let (tx, rx) = oneshot::channel();
         h.send(UiCommand::SaveApiKey {
             provider: "anthropic".into(),
+            new_kind: None,
             key: Secret::new("k"),
             reply: tx,
         });

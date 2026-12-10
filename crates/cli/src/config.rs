@@ -17,6 +17,41 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Every kind `mot login` can add.
+    pub const ALL: [Kind; 1] = [Kind::Anthropic];
+
+    /// The value of `kind` in `config.toml`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Kind> {
+        Self::ALL.into_iter().find(|k| k.id() == id)
+    }
+
+    /// Shown in the login picker.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Anthropic => "Anthropic",
+        }
+    }
+
+    /// Whether the kind offers a browser login besides API keys.
+    pub fn supports_oauth(self) -> bool {
+        match self {
+            Self::Anthropic => true,
+        }
+    }
+
+    /// Model used when nothing names one.
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::Anthropic => "claude-sonnet-5-5",
+        }
+    }
+
     /// Web tools through the provider's native support.
     pub fn supports_web(self) -> bool {
         match self {
@@ -55,6 +90,18 @@ pub struct ProviderConfig {
     pub web_search_model: Option<String>,
 }
 
+impl ProviderConfig {
+    /// A provider of `kind` with every option at its default.
+    pub fn of(kind: Kind) -> Self {
+        Self {
+            kind,
+            base_url: None,
+            api_key_env: None,
+            web_search_model: None,
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -63,8 +110,7 @@ pub struct Config {
     pub max_turns: Option<u32>,
     /// Reasoning effort: `off`, `low`, `medium`, `high`, `xhigh` or `max`.
     pub thinking: Option<ThinkingLevel>,
-    /// Named providers, alphabetical by name. The built-in `anthropic` exists
-    /// without an entry.
+    /// Named providers, alphabetical by name. There are no built-in ones.
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderConfig>,
 }
@@ -98,6 +144,14 @@ fn config_path(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf>
         None => PathBuf::from(home?).join(".config"),
     };
     Some(base.join("mot").join("config.toml"))
+}
+
+/// The default `config.toml` location.
+pub fn default_path() -> Option<PathBuf> {
+    config_path(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
 }
 
 /// `mcp.toml`, next to `config.toml`.
