@@ -12,6 +12,9 @@ use crate::tool::ToolSpec;
 
 /// Token accounting. Chunks carry *deltas*: the loop sums every `Usage` chunk,
 /// so a provider whose API reports cumulative totals must emit differences.
+/// `input_tokens` counts uncached input only. A provider whose API folds cached
+/// tokens into its prompt count (OpenAI's `prompt_tokens`) must subtract them,
+/// so the total input is `input + cache_read + cache_write`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u32,

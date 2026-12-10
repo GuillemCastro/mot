@@ -17,6 +17,7 @@ mod markdown;
 mod mcp;
 mod render;
 mod state;
+mod stats;
 mod status;
 mod terminal;
 mod transcript;

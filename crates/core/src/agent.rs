@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
-use crate::event::{AgentEvent, EventSender};
+use crate::event::{AgentEvent, ContextSizes, EventSender};
 use crate::message::{ContentBlock, ImageData, Message, Role};
 use crate::model_ref::ModelRef;
 use crate::provider::{
@@ -19,7 +19,7 @@ use crate::provider::{
 use crate::prune::{PrunePolicy, prune_stale_results};
 use crate::registry::ToolRegistry;
 use crate::session::SessionId;
-use crate::tool::ToolContext;
+use crate::tool::{ToolContext, ToolSpec};
 
 /// Fixed for the agent's lifetime.
 #[derive(Debug, Clone)]
@@ -100,6 +100,39 @@ pub struct AgentLoop {
     events: EventSender,
     config: AgentConfig,
     settings: StdRwLock<Arc<RuntimeSettings>>,
+}
+
+/// Byte sizes of the parts of a request, for usage breakdowns.
+fn context_sizes(system: Option<&str>, specs: &[ToolSpec], history: &[Message]) -> ContextSizes {
+    let mut sizes = ContextSizes {
+        system: system.map_or(0, str::len),
+        tools: specs
+            .iter()
+            .map(|s| s.name.len() + s.description.len() + s.input_schema.to_string().len())
+            .sum(),
+        ..ContextSizes::default()
+    };
+    for m in history {
+        let project = m.is_project_context();
+        for b in &m.content {
+            let (n, output) = match b {
+                ContentBlock::Text { text } => (text.len(), false),
+                ContentBlock::Thinking { thinking, .. } => (thinking.len(), false),
+                ContentBlock::ToolUse { name, input, .. } => {
+                    (name.len() + input.to_string().len(), false)
+                }
+                ContentBlock::ToolResult { output, .. } => (output.len(), true),
+            };
+            if project {
+                sizes.project_context += n;
+            } else if output {
+                sizes.tool_output += n;
+            } else {
+                sizes.conversation += n;
+            }
+        }
+    }
+    sizes
 }
 
 impl AgentLoop {
@@ -200,13 +233,17 @@ impl AgentLoop {
                 return Err(AgentError::MaxTurns(self.config.max_turns));
             }
             turns += 1;
-            self.emit(AgentEvent::TurnStarted { turn: turns });
+            let turn_began = std::time::Instant::now();
 
             // Old tool results the model no longer needs only cost tokens.
             prune_stale_results(history, &self.config.prune);
 
             // Re-read each turn so tools registered mid-run become visible.
             let specs = self.registry.read().await.specs();
+            self.emit(AgentEvent::TurnStarted {
+                turn: turns,
+                context: context_sizes(self.config.system.as_deref(), &specs, history),
+            });
             // One snapshot per turn: model and thinking can't change halfway
             // through building a request.
             let settings = self.settings();
@@ -226,6 +263,9 @@ impl AgentLoop {
                 thinking: settings.thinking,
                 session_id: Some(self.session_id.as_str()),
             };
+            self.emit(AgentEvent::RequestSent {
+                harness: turn_began.elapsed(),
+            });
             let stream = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(AgentError::Cancelled),
@@ -1071,6 +1111,7 @@ mod tests {
             .iter()
             .map(|e| match e {
                 AgentEvent::TurnStarted { .. } => "turn_started",
+                AgentEvent::RequestSent { .. } => "request_sent",
                 AgentEvent::TokenDelta(_) => "token",
                 AgentEvent::ThinkingDelta(_) => "thinking",
                 AgentEvent::ToolCallStarted { .. } => "tool_started",
@@ -1086,6 +1127,7 @@ mod tests {
             kinds,
             [
                 "turn_started",
+                "request_sent",
                 "token",
                 "token",
                 "thinking",
@@ -1093,19 +1135,20 @@ mod tests {
                 "tool_finished",
                 "turn_completed",
                 "turn_started",
+                "request_sent",
                 "token",
                 "turn_completed",
                 "run_finished"
             ]
         );
-        match &events[4] {
+        match &events[5] {
             AgentEvent::ToolCallStarted { id, name, input } => {
                 assert_eq!((id.as_str(), name.as_str()), ("call_1", "echo"));
                 assert_eq!(input, &json!({"text":"hi"}));
             }
             e => panic!("unexpected {e:?}"),
         }
-        match &events[6] {
+        match &events[7] {
             AgentEvent::TurnCompleted { usage } => assert_eq!(usage.input_tokens, 10),
             e => panic!("unexpected {e:?}"),
         }

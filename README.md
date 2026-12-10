@@ -123,6 +123,7 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 | `/thinking [level]` | show or set the thinking level (`off`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `/clear` | clear the conversation and start a new session |
 | `/tools` | list the registered tools |
+| `/stats` | show TTFT, tokens/s, token counts, cache hit rate and prompt burn by source |
 | `/login` | sign in to a provider, or add a new one (same steps as `mot login`) |
 | `/logout` | remove a stored credential |
 | `/help` | show commands and key bindings |
