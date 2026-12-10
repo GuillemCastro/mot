@@ -33,6 +33,8 @@ pub const NO_PROVIDER: &str = "No provider. Run /login to add one";
 /// Shown on startup when the active provider has no credential.
 const NOT_SIGNED_IN: &str = "Not signed in. Type /login to authenticate.";
 const HINT_TTL: Duration = Duration::from_secs(3);
+/// How often the git branch in the status bar is re-read.
+const BRANCH_REFRESH: Duration = Duration::from_secs(3);
 
 pub type EntryId = u64;
 
@@ -206,6 +208,9 @@ pub struct AppState {
     pub session_id: String,
     pub dir_label: String,
     pub branch: Option<String>,
+    cwd: std::path::PathBuf,
+    branch_checked: Instant,
+    window_asked: Option<ModelRef>,
     /// Cumulative over the session.
     pub usage: Usage,
     pub stats: Stats,
@@ -309,6 +314,9 @@ impl AppState {
             session_id: config.session_id.clone(),
             dir_label: status::dir_label(&config.cwd),
             branch: status::git_branch(&config.cwd),
+            cwd: config.cwd.clone(),
+            branch_checked: Instant::now(),
+            window_asked: None,
             usage: Usage::default(),
             stats: Stats::default(),
             busy: false,
@@ -609,7 +617,48 @@ impl AppState {
             self.hint = None;
             changed = true;
         }
+        if now.duration_since(self.branch_checked) >= BRANCH_REFRESH {
+            self.branch_checked = now;
+            let branch = status::git_branch(&self.cwd);
+            if branch != self.branch {
+                self.branch = branch;
+                changed = true;
+            }
+        }
         changed
+    }
+
+    /// Whether the status bar needs the context window of the active model
+    /// and has not asked for it yet.
+    pub fn wants_window(&mut self) -> bool {
+        let Some(model) = &self.model else {
+            return false;
+        };
+        if self.stats.window_of(Some(model)).is_some() || self.window_asked.as_ref() == Some(model)
+        {
+            return false;
+        }
+        self.window_asked = Some(model.clone());
+        true
+    }
+
+    /// `current / total (pct%)` of the context, for the status bar.
+    pub fn context_label(&self) -> String {
+        let Some(n) = self.stats.latest_in else {
+            return String::new();
+        };
+        match self.stats.window_of(self.model.as_ref()) {
+            Some(w) => format!(
+                "{} / {} ({:.1}%)",
+                crate::render::format_tokens(u32::try_from(n).unwrap_or(u32::MAX)),
+                crate::render::format_tokens(w),
+                n as f64 * 100.0 / f64::from(w.max(1))
+            ),
+            None => format!(
+                "{} / ?",
+                crate::render::format_tokens(u32::try_from(n).unwrap_or(u32::MAX))
+            ),
+        }
     }
 
     fn set_hint(&mut self, text: impl Into<String>) {
@@ -619,7 +668,7 @@ impl AppState {
     // ---- replies from the backend ----------------------------------------
 
     pub fn models_loaded(&mut self, result: Result<Vec<ModelInfo>, String>) {
-        if matches!(self.overlay, Overlay::Stats { .. }) {
+        if !matches!(self.overlay, Overlay::Models(_)) {
             let window = result.ok().and_then(|models| {
                 let cur = self.model.as_ref()?;
                 models
@@ -1050,7 +1099,9 @@ impl AppState {
                 self.flushed_lines = 0;
                 self.needs_screen_clear = true;
                 self.usage = Usage::default();
+                let window = self.stats.window.take();
                 self.stats = Stats::default();
+                self.stats.window = window;
                 self.close_streams();
                 if self.busy {
                     self.busy = false;
