@@ -7,12 +7,13 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mot_core::{
     AgentConfig, AgentError, AgentEvent, AgentLoop, CancellationToken, Message, ModelRef,
     ProviderResolver, RuntimeSettings, SessionId, ThinkingLevel, ToolRegistry, Usage,
 };
+use serde::Serialize;
 use tokio::sync::{RwLock, mpsc::UnboundedReceiver};
 
 pub struct Options {
@@ -24,6 +25,8 @@ pub struct Options {
     /// Project instructions, sent before the prompt.
     pub context: Option<Message>,
     pub registry: ToolRegistry,
+    /// Optional JSONL trace sink for structured observability and benchmarking.
+    pub trace: Option<Box<dyn Write + Send>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,8 +39,95 @@ pub enum Status {
 struct Consumed<O, E> {
     out: O,
     err: E,
+    trace: Option<TraceSink>,
     /// Last byte written to `out` was not a newline.
     mid_line: bool,
+}
+
+struct TraceSink {
+    writer: Box<dyn Write + Send>,
+    start: Instant,
+}
+
+impl TraceSink {
+    fn new(writer: Box<dyn Write + Send>, start: Instant) -> Self {
+        Self { writer, start }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn emit(&mut self, record: &TraceRecord<'_>) {
+        if let Ok(line) = serde_json::to_string(record) {
+            let _ = writeln!(self.writer, "{line}");
+            let _ = self.writer.flush();
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TraceRecord<'a> {
+    RunStarted {
+        ts_ms: u64,
+        ts_unix_ms: u64,
+        model: &'a str,
+        prompt: &'a str,
+    },
+    TurnStarted {
+        ts_ms: u64,
+        turn: u32,
+    },
+    FirstToken {
+        ts_ms: u64,
+        turn: u32,
+        kind: &'a str,
+    },
+    AssistantMessage {
+        ts_ms: u64,
+        turn: u32,
+        text: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        thinking: &'a str,
+    },
+    ToolCallStarted {
+        ts_ms: u64,
+        turn: u32,
+        id: &'a str,
+        name: &'a str,
+        input: &'a serde_json::Value,
+    },
+    ToolCallFinished {
+        ts_ms: u64,
+        turn: u32,
+        id: &'a str,
+        output: &'a str,
+        is_error: bool,
+        duration_ms: u64,
+    },
+    TurnCompleted {
+        ts_ms: u64,
+        turn: u32,
+        usage: Usage,
+    },
+    Error {
+        ts_ms: u64,
+        message: &'a str,
+    },
+    RunFinished {
+        ts_ms: u64,
+        status: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
+    },
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 /// Run `opts.prompt` to completion. Replies go to `out`; errors and the usage
@@ -53,10 +143,21 @@ where
     O: Write + Send + 'static,
     E: Write + Send + 'static,
 {
+    let run_start = Instant::now();
+    let mut trace = opts.trace.map(|w| TraceSink::new(w, run_start));
+    if let Some(ref mut t) = trace {
+        t.emit(&TraceRecord::RunStarted {
+            ts_ms: 0,
+            ts_unix_ms: unix_ms(),
+            model: &opts.model,
+            prompt: &opts.prompt,
+        });
+    }
+
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let consumer = {
         let cancel = cancel.clone();
-        std::thread::spawn(move || consume(rx, out, err, &cancel))
+        std::thread::spawn(move || consume(rx, out, err, trace, &cancel))
     };
 
     let mut config = AgentConfig::new();
@@ -85,25 +186,39 @@ where
     };
     // A failed write to stdout (closed pipe) cancels the run; exit quietly.
     let broken_pipe = cancel.is_cancelled() && !matches!(result, Err(AgentError::Cancelled));
-    match &result {
-        _ if broken_pipe => Status::Failed,
+    let (status, total_usage) = match &result {
+        _ if broken_pipe => (Status::Failed, None),
         Ok(summary) => {
             if c.mid_line {
                 let _ = c.out.write_all(b"\n");
                 let _ = c.out.flush();
             }
             let _ = writeln!(c.err, "{}", format_usage(&summary.usage));
-            Status::Ok
+            (Status::Ok, Some(summary.usage))
         }
-        Err(AgentError::Cancelled) => Status::Cancelled,
-        Err(_) => Status::Failed, // already reported via AgentEvent::Error
+        Err(AgentError::Cancelled) => (Status::Cancelled, None),
+        Err(_) => (Status::Failed, None), // already reported via AgentEvent::Error
+    };
+    if let Some(ref mut t) = c.trace {
+        let status_str = match status {
+            Status::Ok => "ok",
+            Status::Cancelled => "cancelled",
+            Status::Failed => "failed",
+        };
+        t.emit(&TraceRecord::RunFinished {
+            ts_ms: t.elapsed_ms(),
+            status: status_str,
+            usage: total_usage,
+        });
     }
+    status
 }
 
 fn consume<O: Write, E: Write>(
     mut rx: UnboundedReceiver<AgentEvent>,
     mut out: O,
     mut err: E,
+    mut trace: Option<TraceSink>,
     cancel: &CancellationToken,
 ) -> Consumed<O, E> {
     let mut mid_line = false;
@@ -111,6 +226,27 @@ fn consume<O: Write, E: Write>(
     let mut thinking = false;
     let mut broken = false;
     let mut started: HashMap<String, Instant> = HashMap::new();
+    let mut current_turn: u32 = 0;
+    let mut turn_first_token_emitted = false;
+    let mut turn_text = String::new();
+    let mut turn_thinking = String::new();
+
+    let flush_assistant =
+        |trace: &mut Option<TraceSink>, turn: u32, text: &mut String, thinking_buf: &mut String| {
+            if !text.is_empty() || !thinking_buf.is_empty() {
+                if let Some(t) = trace.as_mut() {
+                    t.emit(&TraceRecord::AssistantMessage {
+                        ts_ms: t.elapsed_ms(),
+                        turn,
+                        text,
+                        thinking: thinking_buf,
+                    });
+                }
+                text.clear();
+                thinking_buf.clear();
+            }
+        };
+
     while let Some(event) = rx.blocking_recv() {
         // Status and error lines go to stderr; first end any partial reply
         // line on stdout so the two streams don't interleave mid-line.
@@ -125,7 +261,32 @@ fn consume<O: Write, E: Write>(
             thinking = false;
         }
         match event {
+            AgentEvent::TurnStarted { turn } => {
+                current_turn = turn;
+                turn_first_token_emitted = false;
+                turn_text.clear();
+                turn_thinking.clear();
+                if let Some(ref mut t) = trace {
+                    t.emit(&TraceRecord::TurnStarted {
+                        ts_ms: t.elapsed_ms(),
+                        turn,
+                    });
+                }
+            }
             AgentEvent::ThinkingDelta(s) if !broken => {
+                if !turn_first_token_emitted && !s.is_empty() {
+                    turn_first_token_emitted = true;
+                    if let Some(ref mut t) = trace {
+                        t.emit(&TraceRecord::FirstToken {
+                            ts_ms: t.elapsed_ms(),
+                            turn: current_turn,
+                            kind: "thinking",
+                        });
+                    }
+                }
+                if trace.is_some() {
+                    turn_thinking.push_str(&s);
+                }
                 if !thinking {
                     break_line(&mut out, &mut mid_line);
                     let _ = write_flush(&mut err, b"[thinking] ");
@@ -134,6 +295,19 @@ fn consume<O: Write, E: Write>(
                 let _ = write_flush(&mut err, s.as_bytes());
             }
             AgentEvent::TokenDelta(s) if !broken => {
+                if !turn_first_token_emitted && !s.is_empty() {
+                    turn_first_token_emitted = true;
+                    if let Some(ref mut t) = trace {
+                        t.emit(&TraceRecord::FirstToken {
+                            ts_ms: t.elapsed_ms(),
+                            turn: current_turn,
+                            kind: "text",
+                        });
+                    }
+                }
+                if trace.is_some() {
+                    turn_text.push_str(&s);
+                }
                 if write_flush(&mut out, s.as_bytes()).is_err() {
                     broken = true;
                     cancel.cancel();
@@ -142,6 +316,16 @@ fn consume<O: Write, E: Write>(
                 }
             }
             AgentEvent::ToolCallStarted { id, name, input } if !broken => {
+                flush_assistant(&mut trace, current_turn, &mut turn_text, &mut turn_thinking);
+                if let Some(ref mut t) = trace {
+                    t.emit(&TraceRecord::ToolCallStarted {
+                        ts_ms: t.elapsed_ms(),
+                        turn: current_turn,
+                        id: &id,
+                        name: &name,
+                        input: &input,
+                    });
+                }
                 break_line(&mut out, &mut mid_line);
                 let _ = writeln!(err, "[{name}] {}", describe_call(&name, &input));
                 started.insert(id, Instant::now());
@@ -151,9 +335,22 @@ fn consume<O: Write, E: Write>(
                 output,
                 is_error,
             } if !broken => {
-                let took = started
-                    .remove(&id)
-                    .map(|t| format!(" ({})", format_duration(t.elapsed())))
+                let elapsed = started.remove(&id).map(|t| t.elapsed());
+                if let Some(ref mut t) = trace {
+                    let duration_ms = elapsed
+                        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                        .unwrap_or(0);
+                    t.emit(&TraceRecord::ToolCallFinished {
+                        ts_ms: t.elapsed_ms(),
+                        turn: current_turn,
+                        id: &id,
+                        output: &output,
+                        is_error,
+                        duration_ms,
+                    });
+                }
+                let took = elapsed
+                    .map(|d| format!(" ({})", format_duration(d)))
                     .unwrap_or_default();
                 if is_error {
                     let first = output.lines().next().unwrap_or("");
@@ -162,7 +359,24 @@ fn consume<O: Write, E: Write>(
                     let _ = writeln!(err, "  -> ok{took}");
                 }
             }
+            AgentEvent::TurnCompleted { usage } => {
+                flush_assistant(&mut trace, current_turn, &mut turn_text, &mut turn_thinking);
+                if let Some(ref mut t) = trace {
+                    t.emit(&TraceRecord::TurnCompleted {
+                        ts_ms: t.elapsed_ms(),
+                        turn: current_turn,
+                        usage,
+                    });
+                }
+            }
             AgentEvent::Error(message) if !broken => {
+                flush_assistant(&mut trace, current_turn, &mut turn_text, &mut turn_thinking);
+                if let Some(ref mut t) = trace {
+                    t.emit(&TraceRecord::Error {
+                        ts_ms: t.elapsed_ms(),
+                        message: &message,
+                    });
+                }
                 break_line(&mut out, &mut mid_line);
                 let _ = writeln!(err, "mot: error: {message}");
             }
@@ -173,7 +387,12 @@ fn consume<O: Write, E: Write>(
     if thinking {
         let _ = write_flush(&mut err, b"\n");
     }
-    Consumed { out, err, mid_line }
+    Consumed {
+        out,
+        err,
+        trace,
+        mid_line,
+    }
 }
 
 fn write_flush<W: Write>(w: &mut W, bytes: &[u8]) -> io::Result<()> {
@@ -299,6 +518,7 @@ mod tests {
             system: None,
             context: None,
             registry: ToolRegistry::new(),
+            trace: None,
         }
     }
 
@@ -447,7 +667,13 @@ mod tests {
         tx.send(AgentEvent::Error("boom".into())).unwrap();
         drop(tx);
         let (out, err) = (Shared::default(), Shared::default());
-        let c = consume(rx, out.clone(), err.clone(), &CancellationToken::new());
+        let c = consume(
+            rx,
+            out.clone(),
+            err.clone(),
+            None,
+            &CancellationToken::new(),
+        );
         assert_eq!(out.text(), "partial\n");
         assert_eq!(err.text(), "mot: error: boom\n");
         assert!(!c.mid_line);
@@ -462,7 +688,13 @@ mod tests {
         tx.send(AgentEvent::TokenDelta("answer".into())).unwrap();
         drop(tx);
         let (out, err) = (Shared::default(), Shared::default());
-        consume(rx, out.clone(), err.clone(), &CancellationToken::new());
+        consume(
+            rx,
+            out.clone(),
+            err.clone(),
+            None,
+            &CancellationToken::new(),
+        );
         assert_eq!(out.text(), "answer");
         assert_eq!(err.text(), "[thinking] hmm ok\n");
     }
@@ -510,7 +742,13 @@ mod tests {
             .unwrap();
         drop(tx);
         let (out, err) = (Shared::default(), Shared::default());
-        let c = consume(rx, out.clone(), err.clone(), &CancellationToken::new());
+        let c = consume(
+            rx,
+            out.clone(),
+            err.clone(),
+            None,
+            &CancellationToken::new(),
+        );
 
         // Text streams unbroken except for the line break before the first status line.
         assert_eq!(out.text(), "Searching\nFound it.\n");
@@ -669,5 +907,44 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_usage(&u), "tokens: 1 in, 2 out");
+    }
+
+    #[tokio::test]
+    async fn trace_emits_structured_jsonl_events() {
+        let trace_buf = Shared::default();
+        let mut o = opts();
+        o.trace = Some(Box::new(trace_buf.clone()));
+        let status = run(
+            Arc::new(Fixed(Some(reply(&["Hello", " world"])))),
+            o,
+            CancellationToken::new(),
+            Shared::default(),
+            Shared::default(),
+        )
+        .await;
+        assert_eq!(status, Status::Ok);
+
+        let lines: Vec<serde_json::Value> = trace_buf
+            .text()
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+            .collect();
+        let types: Vec<&str> = lines.iter().map(|v| v["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            types,
+            vec![
+                "run_started",
+                "turn_started",
+                "first_token",
+                "assistant_message",
+                "turn_completed",
+                "run_finished",
+            ]
+        );
+        assert_eq!(lines[0]["model"], "m");
+        assert_eq!(lines[2]["kind"], "text");
+        assert_eq!(lines[3]["text"], "Hello world");
+        assert_eq!(lines[4]["usage"]["input_tokens"], 12);
+        assert_eq!(lines[5]["status"], "ok");
     }
 }

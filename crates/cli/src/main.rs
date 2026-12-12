@@ -16,6 +16,7 @@ mod update;
 mod web;
 
 use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,6 +59,10 @@ struct Cli {
     /// Reasoning effort: off, low, medium, high, xhigh or max [default: off]
     #[arg(long, value_name = "LEVEL")]
     thinking: Option<ThinkingLevel>,
+
+    /// Write structured JSONL trace events to PATH (headless --prompt mode only)
+    #[arg(long, value_name = "PATH", requires = "prompt")]
+    trace: Option<PathBuf>,
 
     /// Reopen a previous session in the interactive UI
     #[arg(
@@ -141,6 +146,7 @@ fn real_main() -> Result<ExitCode> {
         model,
         max_turns,
         thinking,
+        trace,
         resume,
     } = Cli::parse();
     match (command, prompt) {
@@ -222,7 +228,7 @@ fn real_main() -> Result<ExitCode> {
             runtime()?.block_on(update::run(check, &mut std::io::stdout()))?;
             Ok(ExitCode::SUCCESS)
         }
-        (None, Some(prompt)) => headless_mode(prompt, model, max_turns, thinking),
+        (None, Some(prompt)) => headless_mode(prompt, model, max_turns, thinking, trace),
         (None, None) => interactive_mode(model, max_turns, thinking, resume),
     }
 }
@@ -233,7 +239,23 @@ fn headless_mode(
     model: Option<String>,
     max_turns: Option<u32>,
     thinking: Option<ThinkingLevel>,
+    trace: Option<PathBuf>,
 ) -> Result<ExitCode> {
+    let trace_writer: Option<Box<dyn std::io::Write + Send>> = match trace {
+        Some(path) => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("cannot create trace directory {}", parent.display())
+                })?;
+            }
+            let file = std::fs::File::create(&path)
+                .with_context(|| format!("cannot create trace file {}", path.display()))?;
+            Some(Box::new(std::io::BufWriter::new(file)))
+        }
+        None => None,
+    };
     let mut config = Config::load()?;
     let providers = load_providers(&mut config)?;
     let (model, max_turns, thinking) = resolve(model, max_turns, thinking, config, &providers)?;
@@ -279,6 +301,7 @@ fn headless_mode(
                 system: Some(system_prompt(&cwd)),
                 context: project.message,
                 registry,
+                trace: trace_writer,
             },
             cancel,
             std::io::stdout(),

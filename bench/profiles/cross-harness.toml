@@ -1,0 +1,41 @@
+# Cross-harness comparison profile on the exact same Anthropic model.
+# For full Terminal-Bench 2.0 runs, override with `--dataset terminal-bench@2.0`.
+dataset = "bench/tasks/smoke"
+model = "claude-sonnet-4-5-20250929"
+trials = 5
+concurrency = 4
+harbor_project_dir = "bench/harbor"
+
+[[targets]]
+name = "mot"
+binary = "./target/release/mot"
+kind = "mot"
+
+[[targets]]
+name = "claude"
+binary = "claude"
+kind = "claude"
+
+[[targets]]
+name = "pi"
+binary = "pi"
+kind = "pi"
+
+[[targets]]
+name = "omp"
+binary = "omp"
+kind = "omp"
+
+[[targets]]
+name = "agy"
+binary = "agy"
+kind = "agy"
+
+[perf]
+warmup = 3
+boot_runs = 30
+ttft_runs = 15
+tui_runs = 10
+mock_ttft = true
+live_ttft = false
+tui_paint = true

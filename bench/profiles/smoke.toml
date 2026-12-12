@@ -1,0 +1,20 @@
+# Fast dev-loop smoke profile for iterating on `mot` changes.
+dataset = "bench/tasks/smoke"
+model = "claude-sonnet-4-5-20250929"
+trials = 3
+concurrency = 4
+harbor_project_dir = "bench/harbor"
+
+[[targets]]
+name = "mot"
+binary = "./target/release/mot"
+kind = "mot"
+
+[perf]
+warmup = 3
+boot_runs = 30
+ttft_runs = 15
+tui_runs = 10
+mock_ttft = true
+live_ttft = false
+tui_paint = true
