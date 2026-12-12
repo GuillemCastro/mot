@@ -64,7 +64,7 @@ vt100 = "0.16"
 keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "linux-native", "crypto-rust"] }
 sha2 = "0.10"
 base64 = "0.23"
-rand = "0.9"
+rand = "0.10"
 minisign-verify = "0.3"
 rpassword = "7"
 
