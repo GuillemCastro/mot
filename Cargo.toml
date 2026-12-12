@@ -63,7 +63,7 @@ vt100 = "0.16"
 # macOS Keychain, Windows Credential Manager, Linux keyutils + Secret Service.
 keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "linux-native", "crypto-rust"] }
 sha2 = "0.10"
-base64 = "0.22"
+base64 = "0.23"
 rand = "0.9"
 minisign-verify = "0.3"
 rpassword = "7"

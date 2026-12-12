@@ -1826,7 +1826,7 @@ name = "mot-providers"
 version = "0.2.2"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "eventsource-stream",
  "futures-util",
  "keyring",
@@ -1871,7 +1871,7 @@ name = "mot-tools-mcp"
 version = "0.2.2"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "eventsource-stream",
  "futures-util",
  "mot-core",
