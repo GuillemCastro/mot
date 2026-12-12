@@ -5,7 +5,7 @@ updates:
     schedule:
       interval: weekly
     commit-message:
-      prefix: "build(deps)"
+      prefix: "chore(deps)"
     groups:
       cargo-minor-patch:
         update-types:
