@@ -828,6 +828,17 @@ mod tests {
         assert_eq!(r.env_vars("openai"), ["OPENAI_API_KEY"]);
     }
 
+    #[test]
+    fn the_openai_default_models_are_in_the_catalog() {
+        let models = mot_providers::openai::OpenAiProvider::new("k").builtin_models();
+        for id in [
+            Kind::OpenAi.default_model(),
+            Kind::OpenAi.default_web_model(),
+        ] {
+            assert!(models.iter().any(|m| m.id == id), "{id} is not listed");
+        }
+    }
+
     #[tokio::test]
     async fn an_openai_provider_without_a_key_says_how_to_sign_in() {
         let (r, store) = registry(&[("openai", openai_spec())], &[]);

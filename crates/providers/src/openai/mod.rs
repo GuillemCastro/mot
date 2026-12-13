@@ -4,6 +4,7 @@
 //! [`with_base_url`](OpenAiProvider::with_base_url). OpenAI-only request
 //! fields are sent to the official endpoint only (see `request::build_body`).
 
+mod catalog;
 mod efforts;
 mod request;
 mod signature;
@@ -22,25 +23,6 @@ use crate::http::{error_chain, send};
 pub const PROVIDER_ID: &str = "openai";
 
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
-
-/// Models offered until the provider can list them from the API.
-const BUILTIN_MODELS: [&str; 15] = [
-    "gpt-6.3-astra",
-    "gpt-6.2-sol",
-    "gpt-6.2-astra",
-    "gpt-6.1-terra",
-    "gpt-6.1-sol",
-    "gpt-6-luna",
-    "gpt-6-sol",
-    "gpt-6-astra",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-5.6-luna",
-    "gpt-5.5",
-    "gpt-5.5-pro",
-    "gpt-5.4",
-    "gpt-5.4-mini",
-];
 
 /// The request and stream format of an endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,19 +167,21 @@ impl OpenAiProvider {
         }
     }
 
-    /// The models offered without asking the API.
+    /// The models offered in pickers, from the built-in catalog. Other ids
+    /// can be typed. A custom endpoint has no catalog, so it lists none.
     pub fn builtin_models(&self) -> Vec<ModelInfo> {
         if !self.native() {
             return Vec::new();
         }
-        BUILTIN_MODELS
+        catalog::MODELS
             .iter()
-            .map(|id| ModelInfo {
-                id: (*id).to_string(),
-                display_name: (*id).to_string(),
+            .filter(|m| m.listed)
+            .map(|m| ModelInfo {
+                id: m.id.to_string(),
+                display_name: m.name.to_string(),
                 provider: self.id.clone(),
-                context_window: None,
-                max_output_tokens: None,
+                context_window: Some(m.context),
+                max_output_tokens: Some(m.max_output),
             })
             .collect()
     }
@@ -437,10 +421,23 @@ mod tests {
     }
 
     #[test]
-    fn builtin_models_are_listed_for_the_official_endpoint_only() {
+    fn builtin_models_carry_limits_and_skip_unlisted_ones() {
         let official = OpenAiProvider::new("k").builtin_models();
-        assert!(official.iter().any(|m| m.id == "gpt-6.2-sol"));
         assert!(official.iter().all(|m| m.provider == "openai"));
+        let sol = official.iter().find(|m| m.id == "gpt-6.2-sol").unwrap();
+        assert_eq!(sol.display_name, "GPT-6.2 Sol");
+        assert_eq!(sol.context_window, Some(1_050_000));
+        assert_eq!(sol.max_output_tokens, Some(128_000));
+        assert!(
+            official.iter().all(|m| !m.id.ends_with("-healthcare")),
+            "restricted variants are not listed"
+        );
+        // Newest first, so the picker leads with current models.
+        assert_eq!(official[0].id, "gpt-6.3-astra");
+    }
+
+    #[test]
+    fn a_custom_endpoint_lists_no_builtin_models() {
         let custom = OpenAiProvider::new("k").with_base_url("http://localhost:1/v1");
         assert!(custom.builtin_models().is_empty());
     }

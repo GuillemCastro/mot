@@ -1,10 +1,12 @@
 //! Which `reasoning.effort` values each OpenAI model accepts.
 //!
 //! The API answers an unsupported value with a 400, so requests only carry
-//! values from this table. Models that are not listed get no `reasoning`
-//! field at all.
+//! values from the generated catalog (`catalog.rs`). Models that are not in it
+//! get no `reasoning` field at all.
 
 use mot_core::ThinkingLevel;
+
+use super::catalog;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Effort {
@@ -31,42 +33,24 @@ impl Effort {
 
 use Effort::{High, Low, Max, Medium, None as NoEffort, XHigh};
 
-const NONE_TO_XHIGH: &[Effort] = &[NoEffort, Low, Medium, High, XHigh];
-const NONE_TO_MAX: &[Effort] = &[NoEffort, Low, Medium, High, XHigh, Max];
-const LOW_TO_MAX: &[Effort] = &[Low, Medium, High, XHigh, Max];
-const PRO: &[Effort] = &[Medium, High, XHigh];
-
-/// Model id prefixes, matched on a `-` boundary so dated snapshots
-/// (`gpt-5.5-2026-04-23`) follow their family. The longest match wins, which
-/// lets `gpt-5.5-pro` override `gpt-5.5`.
-const TABLE: &[(&str, &[Effort])] = &[
-    ("gpt-5.2", NONE_TO_XHIGH),
-    ("gpt-5.4", NONE_TO_XHIGH),
-    ("gpt-5.5", NONE_TO_XHIGH),
-    ("gpt-5.2-pro", PRO),
-    ("gpt-5.4-pro", PRO),
-    ("gpt-5.5-pro", PRO),
-    ("gpt-5.6", NONE_TO_MAX),
-    ("gpt-6-sol", NONE_TO_MAX),
-    ("gpt-6-luna", NONE_TO_MAX),
-    ("gpt-6.1-terra", NONE_TO_MAX),
-    ("gpt-6-astra", LOW_TO_MAX),
-    ("gpt-6.1-sol", LOW_TO_MAX),
-    ("gpt-6.2-astra", LOW_TO_MAX),
-    ("gpt-6.2-sol", LOW_TO_MAX),
-    ("gpt-6.3-astra", LOW_TO_MAX),
-];
-
-fn accepted(model: &str) -> Option<&'static [Effort]> {
-    TABLE
+/// The catalog entry for `model`. Ids match as prefixes on a `-` boundary, so
+/// dated snapshots (`gpt-5.5-2026-04-23`) follow their family. The longest
+/// match wins, which lets `gpt-5.5-pro` override `gpt-5.5`.
+pub(super) fn lookup(model: &str) -> Option<&'static catalog::Model> {
+    catalog::MODELS
         .iter()
-        .filter(|(prefix, _)| {
+        .filter(|m| {
             model
-                .strip_prefix(prefix)
+                .strip_prefix(m.id)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
         })
-        .max_by_key(|(prefix, _)| prefix.len())
-        .map(|(_, efforts)| *efforts)
+        .max_by_key(|m| m.id.len())
+}
+
+fn accepted(model: &str) -> Option<&'static [Effort]> {
+    lookup(model)
+        .map(|m| m.efforts)
+        .filter(|efforts| !efforts.is_empty())
 }
 
 /// The effort to request for `level` on `model`, or `None` when the model is
@@ -148,5 +132,36 @@ mod tests {
         assert_eq!(effort("gpt-6-solar", T::High), None);
         assert_eq!(effort("gpt-5.50", T::High), None);
         assert_eq!(effort("", T::High), None);
+    }
+
+    #[test]
+    fn the_catalog_is_well_formed() {
+        let mut seen = std::collections::HashSet::new();
+        for m in catalog::MODELS {
+            assert!(seen.insert(m.id), "duplicate id {}", m.id);
+            assert!(m.context > 0 && m.max_output > 0, "{} has no limits", m.id);
+            assert!(
+                m.efforts.windows(2).all(|w| w[0] < w[1]),
+                "{} efforts are not strictly ascending",
+                m.id
+            );
+        }
+        assert!(catalog::MODELS.iter().any(|m| m.listed));
+    }
+
+    #[test]
+    fn snapshots_and_unlisted_ids_resolve_to_their_catalog_entry() {
+        let family = lookup("gpt-5.5").unwrap();
+        let snapshot = lookup("gpt-5.5-2026-04-23").unwrap();
+        assert_eq!(snapshot.id, family.id);
+        assert_eq!(snapshot.context, family.context);
+        // Unlisted models are still known when typed.
+        let typed = lookup("gpt-6.2-sol-healthcare").unwrap();
+        assert!(!typed.listed);
+        assert_eq!(effort("gpt-6.2-sol-healthcare", T::Off), Some("low"));
+        assert!(
+            lookup("gpt-4.1").is_none(),
+            "deprecated models are not catalogued"
+        );
     }
 }
