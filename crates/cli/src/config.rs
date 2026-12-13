@@ -19,9 +19,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Every kind `mot login` can add. `OpenAi` joins once the login picker
-    /// offers it.
-    pub const ALL: [Kind; 1] = [Kind::Anthropic];
+    /// Every kind `mot login` can add.
+    pub const ALL: [Kind; 2] = [Kind::Anthropic, Kind::OpenAi];
 
     /// The value of `kind` in `config.toml`.
     pub fn id(self) -> &'static str {

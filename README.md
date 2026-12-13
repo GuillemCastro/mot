@@ -76,6 +76,7 @@ cargo install --path crates/cli --locked
 
 ```bash
 mot login        # pick or add a provider, then sign in (Claude Pro/Max OAuth or an API key, kept in the OS keyring)
+                 # for OpenAI, paste an API key
 mot              # opens the terminal UI in the current directory
 ```
 
@@ -168,11 +169,14 @@ thinking = "off"              # reasoning effort: off, low, medium, high, xhigh,
 # Named providers. None exist until you add one: `mot login` creates the entry for you. The name is the <provider>
 # in <provider>/<model> and the keyring account, so you can have several accounts.
 [providers.work-claude]
-kind = "anthropic"                         # only "anthropic" is supported
+kind = "anthropic"                         # "anthropic" or "openai"
 base_url = "https://proxy.example.com"     # optional
 api_key_env = "WORK_CLAUDE_KEY"            # optional: env var holding this provider's key/token
 web_search_model = "claude-haiku-5-5"      # optional: model for web_search/web_fetch
                                            # (default: the session model)
+
+[providers.openai]
+kind = "openai"                            # API key from OPENAI_API_KEY or the keyring
 ```
 
 ### Providers
@@ -180,6 +184,7 @@ web_search_model = "claude-haiku-5-5"      # optional: model for web_search/web_
 | Provider | Auth methods |
 |---|---|
 | `anthropic` | Claude Pro/Max OAuth, API key |
+| `openai` | API key |
 
 <details>
 <summary><b>Environment variables and file locations</b></summary>
@@ -191,6 +196,7 @@ web_search_model = "claude-haiku-5-5"      # optional: model for web_search/web_
 | `ANTHROPIC_OAUTH_TOKEN` | Anthropic subscription OAuth token |
 | `ANTHROPIC_API_KEY` | Anthropic Console API key |
 | `ANTHROPIC_BASE_URL` | Override the API origin for the active provider |
+| `OPENAI_API_KEY` | OpenAI API key |
 | `XDG_CONFIG_HOME` | Config directory base (fallback: `$HOME/.config`) |
 | `XDG_DATA_HOME` | Data directory base (fallback: `$HOME/.local/share`) |
 
