@@ -17,7 +17,11 @@ enum Event {
     #[serde(rename = "response.output_item.added")]
     ItemAdded { output_index: u32, item: Item },
     #[serde(rename = "response.output_item.done")]
-    ItemDone { output_index: u32, item: Item },
+    /// Kept raw: a finished reasoning item is stored whole.
+    ItemDone {
+        output_index: u32,
+        item: serde_json::Value,
+    },
     #[serde(rename = "response.output_text.delta")]
     Text { delta: String },
     #[serde(rename = "response.refusal.delta")]
@@ -54,9 +58,6 @@ enum Item {
     FunctionCall {
         call_id: String,
         name: String,
-        /// Complete on `.done`. Empty on `.added`.
-        #[serde(default)]
-        arguments: String,
     },
     /// Messages, built-in tool calls, ...: nothing to open or close.
     #[serde(other)]
@@ -125,8 +126,9 @@ enum Block {
     ToolUse,
 }
 
-#[derive(Default)]
 pub(super) struct Parser {
+    /// Prefix put in front of each reasoning item stored as a signature.
+    signature_tag: String,
     open: HashMap<u32, Block>,
     /// Tool calls that streamed argument deltas, so `.done` need not repeat them.
     streamed_args: HashSet<u32>,
@@ -135,6 +137,16 @@ pub(super) struct Parser {
 }
 
 impl Parser {
+    pub(super) fn new(signature_tag: String) -> Self {
+        Self {
+            signature_tag,
+            open: HashMap::new(),
+            streamed_args: HashSet::new(),
+            saw_tool_call: false,
+            finished: false,
+        }
+    }
+
     /// Translate one SSE `data:` payload, appending chunks to `out`.
     pub(super) fn handle(
         &mut self,
@@ -161,10 +173,15 @@ impl Parser {
                 }
                 Item::Other => {}
             },
-            Event::ItemDone { output_index, item } => {
-                if let (Some(Block::ToolUse), Item::FunctionCall { arguments, .. }) =
-                    (self.open.remove(&output_index), item)
-                {
+            Event::ItemDone {
+                output_index,
+                mut item,
+            } => match self.open.remove(&output_index) {
+                Some(Block::ToolUse) => {
+                    let arguments = match item.get_mut("arguments").map(serde_json::Value::take) {
+                        Some(serde_json::Value::String(a)) => a,
+                        _ => String::new(),
+                    };
                     // Servers that do not stream arguments send them whole here.
                     if !arguments.is_empty() && !self.streamed_args.remove(&output_index) {
                         out.push(StreamChunk::ToolUseDelta {
@@ -176,7 +193,22 @@ impl Parser {
                         index: output_index,
                     });
                 }
-            }
+                Some(Block::Reasoning) => {
+                    // Without `encrypted_content` the item cannot be replayed
+                    // statelessly, so the block stays unsigned.
+                    let encrypted = item
+                        .get("encrypted_content")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|e| !e.is_empty());
+                    if encrypted {
+                        out.push(StreamChunk::ThinkingSignatureDelta(format!(
+                            "{}{item}",
+                            self.signature_tag
+                        )));
+                    }
+                }
+                None => {}
+            },
             Event::Text { delta } | Event::Refusal { delta } => {
                 if !delta.is_empty() {
                     out.push(StreamChunk::TextDelta(delta));
@@ -268,7 +300,7 @@ struct State<S> {
 
 /// Adapt a raw HTTP body (any chunking) into normalized chunks. Ends after the
 /// terminal `response.*` event. A connection that closes earlier yields an error.
-pub(super) fn chunk_stream<S, B, E>(bytes: S) -> ChunkStream
+pub(super) fn chunk_stream<S, B, E>(bytes: S, signature_tag: String) -> ChunkStream
 where
     S: Stream<Item = Result<B, E>> + Send + 'static,
     B: AsRef<[u8]> + Send + 'static,
@@ -276,7 +308,7 @@ where
 {
     let state = State {
         events: Box::pin(bytes).eventsource(),
-        parser: Parser::default(),
+        parser: Parser::new(signature_tag),
         queue: VecDeque::new(),
         scratch: Vec::new(),
         ended: false,
@@ -324,6 +356,8 @@ where
 mod tests {
     use super::*;
 
+    const TAG: &str = "openai:openai:";
+
     /// Raw SSE text from `(event, json)` pairs.
     fn sse(events: &[(&str, &str)]) -> String {
         events
@@ -338,7 +372,7 @@ mod tests {
             .chunks(split)
             .map(|c| Ok(c.to_vec()))
             .collect();
-        chunk_stream(futures_util::stream::iter(pieces))
+        chunk_stream(futures_util::stream::iter(pieces), TAG.into())
             .collect()
             .await
     }
@@ -636,5 +670,70 @@ mod tests {
     async fn malformed_payloads_are_protocol_errors() {
         let out = run("data: {not json\n\n", 4096).await;
         assert!(matches!(&out[0], Err(ProviderError::Protocol(_))));
+    }
+
+    const ENC_ITEM: &str = r#"{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Because."}],"encrypted_content":"ENC"}"#;
+
+    fn reasoning_events(done_item: &str) -> String {
+        sse(&[
+            (
+                "response.output_item.added",
+                r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}"#,
+            ),
+            (
+                "response.reasoning_summary_text.delta",
+                r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"Because."}"#,
+            ),
+            (
+                "response.output_item.done",
+                &format!(
+                    r#"{{"type":"response.output_item.done","output_index":0,"item":{done_item}}}"#
+                ),
+            ),
+            (
+                "response.completed",
+                r#"{"type":"response.completed","response":{}}"#,
+            ),
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_finished_reasoning_item_is_stored_whole_as_a_tagged_signature() {
+        let chunks = ok(&reasoning_events(ENC_ITEM), 4096).await;
+        assert_eq!(chunks[0], StreamChunk::ThinkingDelta(String::new()));
+        assert_eq!(chunks[1], StreamChunk::ThinkingDelta("Because.".into()));
+        let StreamChunk::ThinkingSignatureDelta(sig) = &chunks[2] else {
+            panic!("expected a signature, got {:?}", chunks[2]);
+        };
+        let json = sig.strip_prefix(TAG).expect("tagged");
+        let stored: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(stored["id"], "rs_1");
+        assert_eq!(stored["encrypted_content"], "ENC");
+        assert_eq!(stored["summary"][0]["text"], "Because.");
+    }
+
+    #[tokio::test]
+    async fn reasoning_without_encrypted_content_is_not_signed() {
+        let item = r#"{"type":"reasoning","id":"rs_1","summary":[]}"#;
+        let chunks = ok(&reasoning_events(item), 4096).await;
+        assert!(
+            chunks
+                .iter()
+                .all(|c| !matches!(c, StreamChunk::ThinkingSignatureDelta(_))),
+            "{chunks:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_signature_carries_the_instances_own_tag() {
+        let raw = reasoning_events(ENC_ITEM);
+        let pieces: Vec<Result<Vec<u8>, std::convert::Infallible>> = vec![Ok(raw.into_bytes())];
+        let chunks: Vec<_> =
+            chunk_stream(futures_util::stream::iter(pieces), "openai:work:".into())
+                .collect::<Vec<_>>()
+                .await;
+        assert!(chunks.iter().any(
+            |c| matches!(c, Ok(StreamChunk::ThinkingSignatureDelta(s)) if s.starts_with("openai:work:{"))
+        ));
     }
 }

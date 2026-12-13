@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::efforts;
+use super::{efforts, signature};
 
 /// Longest `prompt_cache_key` the API accepts.
 const MAX_CACHE_KEY: usize = 64;
@@ -25,6 +25,9 @@ struct Body<'a> {
     reasoning: Option<Reasoning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<String>,
+    /// Asks for `encrypted_content` on reasoning items so they can be replayed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    include: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -46,6 +49,8 @@ struct WireTool<'a> {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Item<'a> {
+    /// A reasoning item stored by an earlier response, sent back as it came.
+    Reasoning(Value),
     Message {
         r#type: &'static str,
         role: &'static str,
@@ -138,8 +143,9 @@ fn function_call_output<'a>(block: &'a ContentBlock) -> Option<Item<'a>> {
 /// The `input` items of one message. Responses input is a flat list: a user
 /// message becomes its tool results (first, as they answer the previous
 /// assistant turn) then its text. An assistant message becomes its text and
-/// tool calls in order. Thinking blocks are not replayed.
-fn items<'a>(role: Role, content: &'a [ContentBlock], out: &mut Vec<Item<'a>>) {
+/// tool calls in order, and its thinking blocks `provider` produced become
+/// reasoning items (see [`reasoning`]).
+fn items<'a>(role: Role, content: &'a [ContentBlock], provider: &str, out: &mut Vec<Item<'a>>) {
     match role {
         Role::System => {}
         Role::User | Role::Tool => {
@@ -155,8 +161,24 @@ fn items<'a>(role: Role, content: &'a [ContentBlock], out: &mut Vec<Item<'a>>) {
         }
         Role::Assistant => {
             let mut texts: Vec<&str> = Vec::new();
-            for block in content {
+            for (i, block) in content.iter().enumerate() {
                 match block {
+                    ContentBlock::Thinking {
+                        signature: Some(stored),
+                        ..
+                    } => {
+                        // The API rejects a reasoning item with nothing after
+                        // it, which an aborted turn leaves behind.
+                        let followed = content[i + 1..].iter().any(|b| {
+                            matches!(b, ContentBlock::Text { .. } | ContentBlock::ToolUse { .. })
+                        });
+                        if let Some(item) = followed.then(|| reasoning(stored, provider)).flatten()
+                        {
+                            out.extend(message("assistant", "output_text", &texts));
+                            texts.clear();
+                            out.push(item);
+                        }
+                    }
                     ContentBlock::Text { text } => texts.push(text),
                     ContentBlock::ToolUse { id, name, input } => {
                         out.extend(message("assistant", "output_text", &texts));
@@ -174,6 +196,14 @@ fn items<'a>(role: Role, content: &'a [ContentBlock], out: &mut Vec<Item<'a>>) {
             out.extend(message("assistant", "output_text", &texts));
         }
     }
+}
+
+/// The reasoning item stored in `stored` if `provider` produced it and it
+/// still parses. Anything else is not replayed.
+fn reasoning(stored: &str, provider: &str) -> Option<Item<'static>> {
+    let json = signature::own(stored, provider)?;
+    let item: Value = serde_json::from_str(json).ok()?;
+    (item.get("type").and_then(Value::as_str) == Some("reasoning")).then_some(Item::Reasoning(item))
 }
 
 /// `prompt_cache_key` for a session id: the id itself, or its SHA-256 in hex
@@ -194,10 +224,17 @@ fn cache_key(session_id: &str) -> String {
 /// input as developer messages and tools keep the caller's order, so the
 /// prefix stays byte-stable between turns and the automatic prompt cache hits.
 ///
+/// `provider` is this instance's name: only reasoning items it produced are
+/// replayed.
+///
 /// `native` is true for the official endpoint. Only there are the OpenAI-only
-/// fields sent: `reasoning` (for models in the effort table) and
+/// fields sent: `reasoning` (for models in the effort table), `include` and
 /// `prompt_cache_key`. Other servers may reject them.
-pub(super) fn build_body(request: &ChatRequest<'_>, native: bool) -> serde_json::Result<Vec<u8>> {
+pub(super) fn build_body(
+    request: &ChatRequest<'_>,
+    native: bool,
+    provider: &str,
+) -> serde_json::Result<Vec<u8>> {
     let mut input = Vec::with_capacity(request.messages.len() + 1);
     let system = request.system.into_iter().chain(
         request
@@ -214,7 +251,7 @@ pub(super) fn build_body(request: &ChatRequest<'_>, native: bool) -> serde_json:
         input.extend(message("developer", "input_text", &[text]));
     }
     for m in request.messages {
-        items(m.role, &m.content, &mut input);
+        items(m.role, &m.content, provider, &mut input);
     }
 
     let reasoning = native
@@ -248,6 +285,11 @@ pub(super) fn build_body(request: &ChatRequest<'_>, native: bool) -> serde_json:
             .flatten()
             .filter(|s| !s.is_empty())
             .map(cache_key),
+        include: if native {
+            vec!["reasoning.encrypted_content"]
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -270,7 +312,7 @@ mod tests {
     }
 
     fn body(request: &ChatRequest<'_>, native: bool) -> Value {
-        serde_json::from_slice(&build_body(request, native).unwrap()).unwrap()
+        serde_json::from_slice(&build_body(request, native, "openai").unwrap()).unwrap()
     }
 
     fn user(text: &str) -> Message {
@@ -315,6 +357,7 @@ mod tests {
                 ],
                 "reasoning": {"effort": "low", "summary": "auto"},
                 "prompt_cache_key": "sess-1",
+                "include": ["reasoning.encrypted_content"],
             })
         );
     }
@@ -533,6 +576,7 @@ mod tests {
         let b = body(&r, false);
         assert!(b.get("reasoning").is_none());
         assert!(b.get("prompt_cache_key").is_none());
+        assert!(b.get("include").is_none());
         assert_eq!(b["store"], false);
     }
 
@@ -540,6 +584,133 @@ mod tests {
     fn the_same_request_serializes_identically() {
         let messages = [user("hi")];
         let r = request(&messages, &[]);
-        assert_eq!(build_body(&r, true).unwrap(), build_body(&r, true).unwrap());
+        assert_eq!(
+            build_body(&r, true, "openai").unwrap(),
+            build_body(&r, true, "openai").unwrap()
+        );
+    }
+
+    const ITEM: &str = r#"{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"hm"}],"encrypted_content":"ENC"}"#;
+
+    fn thinking(signature: Option<&str>) -> ContentBlock {
+        ContentBlock::Thinking {
+            thinking: "hm".into(),
+            signature: signature.map(str::to_string),
+        }
+    }
+
+    fn assistant(content: Vec<ContentBlock>) -> Vec<Message> {
+        vec![
+            user("go"),
+            Message {
+                role: Role::Assistant,
+                content,
+            },
+        ]
+    }
+
+    fn types(messages: &[Message], provider: &str) -> Vec<String> {
+        let r = request(messages, &[]);
+        let b: Value = serde_json::from_slice(&build_body(&r, true, provider).unwrap()).unwrap();
+        b["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            // The developer message and the user turn.
+            .skip(2)
+            .map(|i| i["type"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn own_reasoning_is_replayed_whole_before_its_output() {
+        let signed = format!("openai:openai:{ITEM}");
+        let messages = assistant(vec![
+            thinking(Some(&signed)),
+            ContentBlock::Text { text: "ok".into() },
+            tool_use("call_1", "read", json!({})),
+        ]);
+        assert_eq!(
+            types(&messages, "openai"),
+            ["reasoning", "message", "function_call"]
+        );
+        let r = request(&messages, &[]);
+        let b: Value = serde_json::from_slice(&build_body(&r, true, "openai").unwrap()).unwrap();
+        assert_eq!(b["input"][2], serde_json::from_str::<Value>(ITEM).unwrap());
+    }
+
+    #[test]
+    fn reasoning_before_a_tool_call_keeps_its_place() {
+        let signed = format!("openai:openai:{ITEM}");
+        let messages = assistant(vec![
+            ContentBlock::Text { text: "a".into() },
+            thinking(Some(&signed)),
+            tool_use("call_1", "read", json!({})),
+        ]);
+        assert_eq!(
+            types(&messages, "openai"),
+            ["message", "reasoning", "function_call"]
+        );
+    }
+
+    #[test]
+    fn another_providers_reasoning_stays_in_history_but_is_not_sent() {
+        let signed = format!("openai:work:{ITEM}");
+        let messages = assistant(vec![
+            thinking(Some(&signed)),
+            ContentBlock::Text { text: "ok".into() },
+        ]);
+        assert_eq!(types(&messages, "work"), ["reasoning", "message"]);
+        assert_eq!(types(&messages, "openai"), ["message"]);
+        // Anthropic signatures are foreign too.
+        let foreign = assistant(vec![
+            thinking(Some("anthropic:anthropic:SIG")),
+            ContentBlock::Text { text: "ok".into() },
+        ]);
+        assert_eq!(types(&foreign, "openai"), ["message"]);
+    }
+
+    #[test]
+    fn unsigned_or_broken_reasoning_is_not_sent() {
+        for sig in [
+            None,
+            Some("openai:openai:not json"),
+            Some("openai:openai:{\"type\":\"message\"}"),
+        ] {
+            let messages = assistant(vec![
+                thinking(sig),
+                ContentBlock::Text { text: "ok".into() },
+            ]);
+            assert_eq!(types(&messages, "openai"), ["message"], "{sig:?}");
+        }
+    }
+
+    #[test]
+    fn reasoning_with_no_output_after_it_is_dropped() {
+        // An aborted turn leaves a trailing reasoning block. The API rejects it.
+        let signed = format!("openai:openai:{ITEM}");
+        let messages = assistant(vec![thinking(Some(&signed))]);
+        assert_eq!(types(&messages, "openai"), Vec::<String>::new());
+        let before_text = assistant(vec![
+            ContentBlock::Text { text: "a".into() },
+            thinking(Some(&signed)),
+        ]);
+        assert_eq!(types(&before_text, "openai"), ["message"]);
+    }
+
+    #[test]
+    fn every_reasoning_item_of_a_turn_is_replayed_in_order() {
+        let first = format!("openai:openai:{ITEM}");
+        let second = format!("openai:openai:{}", ITEM.replace("rs_1", "rs_2"));
+        let messages = assistant(vec![
+            thinking(Some(&first)),
+            tool_use("c1", "read", json!({})),
+            thinking(Some(&second)),
+            tool_use("c2", "read", json!({})),
+        ]);
+        assert_eq!(
+            types(&messages, "openai"),
+            ["reasoning", "function_call", "reasoning", "function_call"]
+        );
     }
 }
