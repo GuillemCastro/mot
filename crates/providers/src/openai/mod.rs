@@ -6,6 +6,7 @@
 
 mod efforts;
 mod request;
+mod signature;
 mod sse;
 
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -273,7 +274,7 @@ impl Provider for OpenAiProvider {
             )));
         }
         let key = self.api_key()?;
-        let body = request::build_body(&request, self.native())
+        let body = request::build_body(&request, self.native(), &self.id)
             .map_err(|e| ProviderError::Request(format!("cannot encode request: {e}")))?;
         let mut rb = self
             .client()?
@@ -285,7 +286,10 @@ impl Provider for OpenAiProvider {
             rb = rb.bearer_auth(key);
         }
         let response = send(rb).await?;
-        Ok(sse::chunk_stream(response.bytes_stream()))
+        Ok(sse::chunk_stream(
+            response.bytes_stream(),
+            signature::tag(&self.id),
+        ))
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
