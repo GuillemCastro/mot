@@ -196,7 +196,7 @@ kind = "openai"                            # API key from OPENAI_API_KEY or the 
 | `ANTHROPIC_OAUTH_TOKEN` | Anthropic subscription OAuth token |
 | `ANTHROPIC_API_KEY` | Anthropic Console API key |
 | `ANTHROPIC_BASE_URL` | Override the API origin for the active provider |
-| `OPENAI_API_KEY` | OpenAI API key. Other providers read `<NAME>_API_KEY`, or the variable set by `api_key_env` |
+| `OPENAI_API_KEY` | OpenAI API key |
 | `XDG_CONFIG_HOME` | Config directory base (fallback: `$HOME/.config`) |
 | `XDG_DATA_HOME` | Data directory base (fallback: `$HOME/.local/share`) |
 
