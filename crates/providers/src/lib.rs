@@ -5,12 +5,17 @@
 #[cfg(feature = "auth")]
 pub mod credentials;
 
+#[cfg(any(feature = "anthropic", feature = "openai"))]
+mod http;
+
 #[cfg(feature = "anthropic")]
 pub mod anthropic;
 #[cfg(feature = "anthropic")]
 mod auth_flow;
+#[cfg(feature = "openai")]
+pub mod openai;
 
-#[cfg(all(test, feature = "anthropic"))]
+#[cfg(all(test, any(feature = "anthropic", feature = "openai")))]
 mod test_http;
 
 #[cfg(feature = "auth")]

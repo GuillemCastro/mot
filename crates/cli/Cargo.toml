@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 mot-core.workspace = true
-mot-providers = { workspace = true, features = ["anthropic"] }
+mot-providers = { workspace = true, features = ["anthropic", "openai"] }
 mot-tools-coding.workspace = true
 mot-tools-web.workspace = true
 mot-tools-mcp.workspace = true

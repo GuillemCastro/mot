@@ -14,16 +14,20 @@ use serde::Deserialize;
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Anthropic,
+    #[serde(rename = "openai")]
+    OpenAi,
 }
 
 impl Kind {
-    /// Every kind `mot login` can add.
+    /// Every kind `mot login` can add. `OpenAi` joins once the login picker
+    /// offers it.
     pub const ALL: [Kind; 1] = [Kind::Anthropic];
 
     /// The value of `kind` in `config.toml`.
     pub fn id(self) -> &'static str {
         match self {
             Self::Anthropic => "anthropic",
+            Self::OpenAi => "openai",
         }
     }
 
@@ -35,6 +39,7 @@ impl Kind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Anthropic => "Anthropic",
+            Self::OpenAi => "OpenAI",
         }
     }
 
@@ -42,6 +47,7 @@ impl Kind {
     pub fn supports_oauth(self) -> bool {
         match self {
             Self::Anthropic => true,
+            Self::OpenAi => false,
         }
     }
 
@@ -49,6 +55,7 @@ impl Kind {
     pub fn default_model(self) -> &'static str {
         match self {
             Self::Anthropic => "claude-sonnet-5-5",
+            Self::OpenAi => "gpt-6.2-sol",
         }
     }
 
@@ -56,6 +63,8 @@ impl Kind {
     pub fn supports_web(self) -> bool {
         match self {
             Self::Anthropic => true,
+            // Until the native `web_search` tool is wired up.
+            Self::OpenAi => false,
         }
     }
 
@@ -64,8 +73,25 @@ impl Kind {
     pub fn default_web_model(self) -> &'static str {
         match self {
             Self::Anthropic => "claude-haiku-5-5",
+            Self::OpenAi => "gpt-6-luna",
         }
     }
+}
+
+/// Request and stream format of an `openai` provider's server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WireApi {
+    Responses,
+    Chat,
+}
+
+/// Credentials a provider needs, when it needs none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthMode {
+    /// A keyless server (for example a local one): nothing is sent.
+    None,
 }
 
 /// One named provider. The name is its identity: the `<provider>` of
@@ -77,6 +103,12 @@ impl Kind {
 /// base_url = "https://proxy.example.com"   # optional
 /// api_key_env = "WORK_CLAUDE_KEY"          # optional; the keyring is preferred
 /// web_search_model = "claude-haiku-5-5"    # optional; model for web_search / web_fetch
+///
+/// [providers.ollama]
+/// kind = "openai"
+/// base_url = "http://localhost:11434/v1"   # unset = api.openai.com
+/// wire_api = "responses"                   # optional; "chat" when base_url is set
+/// auth = "none"                            # keyless servers
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,6 +120,10 @@ pub struct ProviderConfig {
     pub api_key_env: Option<String>,
     /// A model of this provider, without the `<provider>/` prefix.
     pub web_search_model: Option<String>,
+    /// `openai` only. Defaults to `responses` without a `base_url`, else `chat`.
+    pub wire_api: Option<WireApi>,
+    /// `openai` only. `none` for servers that need no key.
+    pub auth: Option<AuthMode>,
 }
 
 impl ProviderConfig {
@@ -98,6 +134,8 @@ impl ProviderConfig {
             base_url: None,
             api_key_env: None,
             web_search_model: None,
+            wire_api: None,
+            auth: None,
         }
     }
 }
@@ -221,6 +259,8 @@ mod tests {
                 base_url: Some("https://proxy.example.com".into()),
                 api_key_env: Some("WORK_KEY".into()),
                 web_search_model: Some("claude-haiku-5-5".into()),
+                wire_api: None,
+                auth: None,
             }
         );
         assert_eq!(c.providers["personal"].base_url, None);
@@ -266,5 +306,38 @@ mod tests {
             Some(PathBuf::from("/h/.config/mot/config.toml"))
         );
         assert_eq!(config_path(None, None), None);
+    }
+
+    #[test]
+    fn openai_providers_take_wire_api_and_auth() {
+        let c: Config = toml::from_str(
+            r#"
+            [providers.openai]
+            kind = "openai"
+
+            [providers.ollama]
+            kind = "openai"
+            base_url = "http://localhost:11434/v1"
+            wire_api = "responses"
+            auth = "none"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.providers["openai"], ProviderConfig::of(Kind::OpenAi));
+        let ollama = &c.providers["ollama"];
+        assert_eq!(ollama.wire_api, Some(WireApi::Responses));
+        assert_eq!(ollama.auth, Some(AuthMode::None));
+        assert_eq!(
+            ollama.base_url.as_deref(),
+            Some("http://localhost:11434/v1")
+        );
+    }
+
+    #[test]
+    fn unknown_wire_apis_and_auth_modes_are_rejected() {
+        for bad in ["wire_api = \"graphql\"", "auth = \"basic\""] {
+            let text = format!("[providers.x]\nkind = \"openai\"\n{bad}\n");
+            assert!(toml::from_str::<Config>(&text).is_err(), "{bad}");
+        }
     }
 }

@@ -13,9 +13,10 @@ use async_trait::async_trait;
 use mot_core::{ModelInfo, ModelRef, ModelRefError, Provider, ProviderError, ProviderResolver};
 use mot_providers::anthropic::AnthropicProvider;
 use mot_providers::credentials::{env_vars, normalize_provider};
+use mot_providers::openai::{self, OpenAiProvider};
 use mot_providers::{AuthFlow, AuthStatus, ConfiguredProvider, CredentialStore};
 
-use crate::config::{Kind, ProviderConfig};
+use crate::config::{AuthMode, Kind, ProviderConfig, WireApi};
 
 /// What to tell a user who has no provider yet.
 pub const NO_PROVIDERS: &str = "no providers are configured. Run `mot login` to add one";
@@ -96,12 +97,14 @@ pub async fn list_models(providers: &Arc<dyn ProviderResolver>) -> Result<Vec<Mo
 #[derive(Clone)]
 enum Built {
     Anthropic(Arc<AnthropicProvider>),
+    OpenAi(Arc<OpenAiProvider>),
 }
 
 impl Built {
     fn provider(&self) -> Arc<dyn Provider> {
         match self {
             Self::Anthropic(p) => p.clone(),
+            Self::OpenAi(p) => p.clone(),
         }
     }
 
@@ -109,12 +112,14 @@ impl Built {
     async fn problem(&self) -> Option<String> {
         match self {
             Self::Anthropic(p) => p.auth_problem().await,
+            Self::OpenAi(p) => p.auth_problem().await,
         }
     }
 
     async fn reload(&self) {
         match self {
             Self::Anthropic(p) => p.reload_credentials().await,
+            Self::OpenAi(p) => p.reload_credentials().await,
         }
     }
 }
@@ -147,6 +152,9 @@ impl ProviderRegistry {
                     "providers.{name}: invalid name. Use lowercase letters, digits, '.', '_' or '-' \
                      (no '/')"
                 );
+            }
+            if spec.kind != Kind::OpenAi && (spec.wire_api.is_some() || spec.auth.is_some()) {
+                bail!("providers.{name}: wire_api and auth apply to kind = \"openai\" only");
             }
             specs.insert(name, spec);
         }
@@ -307,6 +315,10 @@ impl ProviderRegistry {
                         )),
                     ),
                 },
+                Ok(Built::OpenAi(p)) => (
+                    p.builtin_models(),
+                    Some("showing the built-in list. Other model ids can be typed".to_string()),
+                ),
             };
             let models = models
                 .into_iter()
@@ -336,6 +348,25 @@ fn build(name: &str, spec: &ProviderConfig, store: CredentialStore) -> Built {
                 p = p.with_base_url(url);
             }
             Built::Anthropic(Arc::new(p))
+        }
+        Kind::OpenAi => {
+            let mut p = OpenAiProvider::named(name, store);
+            if let Some(var) = &spec.api_key_env {
+                p = p.with_env_vars(vec![var.clone()]);
+            }
+            if let Some(url) = &spec.base_url {
+                p = p.with_base_url(url);
+            }
+            if let Some(wire) = spec.wire_api {
+                p = p.with_wire_api(match wire {
+                    WireApi::Responses => openai::WireApi::Responses,
+                    WireApi::Chat => openai::WireApi::Chat,
+                });
+            }
+            if spec.auth == Some(AuthMode::None) {
+                p = p.without_auth();
+            }
+            Built::OpenAi(Arc::new(p))
         }
     }
 }
@@ -508,6 +539,8 @@ pub(crate) mod testing {
             base_url: base.map(str::to_string),
             api_key_env: None,
             web_search_model: web_model.map(str::to_string),
+            wire_api: None,
+            auth: None,
         }
     }
 
@@ -778,5 +811,76 @@ mod tests {
         );
         assert_eq!(r.web_model("pinned", &elsewhere), "claude-haiku-pinned");
         assert_eq!(r.web_model("ghost", &active), "");
+    }
+
+    fn openai_spec() -> ProviderConfig {
+        ProviderConfig::of(Kind::OpenAi)
+    }
+
+    #[test]
+    fn an_openai_provider_starts_on_its_default_model() {
+        let (r, _) = registry(&[("openai", openai_spec())], &[]);
+        assert_eq!(r.kind("openai"), Some(Kind::OpenAi));
+        assert_eq!(
+            r.default_model(),
+            Some(ModelRef::new("openai", Kind::OpenAi.default_model()))
+        );
+        assert_eq!(r.env_vars("openai"), ["OPENAI_API_KEY"]);
+    }
+
+    #[tokio::test]
+    async fn an_openai_provider_without_a_key_says_how_to_sign_in() {
+        let (r, store) = registry(&[("openai", openai_spec())], &[]);
+        let err = r.resolve("openai").await.err().unwrap();
+        assert!(matches!(err, ProviderError::Auth(_)), "{err}");
+        assert!(err.to_string().contains("mot login openai"), "{err}");
+
+        store
+            .set("openai", &StoredCredential::ApiKey { key: "k".into() })
+            .unwrap();
+        r.reload().await;
+        assert!(r.resolve("openai").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn keyless_openai_providers_resolve_without_credentials() {
+        let mut spec = openai_spec();
+        spec.base_url = Some("http://localhost:1/v1".into());
+        spec.auth = Some(AuthMode::None);
+        let (r, _) = registry(&[("local", spec)], &[]);
+        assert!(r.resolve("local").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_custom_openai_endpoint_defaults_to_the_chat_wire() {
+        let mut spec = openai_spec();
+        spec.base_url = Some("http://localhost:1/v1".into());
+        spec.auth = Some(AuthMode::None);
+        let (r, _) = registry(&[("local", spec.clone())], &[]);
+        let err = ask(&r, "local", "m").await;
+        assert!(err.contains("chat wire"), "{err}");
+
+        spec.wire_api = Some(WireApi::Responses);
+        let (r, _) = registry(&[("local", spec)], &[]);
+        let err = ask(&r, "local", "m").await;
+        assert!(!err.contains("chat wire"), "{err}");
+    }
+
+    #[test]
+    fn wire_api_and_auth_belong_to_openai_providers() {
+        let store =
+            CredentialStore::with_backend(Arc::new(mot_providers::MemoryBackend::default()));
+        for edit in [
+            (|s: &mut ProviderConfig| s.wire_api = Some(WireApi::Chat)) as fn(&mut ProviderConfig),
+            |s| s.auth = Some(AuthMode::None),
+        ] {
+            let mut spec = spec(None, None);
+            edit(&mut spec);
+            let err = ProviderRegistry::new([("work".to_string(), spec)].into(), store.clone())
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains("kind = \"openai\""), "{err}");
+        }
     }
 }

@@ -49,10 +49,7 @@ fn table(name: &str, kind: Kind) -> String {
     } else {
         name.to_string()
     };
-    let kind = match kind {
-        Kind::Anthropic => "anthropic",
-    };
-    format!("[providers.{key}]\nkind = \"{kind}\"\n")
+    format!("[providers.{key}]\nkind = \"{}\"\n", kind.id())
 }
 
 /// Append a provider table to the config at `path`, creating the file and its
