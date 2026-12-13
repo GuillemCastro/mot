@@ -11,7 +11,7 @@ rust-version.workspace = true
 default = ["anthropic", "openai"]
 auth = ["dep:keyring", "dep:sha2", "dep:base64", "dep:rand"]
 anthropic = ["auth", "dep:reqwest", "dep:eventsource-stream"]
-openai = []
+openai = ["auth", "dep:reqwest", "dep:eventsource-stream"]
 gemini = []
 
 [dependencies]

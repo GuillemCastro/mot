@@ -45,6 +45,8 @@ mod tests {
             base_url: None,
             api_key_env: None,
             web_search_model: None,
+            wire_api: None,
+            auth: None,
         };
         let registry =
             Arc::new(ProviderRegistry::new([("work".to_string(), work)].into(), store).unwrap());

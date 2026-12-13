@@ -14,11 +14,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mot_core::{ChatRequest, ChunkStream, ModelInfo, Provider, ProviderError};
-use serde::Deserialize;
 
 pub use auth::{AuthError, Credentials};
 
 use crate::credentials::{CredentialStore, StoredCredential};
+use crate::http::{error_chain, send};
 
 /// Account name of the Anthropic login in the credential store.
 pub(crate) const PROVIDER_ID: &str = models::PROVIDER;
@@ -492,55 +492,6 @@ fn expired_login(cause: Option<&oauth::OAuthError>) -> ProviderError {
     ProviderError::Auth(format!(
         "your Anthropic login {why}; run `mot login` (or /login in the TUI) to sign in again"
     ))
-}
-
-/// Send an already-authorized request; non-2xx becomes `ProviderError::Api`.
-async fn send(rb: reqwest::RequestBuilder) -> Result<reqwest::Response, ProviderError> {
-    let response = rb
-        .send()
-        .await
-        .map_err(|e| ProviderError::Request(error_chain(&e)))?;
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
-    }
-    let text = response.text().await.unwrap_or_default();
-    Err(ProviderError::Api {
-        status: status.as_u16(),
-        message: api_error_message(&text),
-    })
-}
-
-/// `reqwest` hides the root cause behind a generic message; walk the chain.
-fn error_chain(e: &dyn std::error::Error) -> String {
-    let mut msg = e.to_string();
-    let mut source = e.source();
-    while let Some(s) = source {
-        msg.push_str(": ");
-        msg.push_str(&s.to_string());
-        source = s.source();
-    }
-    msg
-}
-
-/// `{"type":"error","error":{"type":"...","message":"..."}}` -> `type: message`,
-/// falling back to the raw body.
-fn api_error_message(body: &str) -> String {
-    #[derive(Deserialize)]
-    struct Envelope {
-        error: Inner,
-    }
-    #[derive(Deserialize)]
-    struct Inner {
-        #[serde(rename = "type", default)]
-        kind: String,
-        message: String,
-    }
-    match serde_json::from_str::<Envelope>(body) {
-        Ok(Envelope { error }) if error.kind.is_empty() => error.message,
-        Ok(Envelope { error }) => format!("{}: {}", error.kind, error.message),
-        Err(_) => body.trim().chars().take(500).collect(),
-    }
 }
 
 #[cfg(test)]
