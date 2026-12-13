@@ -128,10 +128,6 @@ impl Target {
 
 const ADD_PROVIDER: &str = "Add another provider...";
 
-/// Provider kinds the picker can add. OpenAI and OpenAI-compatible join once
-/// the OpenAI provider exists.
-const KINDS: [Kind; 1] = [Kind::Anthropic];
-
 /// One picker row: the name, its kind and whether it is signed in.
 fn provider_rows(flow: &AuthFlow, providers: &ProviderRegistry, env: Env<'_>) -> Vec<String> {
     let status = flow.auth_status_for(env, &providers.configured());
@@ -169,8 +165,8 @@ fn add_provider(
     out: &mut dyn Write,
 ) -> Result<Target> {
     let path = config_path.context("cannot locate config.toml (set HOME or XDG_CONFIG_HOME)")?;
-    let labels: Vec<String> = KINDS.iter().map(|k| k.label().to_string()).collect();
-    let kind = KINDS[pick(p, "Provider type:", &labels)?];
+    let labels: Vec<String> = Kind::ALL.iter().map(|k| k.label().to_string()).collect();
+    let kind = Kind::ALL[pick(p, "Provider type:", &labels)?];
     let default = kind.label().to_ascii_lowercase();
     let taken = providers.names();
     let name = loop {
@@ -935,6 +931,102 @@ mod tests {
         assert!(written.contains("[providers.team-claude]\nkind = \"anthropic\""));
         assert!(flow.store().get("team-claude").unwrap().is_some());
         assert_eq!(flow.store().get("anthropic").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn the_type_selector_offers_anthropic_and_openai_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // Add a provider, then an unknown type number to stop after the prompt.
+        let mut p = Script::new(&["4", "9"], &[]);
+        let _ = super::login(
+            &flow(),
+            &providers(),
+            Some(&path),
+            None,
+            true,
+            &mut p,
+            &no_env,
+            &mut Vec::new(),
+        )
+        .await;
+        let types = &p.asked[1];
+        assert!(
+            types.contains("1) Anthropic") && types.contains("2) OpenAI"),
+            "{types}"
+        );
+        assert!(
+            !types.contains("3)") && !types.to_lowercase().contains("compatible"),
+            "{types}"
+        );
+    }
+
+    #[tokio::test]
+    async fn adding_openai_goes_straight_to_an_api_key_and_writes_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let flow = flow();
+        // Add a provider, type 2 (OpenAI), default name. No method prompt follows.
+        let mut p = Script::new(&["4", "2", ""], &["sk-openai"]);
+        let mut out = Vec::new();
+        super::login(
+            &flow,
+            &providers(),
+            Some(&path),
+            None,
+            true,
+            &mut p,
+            &no_env,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let out = text(out);
+        assert!(out.contains("Signing in to \"openai\" (OpenAI)."), "{out}");
+        assert!(out.contains("Saved the openai API key"), "{out}");
+        assert!(
+            !p.asked.iter().any(|q| q.contains("Sign in with")),
+            "OpenAI has no browser login yet: {:?}",
+            p.asked
+        );
+        assert!(matches!(
+            flow.store().get("openai").unwrap(),
+            Some(mot_providers::StoredCredential::ApiKey { key }) if key == "sk-openai"
+        ));
+        let config = crate::config::Config::load_from(&path).unwrap();
+        assert_eq!(
+            config.providers["openai"],
+            crate::config::ProviderConfig::of(crate::config::Kind::OpenAi)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_configured_openai_provider_signs_in_with_an_api_key() {
+        let flow = flow();
+        let registry = ProviderRegistry::new(
+            [(
+                "openai".to_string(),
+                crate::config::ProviderConfig::of(crate::config::Kind::OpenAi),
+            )]
+            .into(),
+            CredentialStore::with_backend(Arc::new(MemoryBackend::default())),
+        )
+        .unwrap();
+        let mut p = Script::new(&[], &["sk-1"]);
+        super::login(
+            &flow,
+            &registry,
+            None,
+            Some("openai"),
+            false,
+            &mut p,
+            &no_env,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert!(flow.store().get("openai").unwrap().is_some());
+        assert!(p.asked.iter().all(|q| !q.contains("Sign in with")));
     }
 
     #[tokio::test]

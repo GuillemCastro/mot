@@ -379,6 +379,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adding_an_openai_provider_registers_it_and_refuses_oauth() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mot/config.toml");
+        let (svc, registry) = for_test(&[], Some(path.clone()), &[]);
+
+        let err = svc.begin_oauth("openai", Some("openai")).await.unwrap_err();
+        assert!(err.contains("OAuth login is not available"), "{err}");
+        assert_eq!(svc.flow.store().get("openai").unwrap(), None);
+
+        let entries = svc
+            .save_api_key("openai", Some("openai"), "sk-test")
+            .await
+            .unwrap();
+        assert_eq!(
+            source(&entries, "openai"),
+            AuthSource::Keyring(UiKind::ApiKey)
+        );
+        assert_eq!(registry.kind("openai"), Some(Kind::OpenAi));
+        assert!(registry.resolve("openai").await.is_ok());
+        let config = Config::load_from(&path).unwrap();
+        assert_eq!(config.providers["openai"].kind, Kind::OpenAi);
+    }
+
+    #[tokio::test]
     async fn adding_a_provider_is_refused_before_anything_is_stored_when_it_cannot_work() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -449,5 +473,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("does not match"), "{err}");
+    }
+
+    #[test]
+    fn the_tui_offers_openai_as_an_api_key_only_kind() {
+        let kinds = provider_kinds();
+        let ids: Vec<_> = kinds.iter().map(|k| k.id.as_str()).collect();
+        assert_eq!(ids, ["anthropic", "openai"]);
+        let openai = &kinds[1];
+        assert_eq!(openai.label, "OpenAI");
+        assert!(!openai.oauth);
+        assert_eq!(openai.default_model, "gpt-6.2-sol");
     }
 }
