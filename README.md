@@ -186,8 +186,6 @@ kind = "openai"                            # API key from OPENAI_API_KEY or the 
 | `anthropic` | Claude Pro/Max OAuth, API key |
 | `openai` | API key |
 
-OpenAI uses the Responses API on `api.openai.com`. Run `mot login`, pick `OpenAI`, and paste a key. Use models as `openai/<model>`, for example `openai/gpt-6.2-sol`. `--thinking` maps to the model's reasoning effort and clamps to what the model accepts. Reasoning is kept between turns. Web search and live model discovery for OpenAI are not available yet, so `/model` lists a built-in set and any other model id can be typed.
-
 <details>
 <summary><b>Environment variables and file locations</b></summary>
 
