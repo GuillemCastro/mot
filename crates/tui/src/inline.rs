@@ -531,11 +531,15 @@ mod tests {
         term: vt100::Parser,
     }
 
+    fn nonzero(n: u16) -> std::num::NonZeroU16 {
+        std::num::NonZeroU16::new(n).unwrap_or(std::num::NonZeroU16::MIN)
+    }
+
     impl Screen {
         fn new(rows: u16, cols: u16) -> Self {
             Self {
                 r: renderer(cols),
-                term: vt100::Parser::new(rows, cols, 100),
+                term: vt100::Parser::new(nonzero(rows), nonzero(cols), 100),
             }
         }
 
