@@ -11,16 +11,6 @@ name: Model catalog
 # A failing scheduled run means models.dev reports something the provider code
 # does not know (a new reasoning effort, missing limits). Teach the code about
 # it, or add an override in the script, then run it again.
-#
-# One-time setup. The pull request is opened by the GitHub App that the release
-# workflow already uses (variable MOT_APP_CLIENT_ID, secret MOT_APP_PRIVATE_KEY).
-# Opening a PR with GITHUB_TOKEN is off for this repository, and a PR opened
-# with it would not start other workflows. The app needs, on top of Contents:
-# read & write, the Pull requests: read & write permission. After adding it,
-# accept the new permission on the installation (Settings > GitHub Apps).
-#
-# Every action is pinned to a commit SHA (the comment names the release). Bump
-# them deliberately, together with release.yml.
 on:
   schedule:
     # Mondays, off the hour to avoid the busiest minutes.
