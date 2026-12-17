@@ -1,10 +1,13 @@
-//! OpenAI Responses API (`/responses`, SSE streaming) with an API key.
+//! OpenAI with an API key, over the Responses API (`/responses`) or Chat
+//! Completions (`/chat/completions`), both SSE streaming.
 //!
-//! Also serves other servers that speak the Responses wire, through
-//! [`with_base_url`](OpenAiProvider::with_base_url). OpenAI-only request
-//! fields are sent to the official endpoint only (see `request::build_body`).
+//! Also serves OpenAI-compatible servers through
+//! [`with_base_url`](OpenAiProvider::with_base_url), where Chat Completions is
+//! the default wire. OpenAI-only request fields are sent to the official
+//! endpoint only.
 
 mod catalog;
+mod chat;
 mod efforts;
 mod request;
 mod signature;
@@ -250,19 +253,23 @@ impl Provider for OpenAiProvider {
     }
 
     async fn stream(&self, request: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
-        if self.wire_api() == WireApi::Chat {
-            return Err(ProviderError::Unsupported(format!(
-                "{} uses the chat wire, which is not available yet. \
-                 Set wire_api = \"responses\" under [providers.{}] if the server supports it",
-                self.id, self.id
-            )));
-        }
         let key = self.api_key()?;
-        let body = request::build_body(&request, self.native(), &self.id)
-            .map_err(|e| ProviderError::Request(format!("cannot encode request: {e}")))?;
+        let wire = self.wire_api();
+        let (path, body) = match wire {
+            WireApi::Responses => (
+                "responses",
+                request::build_body(&request, self.native(), &self.id),
+            ),
+            WireApi::Chat => (
+                "chat/completions",
+                chat::build_body(&request, self.native()),
+            ),
+        };
+        let body =
+            body.map_err(|e| ProviderError::Request(format!("cannot encode request: {e}")))?;
         let mut rb = self
             .client()?
-            .post(format!("{}/responses", self.base_url))
+            .post(format!("{}/{path}", self.base_url))
             .header("content-type", "application/json")
             .header("accept", "text/event-stream")
             .body(body);
@@ -270,10 +277,12 @@ impl Provider for OpenAiProvider {
             rb = rb.bearer_auth(key);
         }
         let response = send(rb).await?;
-        Ok(sse::chunk_stream(
-            response.bytes_stream(),
-            signature::tag(&self.id),
-        ))
+        Ok(match wire {
+            WireApi::Responses => {
+                sse::chunk_stream(response.bytes_stream(), signature::tag(&self.id))
+            }
+            WireApi::Chat => sse::drive(response.bytes_stream(), chat::ChatParser::new()),
+        })
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
@@ -540,13 +549,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_chat_wire_is_not_available_yet() {
-        let p = OpenAiProvider::new("k").with_base_url("http://127.0.0.1:9");
+    async fn a_custom_endpoint_streams_over_chat_completions() {
+        let reply = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Hm.\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],",
+            "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (base, server) = test_http::serve(vec![("200 OK", reply.to_string())]).await;
+        let p = OpenAiProvider::new("unused")
+            .with_base_url(format!("{base}/v1"))
+            .without_auth();
         let messages = hello();
-        let err = p.stream(chat("m", &messages)).await.err().unwrap();
-        let ProviderError::Unsupported(text) = err else {
-            panic!("expected Unsupported");
-        };
-        assert!(text.contains("wire_api = \"responses\""), "{text}");
+        let chunks: Vec<_> = p
+            .stream(chat("llama3.1", &messages))
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(matches!(&chunks[0], StreamChunk::ThinkingDelta(t) if t == "Hm."));
+        assert!(matches!(&chunks[1], StreamChunk::TextDelta(t) if t == "Hello"));
+        assert!(matches!(&chunks[2], StreamChunk::Usage(u) if u.input_tokens == 10));
+        assert!(matches!(
+            &chunks[3],
+            StreamChunk::StopReason(StopReason::EndTurn)
+        ));
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen[0].path, "/v1/chat/completions");
+        assert_eq!(seen[0].header("authorization"), None);
+        let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
+        assert_eq!(body["model"], "llama3.1");
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert!(body.get("reasoning_effort").is_none(), "custom endpoint");
     }
 }

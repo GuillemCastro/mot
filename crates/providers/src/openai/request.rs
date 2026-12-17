@@ -208,7 +208,7 @@ fn reasoning(stored: &str, provider: &str) -> Option<Item<'static>> {
 
 /// `prompt_cache_key` for a session id: the id itself, or its SHA-256 in hex
 /// (exactly 64 characters) when it is too long.
-fn cache_key(session_id: &str) -> String {
+pub(super) fn cache_key(session_id: &str) -> String {
     if session_id.len() <= MAX_CACHE_KEY {
         return session_id.to_string();
     }
