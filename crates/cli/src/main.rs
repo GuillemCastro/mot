@@ -502,6 +502,7 @@ mod tests {
             web_search_model: None,
             wire_api: None,
             auth: None,
+            models: Default::default(),
         };
         ProviderRegistry::new(
             [("work".to_string(), work)].into(),

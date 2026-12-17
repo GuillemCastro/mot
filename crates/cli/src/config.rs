@@ -108,6 +108,10 @@ pub enum AuthMode {
 /// base_url = "http://localhost:11434/v1"   # unset = api.openai.com
 /// wire_api = "responses"                   # optional; "chat" when base_url is set
 /// auth = "none"                            # keyless servers
+///
+/// [providers.ollama.models."qwen3:8b"]     # optional; listed even if the server omits it
+/// context_window = 40960
+/// max_output_tokens = 8192
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,6 +127,18 @@ pub struct ProviderConfig {
     pub wire_api: Option<WireApi>,
     /// `openai` only. `none` for servers that need no key.
     pub auth: Option<AuthMode>,
+    /// Per-model limits, by bare model id. These models are always listed.
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelConfig>,
+}
+
+/// `[providers.<name>.models."<id>"]`: limits that win over what the server
+/// reports (or fill in what it does not).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelConfig {
+    pub context_window: Option<u32>,
+    pub max_output_tokens: Option<u32>,
 }
 
 impl ProviderConfig {
@@ -135,6 +151,7 @@ impl ProviderConfig {
             web_search_model: None,
             wire_api: None,
             auth: None,
+            models: BTreeMap::new(),
         }
     }
 }
@@ -260,10 +277,39 @@ mod tests {
                 web_search_model: Some("claude-haiku-5-5".into()),
                 wire_api: None,
                 auth: None,
+                models: Default::default(),
             }
         );
         assert_eq!(c.providers["personal"].base_url, None);
         assert!(toml::from_str::<Config>("").unwrap().providers.is_empty());
+    }
+
+    #[test]
+    fn per_model_limits_parse_and_reject_typos() {
+        let c: Config = toml::from_str(
+            r#"
+            [providers.local]
+            kind = "openai"
+            base_url = "http://localhost:11434/v1"
+
+            [providers.local.models."qwen3:8b"]
+            context_window = 40960
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.providers["local"].models["qwen3:8b"],
+            ModelConfig {
+                context_window: Some(40960),
+                max_output_tokens: None,
+            }
+        );
+        assert!(
+            toml::from_str::<Config>(
+                "[providers.x]\nkind = \"openai\"\n[providers.x.models.m]\ncontext = 1"
+            )
+            .is_err()
+        );
     }
 
     #[test]
