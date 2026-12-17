@@ -28,6 +28,7 @@ use mot_core::{Message, ModelInfo, ModelRef, ThinkingLevel, ToolSpec};
 use tokio::sync::oneshot;
 
 pub use app::run;
+pub use login::name_from_url;
 
 /// Everything the TUI needs to start.
 pub struct TuiConfig {
@@ -94,7 +95,17 @@ pub enum UiCommand {
         /// Set when `provider` does not exist yet: its kind id. The backend
         /// adds it to the configuration once the login succeeded.
         new_kind: Option<String>,
+        /// With `new_kind`, for kinds that ask for a base URL.
+        base_url: Option<String>,
         key: Secret,
+        reply: oneshot::Sender<Result<Vec<AuthEntry>, String>>,
+    },
+    /// Add a provider that needs no key (a keyless OpenAI-compatible server).
+    /// Replies with the refreshed status of all providers.
+    AddKeyless {
+        provider: String,
+        kind: String,
+        base_url: String,
         reply: oneshot::Sender<Result<Vec<AuthEntry>, String>>,
     },
     /// Start a browser OAuth flow; the backend also opens the browser.
@@ -237,6 +248,9 @@ pub struct ProviderKind {
     pub label: String,
     /// Whether it offers a browser login besides API keys.
     pub oauth: bool,
+    /// Adding one asks for the server's base URL, then whether it needs a
+    /// key (OpenAI-compatible servers).
+    pub base_url: bool,
     /// Model to start with when this is the first provider.
     pub default_model: String,
 }

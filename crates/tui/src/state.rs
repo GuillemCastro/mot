@@ -162,7 +162,14 @@ pub enum Effect {
         req: u64,
         provider: String,
         new_kind: Option<String>,
+        base_url: Option<String>,
         key: Secret,
+    },
+    AddKeyless {
+        req: u64,
+        provider: String,
+        kind: String,
+        base_url: String,
     },
     BeginOAuth {
         req: u64,
@@ -766,11 +773,12 @@ impl AppState {
         }
     }
 
-    /// The model a provider starts with, from its kind.
+    /// The model a provider starts with, from its kind. Kinds without one
+    /// (OpenAI-compatible servers) leave the choice to `/model`.
     fn default_model_of(&self, provider: &str) -> Option<ModelRef> {
         let entry = self.auth.iter().find(|e| e.provider == provider)?;
         let kind = self.kinds.iter().find(|k| k.id == entry.kind)?;
-        Some(ModelRef::new(provider, &kind.default_model))
+        (!kind.default_model.is_empty()).then(|| ModelRef::new(provider, &kind.default_model))
     }
 
     /// Feed a backend reply to the open `/mcp` modal; stale replies are dropped.
@@ -1843,6 +1851,7 @@ mod tests {
             id: "anthropic".into(),
             label: "Anthropic".into(),
             oauth: true,
+            base_url: false,
             default_model: "claude-sonnet-5-5".into(),
         }
     }
@@ -1934,6 +1943,7 @@ mod tests {
                 req: 1,
                 provider: "anthropic".into(),
                 new_kind: Some("anthropic".into()),
+                base_url: None,
                 key: Secret::new("sk-live-123"),
             }]
         );

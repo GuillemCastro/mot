@@ -70,6 +70,45 @@ pub fn name_problem(name: &str) -> Option<&'static str> {
     (!valid).then_some("Use lowercase letters, digits, '.', '_' or '-'.")
 }
 
+/// A provider name taken from an endpoint's host: `api.` and `www.` and the
+/// TLD are dropped (`openrouter.ai` gives `openrouter`, `localhost` gives
+/// `localhost`). IP addresses give nothing.
+pub fn name_from_url(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if authority.starts_with('[') {
+        return None; // IPv6
+    }
+    let host = authority.split(':').next()?.to_ascii_lowercase();
+    if host.is_empty() || host.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None; // empty or IPv4
+    }
+    let mut labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
+    while labels.len() > 1 && matches!(labels[0], "api" | "www") {
+        labels.remove(0);
+    }
+    if labels.len() > 1 {
+        labels.pop(); // TLD
+    }
+    let name = labels.last()?;
+    name_problem(name).is_none().then(|| name.to_string())
+}
+
+/// Why `url` cannot be a base URL, if it cannot. The backend checks again.
+fn url_problem(url: &str) -> Option<&'static str> {
+    let host = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or(""));
+    match host {
+        None => Some("Start with http:// or https://."),
+        Some("") => Some("Add a host, e.g. http://localhost:11434/v1."),
+        Some(_) if url.contains(char::is_whitespace) => Some("Remove the spaces."),
+        Some(_) => None,
+    }
+}
+
 fn cycle(i: usize, n: usize, down: bool) -> usize {
     if down { (i + 1) % n } else { (i + n - 1) % n }
 }
@@ -94,9 +133,17 @@ pub enum LoginStep {
     Kind {
         selected: usize,
     },
+    /// Base URL of the server being added (kinds with `base_url`).
+    BaseUrl {
+        input: String,
+    },
     /// Name for the provider being added.
     Name {
         input: String,
+    },
+    /// Whether the server being added needs a key: `0` = yes, `1` = no.
+    KeyNeeded {
+        selected: usize,
     },
     /// Kinds with a browser login only: `0` = OAuth, `1` = API key.
     Method {
@@ -113,6 +160,8 @@ pub enum LoginStep {
     },
     /// `SaveApiKey` in flight.
     Saving,
+    /// `AddKeyless` in flight.
+    Adding,
     /// `CompleteOAuth` in flight. The start is kept so a failure can retry.
     SigningIn {
         start: OAuthStart,
@@ -130,6 +179,8 @@ pub struct LoginModal {
     pub kind: Option<ProviderKind>,
     /// The provider is being added, not just signed in to again.
     pub is_new: bool,
+    /// Base URL of the server being added, once entered.
+    pub base_url: String,
     pub error: Option<String>,
     pending: Option<u64>,
 }
@@ -148,6 +199,7 @@ impl LoginModal {
             provider: String::new(),
             kind: None,
             is_new: false,
+            base_url: String::new(),
             error: None,
             pending: None,
         };
@@ -187,7 +239,10 @@ impl LoginModal {
     pub fn is_busy(&self) -> bool {
         matches!(
             self.step,
-            LoginStep::Starting | LoginStep::Saving | LoginStep::SigningIn { .. }
+            LoginStep::Starting
+                | LoginStep::Saving
+                | LoginStep::Adding
+                | LoginStep::SigningIn { .. }
         )
     }
 
@@ -232,14 +287,18 @@ impl LoginModal {
                 *selected = cycle(*selected, rows, down)
             }
             LoginStep::Kind { selected } if kinds > 0 => *selected = cycle(*selected, kinds, down),
-            LoginStep::Method { selected } => *selected = cycle(*selected, 2, down),
+            LoginStep::Method { selected } | LoginStep::KeyNeeded { selected } => {
+                *selected = cycle(*selected, 2, down)
+            }
             _ => {}
         }
     }
 
     fn type_char(&mut self, c: char) {
         match &mut self.step {
-            LoginStep::Name { input } | LoginStep::Code { input, .. } => input.push(c),
+            LoginStep::Name { input }
+            | LoginStep::BaseUrl { input }
+            | LoginStep::Code { input, .. } => input.push(c),
             LoginStep::ApiKey { key } => key.push(c),
             _ => {}
         }
@@ -247,7 +306,9 @@ impl LoginModal {
 
     fn backspace(&mut self) {
         match &mut self.step {
-            LoginStep::Name { input } | LoginStep::Code { input, .. } => {
+            LoginStep::Name { input }
+            | LoginStep::BaseUrl { input }
+            | LoginStep::Code { input, .. } => {
                 input.pop();
             }
             LoginStep::ApiKey { key } => key.pop(),
@@ -257,7 +318,9 @@ impl LoginModal {
 
     fn clear_input(&mut self) {
         match &mut self.step {
-            LoginStep::Name { input } | LoginStep::Code { input, .. } => input.clear(),
+            LoginStep::Name { input }
+            | LoginStep::BaseUrl { input }
+            | LoginStep::Code { input, .. } => input.clear(),
             LoginStep::ApiKey { key } => key.clear(),
             _ => {}
         }
@@ -275,10 +338,32 @@ impl LoginModal {
         self.kind.as_ref().is_some_and(|k| k.oauth)
     }
 
+    /// Adding a kind that asks for a base URL.
+    fn adds_server(&self) -> bool {
+        self.is_new && self.kind.as_ref().is_some_and(|k| k.base_url)
+    }
+
+    /// The base URL to send along when adding a server.
+    fn new_base_url(&self) -> Option<String> {
+        self.adds_server().then(|| self.base_url.clone())
+    }
+
+    /// Name suggested for the provider being added: from the server's host,
+    /// else the kind id.
+    pub fn default_name(&self) -> String {
+        let kind = self.kind.as_ref().map_or("", |k| k.id.as_str());
+        if self.adds_server() {
+            name_from_url(&self.base_url).unwrap_or_else(|| kind.to_string())
+        } else {
+            kind.to_string()
+        }
+    }
+
     /// Start adding a provider: its kind first.
     fn begin_add(&mut self) {
         self.is_new = true;
         self.provider.clear();
+        self.base_url.clear();
         if self.kinds.is_empty() {
             self.is_new = false;
             self.step = LoginStep::Provider { selected: 0 };
@@ -310,11 +395,26 @@ impl LoginModal {
         }
     }
 
+    /// The kind list, on the chosen kind.
+    fn kind_step(&self) -> LoginStep {
+        let selected = self
+            .kinds
+            .iter()
+            .position(|k| Some(&k.id) == self.kind.as_ref().map(|k| &k.id))
+            .unwrap_or(0);
+        LoginStep::Kind { selected }
+    }
+
     fn back(&mut self) -> ModalKey {
         self.step = match &self.step {
             LoginStep::Provider { .. } => return ModalKey::Close,
             LoginStep::Kind { .. } if self.providers.is_empty() => return ModalKey::Close,
             LoginStep::Kind { .. } => self.list(),
+            LoginStep::BaseUrl { .. } => self.kind_step(),
+            LoginStep::Name { .. } if self.adds_server() => LoginStep::BaseUrl {
+                input: self.base_url.clone(),
+            },
+            LoginStep::KeyNeeded { .. } => self.before_method(),
             LoginStep::Name { .. } if self.kind.is_some() => {
                 let selected = self
                     .kinds
@@ -327,18 +427,25 @@ impl LoginModal {
             LoginStep::Name { .. } => self.list(),
             LoginStep::Method { .. } => self.before_method(),
             LoginStep::ApiKey { .. } if self.oauth() => LoginStep::Method { selected: 1 },
+            LoginStep::ApiKey { .. } if self.adds_server() => LoginStep::KeyNeeded { selected: 0 },
             LoginStep::ApiKey { .. } => self.before_method(),
             LoginStep::Code { .. } => LoginStep::Method { selected: 0 },
-            LoginStep::Starting | LoginStep::Saving | LoginStep::SigningIn { .. } => {
+            LoginStep::Starting
+            | LoginStep::Saving
+            | LoginStep::Adding
+            | LoginStep::SigningIn { .. } => {
                 return ModalKey::Close;
             }
         };
         ModalKey::Stay
     }
 
-    /// The provider is decided: kinds with a browser login offer a method.
+    /// The provider is decided: kinds with a browser login offer a method,
+    /// servers being added ask whether they need a key.
     fn after_target(&mut self) {
-        self.step = if self.oauth() {
+        self.step = if self.adds_server() {
+            LoginStep::KeyNeeded { selected: 0 }
+        } else if self.oauth() {
             LoginStep::Method { selected: 0 }
         } else {
             LoginStep::ApiKey {
@@ -368,16 +475,57 @@ impl LoginModal {
             }
             LoginStep::Kind { selected } => {
                 if let Some(kind) = self.kinds.get(*selected) {
+                    self.step = if kind.base_url {
+                        LoginStep::BaseUrl {
+                            input: String::new(),
+                        }
+                    } else {
+                        LoginStep::Name {
+                            input: String::new(),
+                        }
+                    };
                     self.kind = Some(kind.clone());
+                }
+            }
+            LoginStep::BaseUrl { input } => {
+                let url = input.trim().trim_end_matches('/');
+                if url.is_empty() {
+                    return ModalKey::Stay;
+                }
+                if let Some(problem) = url_problem(url) {
+                    self.error = Some(format!("Invalid URL {url:?}. {problem}"));
+                } else {
+                    self.base_url = url.to_string();
                     self.step = LoginStep::Name {
                         input: String::new(),
                     };
                 }
             }
+            LoginStep::KeyNeeded { selected } => {
+                if *selected == 0 {
+                    self.step = LoginStep::ApiKey {
+                        key: Secret::new(""),
+                    };
+                    return ModalKey::Stay;
+                }
+                self.step = LoginStep::Adding;
+                let provider = self.provider.clone();
+                let kind = self
+                    .kind
+                    .as_ref()
+                    .map_or_else(String::new, |k| k.id.clone());
+                let base_url = self.base_url.clone();
+                return self.send(ids, |req| Effect::AddKeyless {
+                    req,
+                    provider,
+                    kind,
+                    base_url,
+                });
+            }
             LoginStep::Name { input } => {
-                let default = self.kind.as_ref().map_or("", |k| k.id.as_str());
-                let name = match input.trim() {
-                    "" => default.to_string(),
+                let typed = input.trim().to_string();
+                let name = match typed.as_str() {
+                    "" => self.default_name(),
                     typed => typed.to_string(),
                 };
                 if let Some(problem) = name_problem(&name) {
@@ -415,10 +563,12 @@ impl LoginModal {
                 self.step = LoginStep::Saving;
                 let provider = self.provider.clone();
                 let new_kind = self.new_kind();
+                let base_url = self.new_base_url();
                 return self.send(ids, |req| Effect::SaveApiKey {
                     req,
                     provider,
                     new_kind,
+                    base_url,
                     key,
                 });
             }
@@ -442,7 +592,10 @@ impl LoginModal {
                     pasted,
                 });
             }
-            LoginStep::Starting | LoginStep::Saving | LoginStep::SigningIn { .. } => {}
+            LoginStep::Starting
+            | LoginStep::Saving
+            | LoginStep::Adding
+            | LoginStep::SigningIn { .. } => {}
         }
         ModalKey::Stay
     }
@@ -488,6 +641,20 @@ impl LoginModal {
                         self.step = LoginStep::ApiKey {
                             key: Secret::new(""),
                         };
+                        self.error = Some(e);
+                        None
+                    }
+                }
+            }
+            (LoginStep::Adding, AuthReply::Entries(result)) => {
+                self.pending = None;
+                match result {
+                    Ok(entries) => Some(self.done(
+                        entries,
+                        format!("Added {}. It needs no key.", self.provider),
+                    )),
+                    Err(e) => {
+                        self.step = LoginStep::KeyNeeded { selected: 1 };
                         self.error = Some(e);
                         None
                     }
@@ -687,6 +854,7 @@ mod tests {
             id: "anthropic".into(),
             label: "Anthropic".into(),
             oauth: true,
+            base_url: false,
             default_model: "claude-sonnet-5-5".into(),
         }
     }
@@ -697,6 +865,7 @@ mod tests {
             id: "keyed".into(),
             label: "Keyed".into(),
             oauth: false,
+            base_url: false,
             default_model: "k-1".into(),
         }
     }
@@ -755,6 +924,135 @@ mod tests {
             | LoginStep::Method { selected } => selected,
             _ => panic!("not a list step"),
         }
+    }
+
+    fn compatible() -> ProviderKind {
+        ProviderKind {
+            id: "openai-compatible".into(),
+            label: "OpenAI-compatible".into(),
+            oauth: false,
+            base_url: true,
+            default_model: String::new(),
+        }
+    }
+
+    /// Add a server at `url` with the default name, up to the key question.
+    fn at_key_needed(url: &str) -> (LoginModal, ReqIds) {
+        let mut m = LoginModal::new(&configured(), &[anthropic(), compatible()]);
+        let mut ids = ReqIds::default();
+        press(&mut m, &mut ids, KeyCode::Up); // Add another provider...
+        press(&mut m, &mut ids, KeyCode::Enter);
+        press(&mut m, &mut ids, KeyCode::Down); // OpenAI-compatible
+        press(&mut m, &mut ids, KeyCode::Enter);
+        assert!(matches!(m.step, LoginStep::BaseUrl { .. }));
+        m.paste(url);
+        press(&mut m, &mut ids, KeyCode::Enter);
+        assert!(matches!(m.step, LoginStep::Name { .. }), "{:?}", m.error);
+        press(&mut m, &mut ids, KeyCode::Enter); // default name
+        (m, ids)
+    }
+
+    #[test]
+    fn names_are_derived_from_the_host() {
+        let n = |u| name_from_url(u);
+        assert_eq!(
+            n("https://openrouter.ai/api/v1").as_deref(),
+            Some("openrouter")
+        );
+        assert_eq!(n("https://api.openai.com/v1").as_deref(), Some("openai"));
+        assert_eq!(n("https://www.example.co").as_deref(), Some("example"));
+        assert_eq!(n("http://localhost:11434/v1").as_deref(), Some("localhost"));
+        assert_eq!(n("https://user:pw@Api.Groq.com").as_deref(), Some("groq"));
+        assert_eq!(n("http://192.168.1.5:8000/v1"), None);
+        assert_eq!(n("http://[::1]:8000"), None);
+        assert_eq!(n(""), None);
+    }
+
+    #[test]
+    fn a_keyless_server_is_added_without_a_key() {
+        let (mut m, mut ids) = at_key_needed("http://localhost:11434/v1/");
+        assert_eq!(m.provider, "localhost", "named from the host");
+        assert!(matches!(m.step, LoginStep::KeyNeeded { selected: 0 }));
+        press(&mut m, &mut ids, KeyCode::Down); // No key
+        let sent = press(&mut m, &mut ids, KeyCode::Enter);
+        assert_eq!(
+            sent,
+            ModalKey::Send(Effect::AddKeyless {
+                req: 1,
+                provider: "localhost".into(),
+                kind: "openai-compatible".into(),
+                base_url: "http://localhost:11434/v1".into(),
+            })
+        );
+        let done = m.reply(1, AuthReply::Entries(Ok(Vec::new()))).unwrap();
+        assert_eq!(done.notice, "Added localhost. It needs no key.");
+        assert_eq!(done.signed_in.as_deref(), Some("localhost"));
+    }
+
+    #[test]
+    fn a_server_with_a_key_sends_its_base_url_along() {
+        let (mut m, mut ids) = at_key_needed("https://openrouter.ai/api/v1");
+        press(&mut m, &mut ids, KeyCode::Enter); // Needs a key
+        type_str(&mut m, &mut ids, "sk-or");
+        match press(&mut m, &mut ids, KeyCode::Enter) {
+            ModalKey::Send(Effect::SaveApiKey {
+                provider,
+                new_kind,
+                base_url,
+                ..
+            }) => {
+                assert_eq!(provider, "openrouter");
+                assert_eq!(new_kind.as_deref(), Some("openai-compatible"));
+                assert_eq!(base_url.as_deref(), Some("https://openrouter.ai/api/v1"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn bad_urls_stay_on_the_url_step_and_esc_walks_back() {
+        let mut m = LoginModal::new(&[], &[compatible()]);
+        let mut ids = ReqIds::default();
+        press(&mut m, &mut ids, KeyCode::Enter);
+        type_str(&mut m, &mut ids, "localhost:11434");
+        press(&mut m, &mut ids, KeyCode::Enter);
+        assert!(matches!(m.step, LoginStep::BaseUrl { .. }));
+        assert!(m.error.as_deref().unwrap().contains("http://"));
+
+        m.key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &mut ids,
+        );
+        type_str(&mut m, &mut ids, "http://10.0.0.2:8000/v1");
+        press(&mut m, &mut ids, KeyCode::Enter);
+        assert_eq!(m.default_name(), "openai-compatible", "an IP gives no name");
+        press(&mut m, &mut ids, KeyCode::Esc);
+        assert!(
+            matches!(&m.step, LoginStep::BaseUrl { input } if input == "http://10.0.0.2:8000/v1")
+        );
+        press(&mut m, &mut ids, KeyCode::Esc);
+        assert!(matches!(m.step, LoginStep::Kind { selected: 0 }));
+    }
+
+    #[test]
+    fn esc_from_the_key_returns_to_the_key_question_and_failures_keep_the_choice() {
+        let (mut m, mut ids) = at_key_needed("http://localhost:1234/v1");
+        press(&mut m, &mut ids, KeyCode::Enter);
+        press(&mut m, &mut ids, KeyCode::Esc);
+        assert!(matches!(m.step, LoginStep::KeyNeeded { selected: 0 }));
+        press(&mut m, &mut ids, KeyCode::Esc);
+        assert!(matches!(m.step, LoginStep::Name { .. }));
+
+        let (mut m, mut ids) = at_key_needed("http://localhost:1234/v1");
+        press(&mut m, &mut ids, KeyCode::Down);
+        press(&mut m, &mut ids, KeyCode::Enter);
+        assert!(m.is_busy());
+        assert!(
+            m.reply(1, AuthReply::Entries(Err("disk full".into())))
+                .is_none()
+        );
+        assert!(matches!(m.step, LoginStep::KeyNeeded { selected: 1 }));
+        assert_eq!(m.error.as_deref(), Some("disk full"));
     }
 
     #[test]
@@ -960,6 +1258,7 @@ mod tests {
                 req: 1,
                 provider: "gw2".into(),
                 new_kind: Some("keyed".into()),
+                base_url: None,
                 key: Secret::new("sk-secret"),
             })
         );
