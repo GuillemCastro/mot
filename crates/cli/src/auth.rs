@@ -11,7 +11,7 @@ use mot_providers::credentials::env_secret_in;
 use mot_providers::{AuthFlow, AuthStatus, CredentialKind, ProviderAuth};
 
 use crate::config::Kind;
-use crate::provider_setup;
+use crate::provider_setup::{self, COMPATIBLE_LABEL, NewProvider};
 use crate::providers::{NO_PROVIDERS, ProviderRegistry};
 
 /// The user-facing side of a login: prompts and the browser.
@@ -56,6 +56,8 @@ type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 enum Method {
     OAuth,
     ApiKey,
+    /// A keyless server: nothing to store.
+    None,
 }
 
 /// Print a numbered menu and read the choice (1-based, Enter takes the first
@@ -112,7 +114,7 @@ struct Target {
     kind: Kind,
     env_vars: Vec<String>,
     /// Still to be written to `config.toml`, once the login succeeded.
-    new_in: Option<PathBuf>,
+    new_in: Option<(PathBuf, NewProvider)>,
 }
 
 impl Target {
@@ -165,9 +167,19 @@ fn add_provider(
     out: &mut dyn Write,
 ) -> Result<Target> {
     let path = config_path.context("cannot locate config.toml (set HOME or XDG_CONFIG_HOME)")?;
-    let labels: Vec<String> = Kind::ALL.iter().map(|k| k.label().to_string()).collect();
-    let kind = Kind::ALL[pick(p, "Provider type:", &labels)?];
-    let default = kind.label().to_ascii_lowercase();
+    let mut labels: Vec<String> = Kind::ALL.iter().map(|k| k.label().to_string()).collect();
+    labels.push(COMPATIBLE_LABEL.to_string());
+    let choice = pick(p, "Provider type:", &labels)?;
+    let (new, default) = match Kind::ALL.get(choice) {
+        Some(&kind) => (NewProvider::of(kind), kind.label().to_ascii_lowercase()),
+        None => {
+            let new = compatible_server(p, out)?;
+            let url = new.base_url.as_deref().unwrap_or_default();
+            let default = provider_setup::name_from_url(url)
+                .unwrap_or_else(|| provider_setup::COMPATIBLE_ID.to_string());
+            (new, default)
+        }
+    };
     let taken = providers.names();
     let name = loop {
         let answer = p.line(&format!("Name for this provider [{default}]: "))?;
@@ -189,9 +201,30 @@ fn add_provider(
     Ok(Target {
         env_vars: mot_providers::credentials::env_vars(&name),
         name,
-        kind,
-        new_in: Some(path.to_path_buf()),
+        kind: new.kind,
+        new_in: Some((path.to_path_buf(), new)),
     })
+}
+
+/// The OpenAI-compatible steps: the server's URL, asked again until it is
+/// valid, then whether it needs a key.
+fn compatible_server(p: &mut dyn Prompter, out: &mut dyn Write) -> Result<NewProvider> {
+    let url = loop {
+        let answer = p.line("Base URL (e.g. http://localhost:11434/v1): ")?;
+        match provider_setup::check_base_url(&answer) {
+            Ok(url) => break url,
+            Err(e) => writeln!(out, "Invalid URL. {e}")?,
+        }
+    };
+    let keyless = loop {
+        let answer = p.line("Does this server need an API key? [y/N]: ")?;
+        match answer.to_ascii_lowercase().as_str() {
+            "" | "n" | "no" => break true,
+            "y" | "yes" => break false,
+            _ => writeln!(out, "Answer y or n.")?,
+        }
+    };
+    NewProvider::compatible(&url, keyless)
 }
 
 /// `mot login [provider]`: sign in to a configured provider, storing the
@@ -257,13 +290,17 @@ async fn sign_in(
         )?,
         None => writeln!(out, "Signing in to \"{provider}\" ({kind}).")?,
     }
-    let method = if target.kind.supports_oauth() {
+    let keyless = target.new_in.as_ref().is_some_and(|(_, new)| new.keyless);
+    let method = if keyless {
+        Method::None
+    } else if target.kind.supports_oauth() {
         choose_method(p)?
     } else {
         Method::ApiKey
     };
 
     match method {
+        Method::None => {}
         Method::ApiKey => {
             let key = p.secret(&format!("{provider} API key (input hidden): "))?;
             flow.save_api_key(provider, &key)?;
@@ -285,8 +322,11 @@ async fn sign_in(
             writeln!(out, "Signed in to {provider} (oauth).")?;
         }
     }
-    if let Some(path) = &target.new_in {
-        provider_setup::append_provider(path, provider, target.kind)?;
+    if let Some((path, new)) = &target.new_in {
+        provider_setup::append_provider(path, provider, new)?;
+        if new.keyless {
+            writeln!(out, "Added \"{provider}\". It needs no key.")?;
+        }
     }
     if let Some((var, _)) = env_secret_in(&target.env_vars, env) {
         writeln!(
@@ -935,7 +975,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_type_selector_offers_anthropic_and_openai_only() {
+    async fn the_type_selector_offers_anthropic_openai_and_compatible_servers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         // Add a provider, then an unknown type number to stop after the prompt.
@@ -956,10 +996,8 @@ mod tests {
             types.contains("1) Anthropic") && types.contains("2) OpenAI"),
             "{types}"
         );
-        assert!(
-            !types.contains("3)") && !types.to_lowercase().contains("compatible"),
-            "{types}"
-        );
+        assert!(types.contains("3) OpenAI-compatible"), "{types}");
+        assert!(!types.contains("4)"), "{types}");
     }
 
     #[tokio::test]
@@ -999,6 +1037,88 @@ mod tests {
             config.providers["openai"],
             crate::config::ProviderConfig::of(crate::config::Kind::OpenAi)
         );
+    }
+
+    #[tokio::test]
+    async fn adding_a_keyless_compatible_server_asks_url_and_key_then_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let flow = flow();
+        // Add a provider, type 3 (OpenAI-compatible), a bad URL then a good
+        // one, no key, and the default name (from the host).
+        let mut p = Script::new(
+            &[
+                "4",
+                "3",
+                "localhost:11434",
+                "http://localhost:11434/v1",
+                "",
+                "",
+            ],
+            &[],
+        );
+        let mut out = Vec::new();
+        super::login(
+            &flow,
+            &providers(),
+            Some(&path),
+            None,
+            true,
+            &mut p,
+            &no_env,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let out = text(out);
+        assert!(out.contains("Invalid URL."), "{out}");
+        assert!(
+            out.contains("Added \"localhost\". It needs no key."),
+            "{out}"
+        );
+        assert_eq!(flow.store().get("localhost").unwrap(), None);
+        let config = crate::config::Config::load_from(&path).unwrap();
+        assert_eq!(
+            config.providers["localhost"],
+            provider_setup::NewProvider::compatible("http://localhost:11434/v1", true)
+                .unwrap()
+                .config()
+        );
+    }
+
+    #[tokio::test]
+    async fn adding_a_compatible_server_with_a_key_stores_it_under_the_derived_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let flow = flow();
+        let mut p = Script::new(
+            &["4", "3", "https://openrouter.ai/api/v1", "y", ""],
+            &["sk-or"],
+        );
+        let mut out = Vec::new();
+        super::login(
+            &flow,
+            &providers(),
+            Some(&path),
+            None,
+            true,
+            &mut p,
+            &no_env,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            flow.store().get("openrouter").unwrap(),
+            Some(mot_providers::StoredCredential::ApiKey { key }) if key == "sk-or"
+        ));
+        let config = crate::config::Config::load_from(&path).unwrap();
+        let spec = &config.providers["openrouter"];
+        assert_eq!(
+            spec.base_url.as_deref(),
+            Some("https://openrouter.ai/api/v1")
+        );
+        assert_eq!(spec.auth, None);
     }
 
     #[tokio::test]

@@ -177,6 +177,13 @@ web_search_model = "claude-haiku-5-5"      # optional: model for web_search/web_
 
 [providers.openai]
 kind = "openai"                            # API key from OPENAI_API_KEY or the keyring
+
+# OpenAI-compatible servers (Ollama, vLLM, LM Studio, OpenRouter, ...): kind "openai" plus a base_url.
+# `mot login` adds them as "OpenAI-compatible". Models are listed from the server.
+[providers.localhost]
+kind = "openai"
+base_url = "http://localhost:11434/v1"
+auth = "none"                              # the server takes no key
 ```
 
 ### Providers
@@ -185,6 +192,7 @@ kind = "openai"                            # API key from OPENAI_API_KEY or the 
 |---|---|
 | `anthropic` | Claude Pro/Max OAuth, API key |
 | `openai` | API key |
+| OpenAI-compatible (`openai` with `base_url`) | API key, or none |
 
 <details>
 <summary><b>Environment variables and file locations</b></summary>

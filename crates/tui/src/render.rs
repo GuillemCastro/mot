@@ -934,6 +934,42 @@ fn login_body(m: &LoginModal, width: usize) -> ModalBody {
             }
             " ↑↓ move · Enter select · Esc back "
         }
+        LoginStep::BaseUrl { input } => {
+            lines.push(Line::from(Span::styled(
+                format!("Base URL of the {kind_label} server"),
+                dim(),
+            )));
+            lines.push(Line::default());
+            let (row, col) = input_row(input, width);
+            cursor = Some((col, lines.len()));
+            if input.is_empty() {
+                let mut spans = row.spans;
+                spans.push(Span::styled("http://localhost:11434/v1", dim()));
+                lines.push(Line::from(spans));
+            } else {
+                lines.push(row);
+            }
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                "For example Ollama, vLLM, LM Studio or OpenRouter.",
+                dim(),
+            )));
+            " Enter continue · Ctrl+U clear · Esc back "
+        }
+        LoginStep::KeyNeeded { selected } => {
+            lines.push(Line::from(Span::styled(
+                format!("Does [{}] need an API key?", m.provider),
+                dim(),
+            )));
+            lines.push(Line::default());
+            lines.push(list_row("Yes, enter a key", *selected == 0));
+            lines.push(list_row("No, it is open (local servers)", *selected == 1));
+            " ↑↓ move · Enter select · Esc back "
+        }
+        LoginStep::Adding => {
+            lines.push(Line::from(Span::styled("Adding…", dim())));
+            " Esc cancel "
+        }
         LoginStep::Name { input } => {
             if m.providers.is_empty() {
                 lines.push(Line::from(Span::styled(
@@ -942,7 +978,7 @@ fn login_body(m: &LoginModal, width: usize) -> ModalBody {
                 )));
                 lines.push(Line::default());
             }
-            let default = m.kind.as_ref().map_or("", |k| k.id.as_str());
+            let default = m.default_name();
             lines.push(Line::from(Span::styled(
                 format!("Name for this {kind_label} provider"),
                 dim(),
@@ -953,7 +989,7 @@ fn login_body(m: &LoginModal, width: usize) -> ModalBody {
             if input.is_empty() {
                 // The default, as a placeholder after the prompt.
                 let mut spans = row.spans;
-                spans.push(Span::styled(default.to_string(), dim()));
+                spans.push(Span::styled(default, dim()));
                 lines.push(Line::from(spans));
             } else {
                 lines.push(row);
@@ -1535,12 +1571,14 @@ mod tests {
                     id: "anthropic".into(),
                     label: "Anthropic".into(),
                     oauth: true,
+                    base_url: false,
                     default_model: "claude-sonnet-5-5".into(),
                 },
                 crate::ProviderKind {
                     id: "keyed".into(),
                     label: "Keyed".into(),
                     oauth: false,
+                    base_url: false,
                     default_model: "k-1".into(),
                 },
             ],

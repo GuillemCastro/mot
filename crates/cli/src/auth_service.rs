@@ -8,23 +8,33 @@ use std::sync::Arc;
 use mot_providers::{AuthFlow, AuthStatus, CredentialKind, ProviderAuth};
 use mot_tui::{AuthEntry, AuthSource, CredentialKind as UiKind, OAuthStart, ProviderKind};
 
-use crate::config::{Kind, ProviderConfig};
-use crate::provider_setup;
+use crate::config::Kind;
+use crate::provider_setup::{self, COMPATIBLE_ID, COMPATIBLE_LABEL, NewProvider};
 use crate::providers::ProviderRegistry;
 
 type Env = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// The provider kinds `/login` offers, for the TUI.
+/// The provider types `/login` offers, for the TUI: every kind, then
+/// OpenAI-compatible servers (no default model: the server decides).
 pub fn provider_kinds() -> Vec<ProviderKind> {
-    Kind::ALL
+    let mut kinds: Vec<ProviderKind> = Kind::ALL
         .into_iter()
         .map(|k| ProviderKind {
             id: k.id().to_string(),
             label: k.label().to_string(),
             oauth: k.supports_oauth(),
+            base_url: false,
             default_model: k.default_model().to_string(),
         })
-        .collect()
+        .collect();
+    kinds.push(ProviderKind {
+        id: COMPATIBLE_ID.to_string(),
+        label: COMPATIBLE_LABEL.to_string(),
+        oauth: false,
+        base_url: true,
+        default_model: String::new(),
+    });
+    kinds
 }
 
 pub struct AuthService {
@@ -52,16 +62,33 @@ impl AuthService {
     }
 
     /// The kind a login targets: the configured provider's, or the one a new
-    /// provider is being added with. New names must be valid and free.
-    fn target(&self, provider: &str, new_kind: Option<&str>) -> Result<Kind, String> {
+    /// provider is being added with (plus what to write for it). New names
+    /// must be valid and free.
+    fn target(
+        &self,
+        provider: &str,
+        new_kind: Option<&str>,
+        base_url: Option<&str>,
+        keyless: bool,
+    ) -> Result<(Kind, Option<NewProvider>), String> {
         match new_kind {
             None => self
                 .providers
                 .kind(provider)
+                .map(|k| (k, None))
                 .ok_or_else(|| format!("unknown provider {provider:?}")),
             Some(id) => {
-                let kind =
-                    Kind::from_id(id).ok_or_else(|| format!("unknown provider type {id:?}"))?;
+                let new = if id == COMPATIBLE_ID {
+                    let url = base_url.ok_or("an OpenAI-compatible provider needs a base URL")?;
+                    NewProvider::compatible(url, keyless).map_err(|e| format!("{e:#}"))?
+                } else {
+                    let kind =
+                        Kind::from_id(id).ok_or_else(|| format!("unknown provider type {id:?}"))?;
+                    NewProvider::of(kind)
+                };
+                if keyless && !new.keyless {
+                    return Err("only OpenAI-compatible servers can skip the key".into());
+                }
                 if provider_setup::valid_name(provider).is_none() {
                     return Err(format!("invalid provider name {provider:?}"));
                 }
@@ -71,7 +98,7 @@ impl AuthService {
                 if self.config_path.is_none() {
                     return Err("cannot locate config.toml (set HOME or XDG_CONFIG_HOME)".into());
                 }
-                Ok(kind)
+                Ok((new.kind, Some(new)))
             }
         }
     }
@@ -89,18 +116,19 @@ impl AuthService {
     async fn finish(
         self: &Arc<Self>,
         provider: &str,
-        new_kind: Option<Kind>,
+        new: Option<NewProvider>,
     ) -> Result<Vec<AuthEntry>, String> {
-        if let (Some(kind), Some(path)) = (new_kind, self.config_path.clone()) {
+        if let (Some(new), Some(path)) = (new, self.config_path.clone()) {
             let name = provider.to_string();
+            let spec = new.config();
             tokio::task::spawn_blocking(move || {
-                provider_setup::append_provider(&path, &name, kind)
+                provider_setup::append_provider(&path, &name, &new)
             })
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("Signed in, but config.toml was not updated: {e:#}"))?;
             self.providers
-                .add(provider, ProviderConfig::of(kind))
+                .add(provider, spec)
                 .map_err(|e| format!("Signed in, but {e}"))?;
         }
         self.providers.reload().await;
@@ -137,7 +165,13 @@ impl AuthService {
             .auth_status_for(&self.env, &self.providers.configured())
             .iter()
             .filter_map(|row| {
-                let kind = self.providers.kind(&row.provider);
+                let kind = self.providers.kind(&row.provider).map(|k| {
+                    if self.providers.is_compatible(&row.provider) {
+                        COMPATIBLE_ID
+                    } else {
+                        k.id()
+                    }
+                });
                 // Leftover keyring logins of providers that are not configured
                 // stay listed so `/logout` can remove them.
                 let orphan = matches!(row.status, AuthStatus::Keyring(_));
@@ -146,19 +180,34 @@ impl AuthService {
             .collect()
     }
 
+    /// Store a key for `provider`. When `new_kind` is set the provider is
+    /// added too, at `base_url` for OpenAI-compatible servers.
     pub async fn save_api_key(
         self: &Arc<Self>,
         provider: &str,
         new_kind: Option<&str>,
+        base_url: Option<&str>,
         key: &str,
     ) -> Result<Vec<AuthEntry>, String> {
-        let kind = self.target(provider, new_kind)?;
+        let (_, new) = self.target(provider, new_kind, base_url, false)?;
         let (this, name, key) = (self.clone(), provider.to_string(), key.to_string());
         tokio::task::spawn_blocking(move || this.flow.save_api_key(&name, &key))
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        self.finish(provider, new_kind.map(|_| kind)).await
+        self.finish(provider, new).await
+    }
+
+    /// Add an OpenAI-compatible server that takes no key. Nothing is stored
+    /// in the keyring.
+    pub async fn add_keyless(
+        self: &Arc<Self>,
+        provider: &str,
+        new_kind: &str,
+        base_url: &str,
+    ) -> Result<Vec<AuthEntry>, String> {
+        let (_, new) = self.target(provider, Some(new_kind), Some(base_url), true)?;
+        self.finish(provider, new).await
     }
 
     /// Start the browser login. Opens the URL best-effort.
@@ -167,7 +216,7 @@ impl AuthService {
         provider: &str,
         new_kind: Option<&str>,
     ) -> Result<OAuthStart, String> {
-        let kind = self.target(provider, new_kind)?;
+        let (kind, _) = self.target(provider, new_kind, None, false)?;
         self.check_oauth(kind, provider)?;
         let start = self
             .flow
@@ -190,13 +239,13 @@ impl AuthService {
         start: &OAuthStart,
         pasted: &str,
     ) -> Result<Vec<AuthEntry>, String> {
-        let kind = self.target(provider, new_kind)?;
+        let (kind, new) = self.target(provider, new_kind, None, false)?;
         self.check_oauth(kind, provider)?;
         self.flow
             .complete_anthropic_oauth(provider, &start.verifier, &start.state, pasted)
             .await
             .map_err(|e| e.to_string())?;
-        self.finish(provider, new_kind.map(|_| kind)).await
+        self.finish(provider, new).await
     }
 
     pub async fn logout(self: &Arc<Self>, provider: &str) -> Result<Vec<AuthEntry>, String> {
@@ -209,14 +258,15 @@ impl AuthService {
     }
 }
 
-fn entry(row: &ProviderAuth, kind: Option<Kind>) -> AuthEntry {
+/// `kind` is the id of its [`ProviderKind`].
+fn entry(row: &ProviderAuth, kind: Option<&str>) -> AuthEntry {
     let ui = |k: CredentialKind| match k {
         CredentialKind::OAuth => UiKind::OAuth,
         CredentialKind::ApiKey => UiKind::ApiKey,
     };
     AuthEntry {
         provider: row.provider.clone(),
-        kind: kind.map_or_else(String::new, |k| k.id().to_string()),
+        kind: kind.unwrap_or_default().to_string(),
         source: match &row.status {
             AuthStatus::Keyring(k) => AuthSource::Keyring(ui(*k)),
             AuthStatus::Env { .. } => AuthSource::Env,
@@ -242,7 +292,12 @@ pub(crate) fn for_test(
     };
     let configured = providers
         .iter()
-        .map(|n| (n.to_string(), ProviderConfig::of(Kind::Anthropic)))
+        .map(|n| {
+            (
+                n.to_string(),
+                crate::config::ProviderConfig::of(Kind::Anthropic),
+            )
+        })
         .collect();
     let registry = Arc::new(
         ProviderRegistry::new(configured, store.clone())
@@ -305,7 +360,7 @@ mod tests {
         assert!(registry.resolve("work").await.is_err(), "not signed in yet");
 
         let entries = svc
-            .save_api_key("work", None, " sk-ant-api03-k ")
+            .save_api_key("work", None, None, " sk-ant-api03-k ")
             .await
             .unwrap();
         assert_eq!(
@@ -327,7 +382,7 @@ mod tests {
     #[tokio::test]
     async fn logout_reloads_and_flips_the_badge_to_no_auth() {
         let (svc, registry) = for_test(&["work"], None, &[]);
-        svc.save_api_key("work", None, "k").await.unwrap();
+        svc.save_api_key("work", None, None, "k").await.unwrap();
         assert!(registry.resolve("work").await.is_ok());
         let entries = svc.logout("work").await.unwrap();
         assert_eq!(source(&entries, "work"), AuthSource::None);
@@ -341,7 +396,9 @@ mod tests {
             None,
             &[("ANTHROPIC_API_KEY", "sk-ant-api03-e")],
         );
-        svc.save_api_key("anthropic", None, "k").await.unwrap();
+        svc.save_api_key("anthropic", None, None, "k")
+            .await
+            .unwrap();
         assert_eq!(source(&svc.entries().await, "anthropic"), AuthSource::Env);
         let entries = svc.logout("anthropic").await.unwrap();
         assert_eq!(source(&entries, "anthropic"), AuthSource::Env);
@@ -350,9 +407,16 @@ mod tests {
     #[tokio::test]
     async fn invalid_input_is_an_error_string_and_changes_nothing() {
         let (svc, _) = for_test(&["work"], None, &[]);
-        assert!(svc.save_api_key("work", None, "   ").await.is_err());
-        assert!(svc.save_api_key("not valid!", None, "k").await.is_err());
-        let err = svc.save_api_key("ghost", None, "k").await.unwrap_err();
+        assert!(svc.save_api_key("work", None, None, "   ").await.is_err());
+        assert!(
+            svc.save_api_key("not valid!", None, None, "k")
+                .await
+                .is_err()
+        );
+        let err = svc
+            .save_api_key("ghost", None, None, "k")
+            .await
+            .unwrap_err();
         assert!(err.contains("unknown provider"), "{err}");
         assert_eq!(svc.flow.store().get("ghost").unwrap(), None);
         assert_eq!(source(&svc.entries().await, "work"), AuthSource::None);
@@ -365,7 +429,7 @@ mod tests {
         let (svc, registry) = for_test(&[], Some(path.clone()), &[]);
 
         let entries = svc
-            .save_api_key("team", Some("anthropic"), "sk-ant-api03-k")
+            .save_api_key("team", Some("anthropic"), None, "sk-ant-api03-k")
             .await
             .unwrap();
         assert_eq!(
@@ -389,7 +453,7 @@ mod tests {
         assert_eq!(svc.flow.store().get("openai").unwrap(), None);
 
         let entries = svc
-            .save_api_key("openai", Some("openai"), "sk-test")
+            .save_api_key("openai", Some("openai"), None, "sk-test")
             .await
             .unwrap();
         assert_eq!(
@@ -403,6 +467,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compatible_servers_are_added_with_or_without_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mot/config.toml");
+        let (svc, registry) = for_test(&[], Some(path.clone()), &[]);
+
+        let entries = svc
+            .add_keyless("localhost", COMPATIBLE_ID, "http://localhost:11434/v1")
+            .await
+            .unwrap();
+        let local = entries.iter().find(|e| e.provider == "localhost").unwrap();
+        assert_eq!(
+            local.kind, COMPATIBLE_ID,
+            "labelled as compatible, not OpenAI"
+        );
+        assert_eq!(local.source, AuthSource::None);
+        assert!(registry.is_compatible("localhost"));
+        assert!(
+            registry.resolve("localhost").await.is_ok(),
+            "usable without a key"
+        );
+        assert_eq!(svc.flow.store().get("localhost").unwrap(), None);
+
+        svc.save_api_key(
+            "openrouter",
+            Some(COMPATIBLE_ID),
+            Some("https://openrouter.ai/api/v1"),
+            "sk-or",
+        )
+        .await
+        .unwrap();
+        let config = Config::load_from(&path).unwrap();
+        assert_eq!(
+            config.providers["localhost"].auth,
+            Some(crate::config::AuthMode::None)
+        );
+        assert_eq!(
+            config.providers["openrouter"].base_url.as_deref(),
+            Some("https://openrouter.ai/api/v1")
+        );
+        assert_eq!(config.providers["openrouter"].auth, None);
+    }
+
+    #[tokio::test]
+    async fn compatible_servers_need_a_valid_url_and_only_they_skip_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let (svc, _) = for_test(&[], Some(path.clone()), &[]);
+        let err = svc
+            .add_keyless("x", COMPATIBLE_ID, "ftp://x")
+            .await
+            .unwrap_err();
+        assert!(err.contains("http://"), "{err}");
+        let err = svc
+            .save_api_key("x", Some(COMPATIBLE_ID), None, "k")
+            .await
+            .unwrap_err();
+        assert!(err.contains("base URL"), "{err}");
+        let err = svc
+            .add_keyless("x", "anthropic", "http://h")
+            .await
+            .unwrap_err();
+        assert!(err.contains("skip the key"), "{err}");
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
     async fn adding_a_provider_is_refused_before_anything_is_stored_when_it_cannot_work() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -412,7 +542,10 @@ mod tests {
             ("Bad/Name", "anthropic", "invalid provider name"),
             ("fresh", "nope", "unknown provider type"),
         ] {
-            let err = svc.save_api_key(name, Some(kind), "k").await.unwrap_err();
+            let err = svc
+                .save_api_key(name, Some(kind), None, "k")
+                .await
+                .unwrap_err();
             assert!(err.contains(expect), "{err}");
             if name != "Bad/Name" {
                 assert_eq!(svc.flow.store().get(name).unwrap(), None, "{name}");
@@ -422,7 +555,7 @@ mod tests {
 
         let (no_path, _) = for_test(&[], None, &[]);
         let err = no_path
-            .save_api_key("fresh", Some("anthropic"), "k")
+            .save_api_key("fresh", Some("anthropic"), None, "k")
             .await
             .unwrap_err();
         assert!(err.contains("config.toml"), "{err}");
@@ -436,7 +569,7 @@ mod tests {
         std::fs::write(&path, "= broken").unwrap();
         let (svc, registry) = for_test(&[], Some(path), &[]);
         let err = svc
-            .save_api_key("team", Some("anthropic"), "k")
+            .save_api_key("team", Some("anthropic"), None, "k")
             .await
             .unwrap_err();
         assert!(
@@ -479,7 +612,9 @@ mod tests {
     fn the_tui_offers_openai_as_an_api_key_only_kind() {
         let kinds = provider_kinds();
         let ids: Vec<_> = kinds.iter().map(|k| k.id.as_str()).collect();
-        assert_eq!(ids, ["anthropic", "openai"]);
+        assert_eq!(ids, ["anthropic", "openai", "openai-compatible"]);
+        assert!(kinds[2].base_url && !kinds[2].oauth);
+        assert!(kinds[2].default_model.is_empty(), "the server decides");
         let openai = &kinds[1];
         assert_eq!(openai.label, "OpenAI");
         assert!(!openai.oauth);

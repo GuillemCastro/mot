@@ -195,6 +195,13 @@ impl ProviderRegistry {
         }
     }
 
+    /// Whether `name` is an OpenAI-compatible server: `openai` with a `base_url`.
+    pub fn is_compatible(&self, name: &str) -> bool {
+        lock(&self.specs)
+            .get(name)
+            .is_some_and(|s| s.kind == Kind::OpenAi && s.base_url.is_some())
+    }
+
     /// The model to start with when none is named: the first provider's
     /// default, or `None` when nothing is configured.
     pub fn default_model(&self) -> Option<ModelRef> {

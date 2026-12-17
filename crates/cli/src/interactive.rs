@@ -346,11 +346,25 @@ impl Backend {
             UiCommand::SaveApiKey {
                 provider,
                 new_kind,
+                base_url,
                 key,
                 reply,
             } => self.spawn_auth(reply, move |auth| async move {
-                auth.save_api_key(&provider, new_kind.as_deref(), key.expose())
-                    .await
+                auth.save_api_key(
+                    &provider,
+                    new_kind.as_deref(),
+                    base_url.as_deref(),
+                    key.expose(),
+                )
+                .await
+            }),
+            UiCommand::AddKeyless {
+                provider,
+                kind,
+                base_url,
+                reply,
+            } => self.spawn_auth(reply, move |auth| async move {
+                auth.add_keyless(&provider, &kind, &base_url).await
             }),
             UiCommand::BeginOAuth {
                 provider,
@@ -1196,6 +1210,7 @@ mod tests {
         h.send(UiCommand::SaveApiKey {
             provider: "anthropic".into(),
             new_kind: None,
+            base_url: None,
             key: Secret::new("sk-ant-api03-k"),
             reply: tx,
         });
@@ -1246,6 +1261,7 @@ mod tests {
         h.send(UiCommand::SaveApiKey {
             provider: "anthropic".into(),
             new_kind: None,
+            base_url: None,
             key: Secret::new("k"),
             reply: tx,
         });
