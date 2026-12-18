@@ -16,12 +16,13 @@ use mot_tools_mcp::{McpManager, ServerInfo, ServerStatus};
 use mot_tui::{McpAction, McpEntry, McpStatus, SkillSummary, TuiConfig, UiCommand};
 
 use crate::auth_service::AuthService;
+use crate::last_model::LastModel;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{RwLock, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
 
 pub struct Options {
-    /// `None` when no provider is configured.
+    /// `None` until a model has been selected.
     pub model: Option<ModelRef>,
     pub max_turns: u32,
     pub thinking: ThinkingLevel,
@@ -72,6 +73,7 @@ pub async fn run(
     providers: Arc<dyn ProviderResolver>,
     active: watch::Sender<ModelRef>,
     opts: Options,
+    last_model: LastModel,
 ) -> Result<Outcome> {
     // A new session is seeded with the project instructions but writes them
     // to disk only with its first message, so an unused session leaves no file.
@@ -154,6 +156,7 @@ pub async fn run(
         events: event_tx,
         cancel: CancellationToken::new(),
         persisted: 0,
+        last_model,
     };
     let backend = tokio::spawn(backend.serve(command_rx));
 
@@ -193,6 +196,7 @@ struct Backend {
     cancel: CancellationToken,
     /// `history` length already written when the current run started.
     persisted: usize,
+    last_model: LastModel,
 }
 
 type Run = JoinHandle<Vec<Message>>;
@@ -238,7 +242,7 @@ impl Backend {
                     return; // the UI does not send this mid-run
                 }
                 self.append(vec![Message::user(text)]);
-                *run = Some(self.start_run());
+                *run = Some(self.start_run().await);
             }
             UiCommand::ActivateSkill { name, input } => {
                 if run.is_some() {
@@ -253,7 +257,7 @@ impl Backend {
                         }
                         self.append(new);
                         if start {
-                            *run = Some(self.start_run());
+                            *run = Some(self.start_run().await);
                         }
                     }
                     Err(e) => {
@@ -423,12 +427,14 @@ impl Backend {
     }
 
     /// Run the agent over the current history on its own task.
-    fn start_run(&mut self) -> Run {
+    async fn start_run(&mut self) -> Run {
         let agent = self.agent.clone();
         self.cancel = CancellationToken::new();
         let cancel = self.cancel.clone();
         let mut history = std::mem::take(&mut self.history);
         self.persisted = history.len();
+        let model = self.active.borrow().clone();
+        self.remember_model(&model).await;
         tokio::spawn(async move {
             // Failures are reported through the event stream.
             let _ = agent.run(&mut history, &cancel).await;
@@ -442,9 +448,16 @@ impl Backend {
         match crate::providers::validate_switch(&*self.providers, &model).await {
             Ok(()) => {
                 self.agent.update_settings(|s| s.model = model.clone());
-                self.active.send_replace(model);
+                self.active.send_replace(model.clone());
+                self.remember_model(&model).await;
             }
             Err(e) => self.error(format!("cannot switch to {model}: {e}")),
+        }
+    }
+
+    async fn remember_model(&mut self, model: &ModelRef) {
+        if let Err(e) = self.last_model.remember(model).await {
+            self.error(format!("cannot remember the last model: {e}"));
         }
     }
 
@@ -711,6 +724,7 @@ mod tests {
             events: event_tx,
             cancel: CancellationToken::new(),
             persisted: 0,
+            last_model: LastModel::load(Some(dir.path().into())),
         };
         let harness = Harness {
             commands,
@@ -1118,7 +1132,11 @@ mod tests {
         assert_eq!(text_of(&events), "from b");
         assert!(a.seen.lock().unwrap().is_empty());
         assert_eq!(b.seen.lock().unwrap()[0].0, "vendor/m2");
-        h.finish().await;
+        let (_, _, dir) = h.finish().await;
+        assert_eq!(
+            LastModel::load(Some(dir.path().into())).get(),
+            Some(&ModelRef::new("other", "vendor/m2"))
+        );
     }
 
     #[tokio::test]

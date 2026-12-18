@@ -32,8 +32,8 @@ pub use login::name_from_url;
 
 /// Everything the TUI needs to start.
 pub struct TuiConfig {
-    /// Active model, shown in the status bar and marked in `/model`. `None`
-    /// when no provider is configured.
+    /// Active model, shown in the status bar and marked in `/model`.
+    /// `None` until a model has been selected.
     pub model: Option<ModelRef>,
     /// Active thinking level, reported by `/thinking`.
     pub thinking: ThinkingLevel,
@@ -263,8 +263,6 @@ pub struct ProviderKind {
     /// Adding one asks for the server's base URL, then whether it needs a
     /// key (OpenAI-compatible servers).
     pub base_url: bool,
-    /// Model to start with when this is the first provider.
-    pub default_model: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

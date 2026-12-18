@@ -1579,7 +1579,6 @@ mod tests {
                     oauth: true,
                     oauth_label: "Claude Pro/Max account".into(),
                     base_url: false,
-                    default_model: "claude-sonnet-5-5".into(),
                 },
                 crate::ProviderKind {
                     id: "keyed".into(),
@@ -1587,7 +1586,6 @@ mod tests {
                     oauth: false,
                     oauth_label: "Claude Pro/Max account".into(),
                     base_url: false,
-                    default_model: "k-1".into(),
                 },
             ],
             model: Some(mot_core::ModelRef::new("anthropic", "claude-sonnet-5-5")),
@@ -2047,7 +2045,7 @@ mod tests {
 
     #[test]
     fn without_a_provider_the_status_bar_says_in_red_to_log_in() {
-        let mut s = state();
+        let mut s = state_with_auth(Vec::new());
         s.model = None;
         let mut off = Offscreen::default();
         let mut cache = ViewCache::default();

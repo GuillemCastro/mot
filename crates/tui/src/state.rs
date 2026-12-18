@@ -216,7 +216,7 @@ pub struct ViewInfo {
 pub struct AppState {
     pub entries: Vec<Entry>,
     next_id: EntryId,
-    /// `None` while no provider is configured.
+    /// `None` until a model has been selected.
     pub model: Option<ModelRef>,
     pub thinking: ThinkingLevel,
     pub session_id: String,
@@ -731,7 +731,15 @@ impl AppState {
     pub fn model_label(&self) -> String {
         match &self.model {
             Some(model) => format!("{model} ({})", self.thinking),
-            None => NO_PROVIDER.to_string(),
+            None => self.no_model_hint().to_string(),
+        }
+    }
+
+    fn no_model_hint(&self) -> &'static str {
+        if self.auth.iter().any(|entry| !entry.kind.is_empty()) {
+            "No model selected. Run /model to choose one"
+        } else {
+            NO_PROVIDER
         }
     }
 
@@ -775,23 +783,13 @@ impl AppState {
         self.auth = done.entries;
         self.overlay = Overlay::None;
         self.push_notice(done.notice, false);
-        // The first provider becomes the active one, so the user can chat now.
-        match (&self.model, done.signed_in) {
-            (None, Some(provider)) => self
-                .default_model_of(&provider)
-                .map(Effect::SetModel)
-                .into_iter()
-                .collect(),
-            _ => Vec::new(),
+        if self.model.is_none() && done.signed_in.is_some() {
+            self.run_command(Command::Model {
+                query: String::new(),
+            })
+        } else {
+            Vec::new()
         }
-    }
-
-    /// The model a provider starts with, from its kind. Kinds without one
-    /// (OpenAI-compatible servers) leave the choice to `/model`.
-    fn default_model_of(&self, provider: &str) -> Option<ModelRef> {
-        let entry = self.auth.iter().find(|e| e.provider == provider)?;
-        let kind = self.kinds.iter().find(|k| k.id == entry.kind)?;
-        (!kind.default_model.is_empty()).then(|| ModelRef::new(provider, &kind.default_model))
     }
 
     /// Feed a backend reply to the open `/mcp` modal; stale replies are dropped.
@@ -1059,7 +1057,7 @@ impl AppState {
         match commands::parse(&text) {
             Input::Message(m) if m.trim().is_empty() => Vec::new(),
             Input::Message(_) if self.model.is_none() => {
-                self.set_hint("No provider yet. Type /login to add one.");
+                self.set_hint(self.no_model_hint());
                 Vec::new()
             }
             Input::Message(m) => {
@@ -1179,7 +1177,7 @@ impl AppState {
             return Vec::new();
         }
         if self.model.is_none() && !args.is_empty() {
-            self.set_hint("No provider yet. Type /login to add one.");
+            self.set_hint(self.no_model_hint());
             return Vec::new();
         }
         if !self.skills.iter().any(|s| s.name == name) {
@@ -1640,7 +1638,7 @@ mod tests {
 
     #[test]
     fn without_a_provider_messages_are_kept_and_the_hint_says_to_log_in() {
-        let mut s = state();
+        let mut s = state_with_auth(Vec::new());
         s.model = None;
         assert_eq!(s.model_label(), NO_PROVIDER);
         assert_eq!(s.auth_badge(), "no-auth");
@@ -1649,6 +1647,18 @@ mod tests {
         assert_eq!(s.composer.text(), "hello");
         assert!(!s.busy);
         assert!(s.hint.as_ref().unwrap().0.contains("/login"));
+    }
+
+    #[test]
+    fn with_a_provider_but_no_model_the_hint_says_to_choose_a_model() {
+        let mut s = state_with_auth(vec![auth_entry("anthropic", AuthSource::Env)]);
+        s.model = None;
+        assert!(s.model_label().contains("/model"));
+        type_str(&mut s, "hello");
+        assert!(s.handle_key(key(KeyCode::Enter)).is_empty());
+        assert_eq!(s.composer.text(), "hello");
+        assert!(!s.busy);
+        assert!(s.hint.as_ref().unwrap().0.contains("/model"));
     }
 
     #[test]
@@ -1866,7 +1876,6 @@ mod tests {
             oauth: true,
             oauth_label: "Claude Pro/Max account".into(),
             base_url: false,
-            default_model: "claude-sonnet-5-5".into(),
         }
     }
 
@@ -1939,7 +1948,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_login_adds_the_provider_then_makes_its_model_the_active_one() {
+    fn the_first_login_opens_the_model_picker_without_selecting_a_model() {
         let mut s = state_with_auth(Vec::new());
         s.model = None;
         assert_eq!(s.model_label(), NO_PROVIDER);
@@ -1968,14 +1977,9 @@ mod tests {
             AuthSource::Keyring(CredentialKind::ApiKey),
         )];
         let effects = s.auth_reply(1, AuthReply::Entries(Ok(entries)));
-        assert_eq!(
-            effects,
-            [Effect::SetModel(ModelRef::new(
-                "anthropic",
-                "claude-sonnet-5-5"
-            ))]
-        );
-        assert!(matches!(s.overlay, Overlay::None));
+        assert_eq!(effects, [Effect::RequestModels]);
+        assert!(matches!(s.overlay, Overlay::Models(_)));
+        assert!(s.model.is_none());
         let (text, error) = last_notice(&s);
         assert_eq!(text, "Saved API key for anthropic (api-key).");
         assert!(!error && !text.contains("sk-live"));

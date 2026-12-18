@@ -904,7 +904,6 @@ mod tests {
             oauth: true,
             oauth_label: "Claude Pro/Max account".into(),
             base_url: false,
-            default_model: "claude-sonnet-5-5".into(),
         }
     }
 
@@ -916,7 +915,6 @@ mod tests {
             oauth: false,
             oauth_label: "Claude Pro/Max account".into(),
             base_url: false,
-            default_model: "k-1".into(),
         }
     }
 
@@ -983,7 +981,6 @@ mod tests {
             oauth: false,
             oauth_label: "Claude Pro/Max account".into(),
             base_url: true,
-            default_model: String::new(),
         }
     }
 
