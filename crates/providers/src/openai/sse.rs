@@ -280,7 +280,7 @@ impl Parser {
     }
 }
 
-fn stream_error(code: Option<String>, message: String) -> ProviderError {
+pub(super) fn stream_error(code: Option<String>, message: String) -> ProviderError {
     let text = match (code.filter(|c| !c.is_empty()), message.is_empty()) {
         (Some(code), false) => format!("{code}: {message}"),
         (Some(code), true) => code,
@@ -290,9 +290,35 @@ fn stream_error(code: Option<String>, message: String) -> ProviderError {
     ProviderError::Stream(text)
 }
 
-struct State<S> {
+/// A wire's event translator, driven by [`drive`].
+pub(super) trait WireParser: Send + 'static {
+    /// Translate one SSE `data:` payload (never empty, never `[DONE]`).
+    fn handle(&mut self, data: &str, out: &mut Vec<StreamChunk>) -> Result<(), ProviderError>;
+    /// The response is complete: stop reading.
+    fn finished(&self) -> bool;
+    /// The `data: [DONE]` marker or the end of the body arrived first.
+    /// Returns whether the response is complete. Incomplete means the
+    /// connection closed early.
+    fn end(&mut self, out: &mut Vec<StreamChunk>) -> bool;
+}
+
+impl WireParser for Parser {
+    fn handle(&mut self, data: &str, out: &mut Vec<StreamChunk>) -> Result<(), ProviderError> {
+        Parser::handle(self, data, out)
+    }
+
+    fn finished(&self) -> bool {
+        self.finished
+    }
+
+    fn end(&mut self, _out: &mut Vec<StreamChunk>) -> bool {
+        self.finished
+    }
+}
+
+struct State<S, P> {
     events: S,
-    parser: Parser,
+    parser: P,
     queue: VecDeque<StreamChunk>,
     scratch: Vec<StreamChunk>,
     ended: bool,
@@ -306,9 +332,21 @@ where
     B: AsRef<[u8]> + Send + 'static,
     E: Display + Send + 'static,
 {
+    drive(bytes, Parser::new(signature_tag))
+}
+
+/// Feed an SSE body through `parser`. Ends once the parser is finished. A
+/// body that ends (or says `[DONE]`) before then yields an error.
+pub(super) fn drive<S, B, E, P>(bytes: S, parser: P) -> ChunkStream
+where
+    S: Stream<Item = Result<B, E>> + Send + 'static,
+    B: AsRef<[u8]> + Send + 'static,
+    E: Display + Send + 'static,
+    P: WireParser,
+{
     let state = State {
         events: Box::pin(bytes).eventsource(),
-        parser: Parser::new(signature_tag),
+        parser,
         queue: VecDeque::new(),
         scratch: Vec::new(),
         ended: false,
@@ -321,32 +359,35 @@ where
             if st.ended {
                 return None;
             }
-            match st.events.next().await {
-                Some(Ok(event)) => {
-                    if event.data.is_empty() || event.data == "[DONE]" {
-                        continue;
-                    }
-                    let handled = st.parser.handle(&event.data, &mut st.scratch);
-                    st.queue.extend(st.scratch.drain(..));
-                    st.ended = st.parser.finished;
-                    if let Err(e) = handled {
-                        st.ended = true;
-                        return Some((Err(e), st));
-                    }
-                }
+            let event = st.events.next().await;
+            let data = match &event {
+                Some(Ok(event)) if event.data.is_empty() => continue,
+                Some(Ok(event)) if event.data.trim() != "[DONE]" => event.data.as_str(),
                 Some(Err(e)) => {
                     st.ended = true;
                     return Some((Err(ProviderError::Stream(e.to_string())), st));
                 }
-                None => {
+                // `[DONE]` or the end of the body.
+                _ => {
                     st.ended = true;
-                    if !st.parser.finished {
+                    let complete = st.parser.end(&mut st.scratch);
+                    st.queue.extend(st.scratch.drain(..));
+                    if !complete {
                         let e = ProviderError::Stream(
                             "connection closed before the response finished".into(),
                         );
+                        st.queue.clear();
                         return Some((Err(e), st));
                     }
+                    continue;
                 }
+            };
+            let handled = st.parser.handle(data, &mut st.scratch);
+            st.queue.extend(st.scratch.drain(..));
+            st.ended = st.parser.finished();
+            if let Err(e) = handled {
+                st.ended = true;
+                return Some((Err(e), st));
             }
         }
     }))

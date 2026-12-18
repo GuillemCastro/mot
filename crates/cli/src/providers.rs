@@ -869,12 +869,12 @@ mod tests {
         spec.auth = Some(AuthMode::None);
         let (r, _) = registry(&[("local", spec.clone())], &[]);
         let err = ask(&r, "local", "m").await;
-        assert!(err.contains("chat wire"), "{err}");
+        assert!(err.contains("/v1/chat/completions"), "{err}");
 
         spec.wire_api = Some(WireApi::Responses);
         let (r, _) = registry(&[("local", spec)], &[]);
         let err = ask(&r, "local", "m").await;
-        assert!(!err.contains("chat wire"), "{err}");
+        assert!(err.contains("/v1/responses"), "{err}");
     }
 
     #[test]
