@@ -258,6 +258,8 @@ pub struct ProviderKind {
     pub label: String,
     /// Whether it offers a browser login besides API keys.
     pub oauth: bool,
+    /// The browser login, as offered (`ChatGPT Plus/Pro account`).
+    pub oauth_label: String,
     /// Adding one asks for the server's base URL, then whether it needs a
     /// key (OpenAI-compatible servers).
     pub base_url: bool,

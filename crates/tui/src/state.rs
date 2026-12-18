@@ -1864,6 +1864,7 @@ mod tests {
             id: "anthropic".into(),
             label: "Anthropic".into(),
             oauth: true,
+            oauth_label: "Claude Pro/Max account".into(),
             base_url: false,
             default_model: "claude-sonnet-5-5".into(),
         }

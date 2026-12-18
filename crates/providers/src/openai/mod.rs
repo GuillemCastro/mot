@@ -1,13 +1,20 @@
-//! OpenAI with an API key, over the Responses API (`/responses`) or Chat
+//! OpenAI with an API key or a ChatGPT sign-in, over the Responses API (`/responses`) or Chat
 //! Completions (`/chat/completions`), both SSE streaming.
 //!
 //! Also serves OpenAI-compatible servers through
 //! [`with_base_url`](OpenAiProvider::with_base_url), where Chat Completions is
 //! the default wire. OpenAI-only request fields are sent to the official
 //! endpoint only.
+//!
+//! A keyring OAuth login is a ChatGPT sign-in: requests then go to the
+//! ChatGPT backend ([`chatgpt::BACKEND_URL`]) and the token is refreshed
+//! before it expires.
 
 mod catalog;
 mod chat;
+// The login half is used by `auth_flow`, which needs both features.
+#[cfg_attr(not(feature = "anthropic"), allow(dead_code))]
+pub mod chatgpt;
 mod efforts;
 mod models;
 mod request;
@@ -21,7 +28,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use mot_core::{ChatRequest, ChunkStream, ModelInfo, Provider, ProviderError};
 
-use crate::credentials::{self, CredentialStore};
+use crate::credentials::{self, CredentialStore, StoredCredential};
 use crate::http::{error_chain, send};
 
 pub use models::ModelOverride;
@@ -40,9 +47,23 @@ pub enum WireApi {
     Chat,
 }
 
+/// Refresh a ChatGPT token this long before it expires.
+const REFRESH_SKEW: i64 = 60;
+
+/// A ChatGPT sign-in.
+#[derive(Clone)]
+struct ChatGptLogin {
+    access_token: String,
+    refresh_token: Option<String>,
+    /// Unix seconds.
+    expires_at: Option<i64>,
+    account_id: String,
+}
+
 /// What requests authenticate with right now.
 enum AuthState {
     Key(String),
+    ChatGpt(ChatGptLogin),
     /// Nothing usable was found. The text says how to sign in.
     Missing(String),
 }
@@ -65,6 +86,19 @@ pub struct OpenAiProvider {
     overrides: BTreeMap<String, ModelOverride>,
     /// Built on first request so startup never pays for TLS initialization.
     client: OnceLock<reqwest::Client>,
+    /// ChatGPT endpoints, overridable for tests.
+    chatgpt_url: String,
+    token_url: String,
+    /// Serializes token refreshes: refresh tokens are single-use.
+    refreshing: tokio::sync::Mutex<()>,
+}
+
+/// How a request is sent.
+struct Route {
+    base_url: String,
+    bearer: Option<String>,
+    /// Set for the ChatGPT backend.
+    account_id: Option<String>,
 }
 
 impl OpenAiProvider {
@@ -79,6 +113,9 @@ impl OpenAiProvider {
             wire_api: None,
             overrides: BTreeMap::new(),
             client: OnceLock::new(),
+            chatgpt_url: chatgpt::BACKEND_URL.to_string(),
+            token_url: chatgpt::TOKEN_URL.to_string(),
+            refreshing: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -134,6 +171,23 @@ impl OpenAiProvider {
         self
     }
 
+    /// Use other ChatGPT backend and token URLs (tests).
+    #[doc(hidden)]
+    pub fn with_chatgpt_endpoints(
+        mut self,
+        backend: impl Into<String>,
+        token: impl Into<String>,
+    ) -> Self {
+        self.chatgpt_url = backend.into();
+        self.token_url = token.into();
+        self
+    }
+
+    /// Whether requests go to the ChatGPT backend (a ChatGPT sign-in).
+    pub fn is_chatgpt(&self) -> bool {
+        !self.keyless && matches!(&*lock(&self.auth), AuthState::ChatGpt(_))
+    }
+
     /// For servers that need no key: nothing is ever sent as credentials.
     pub fn without_auth(mut self) -> Self {
         self.keyless = true;
@@ -168,7 +222,7 @@ impl OpenAiProvider {
         }
         match &*lock(&self.auth) {
             AuthState::Missing(reason) => Some(reason.clone()),
-            AuthState::Key(_) => None,
+            AuthState::Key(_) | AuthState::ChatGpt(_) => None,
         }
     }
 
@@ -259,9 +313,113 @@ impl OpenAiProvider {
         }
         match &*lock(&self.auth) {
             AuthState::Key(key) => Ok(Some(key.clone())),
+            AuthState::ChatGpt(login) => Ok(Some(login.access_token.clone())),
             AuthState::Missing(reason) => Err(ProviderError::Auth(reason.clone())),
         }
     }
+
+    /// Where and how the next request goes. Refreshes a ChatGPT token that
+    /// expires within [`REFRESH_SKEW`].
+    async fn route(&self) -> Result<Route, ProviderError> {
+        let login = match &*lock(&self.auth) {
+            _ if self.keyless => None,
+            AuthState::ChatGpt(login) => Some(login.clone()),
+            AuthState::Key(key) => {
+                return Ok(Route {
+                    base_url: self.base_url.clone(),
+                    bearer: Some(key.clone()),
+                    account_id: None,
+                });
+            }
+            AuthState::Missing(reason) => return Err(ProviderError::Auth(reason.clone())),
+        };
+        let Some(login) = login else {
+            return Ok(Route {
+                base_url: self.base_url.clone(),
+                bearer: None,
+                account_id: None,
+            });
+        };
+        let login = self.fresh(login).await?;
+        Ok(Route {
+            base_url: self.chatgpt_url.clone(),
+            bearer: Some(login.access_token),
+            account_id: Some(login.account_id),
+        })
+    }
+
+    /// `login`, refreshed and persisted when it is due.
+    async fn fresh(&self, login: ChatGptLogin) -> Result<ChatGptLogin, ProviderError> {
+        let now = crate::oauth::now_secs();
+        if login.expires_at.is_none_or(|t| t - REFRESH_SKEW > now) {
+            return Ok(login);
+        }
+        let _guard = self.refreshing.lock().await;
+        // Another request may have refreshed while this one waited.
+        if let AuthState::ChatGpt(current) = &*lock(&self.auth)
+            && current.expires_at.is_none_or(|t| t - REFRESH_SKEW > now)
+        {
+            return Ok(current.clone());
+        }
+        let expired = login.expires_at.is_some_and(|t| t <= now);
+        let Some(refresh_token) = login.refresh_token.clone() else {
+            return if expired {
+                Err(ProviderError::Auth(
+                    self.relogin("the ChatGPT sign-in expired"),
+                ))
+            } else {
+                Ok(login)
+            };
+        };
+        match chatgpt::refresh(self.client()?, &self.token_url, &refresh_token).await {
+            Ok(tokens) => {
+                let id_token = tokens.id_token.clone();
+                let stored = tokens.into_stored(now, Some(&refresh_token));
+                let Some(fresh) = chatgpt_login(&stored, id_token.as_deref()) else {
+                    return Err(ProviderError::Auth(
+                        self.relogin("the refreshed ChatGPT token names no account"),
+                    ));
+                };
+                if let Some(store) = self.store.clone() {
+                    let id = self.id.clone();
+                    let _ = tokio::task::spawn_blocking(move || store.set(&id, &stored)).await;
+                }
+                *lock(&self.auth) = AuthState::ChatGpt(fresh.clone());
+                Ok(fresh)
+            }
+            // A still-valid token keeps working until it expires.
+            Err(_) if !expired => Ok(login),
+            Err(e) => Err(ProviderError::Auth(
+                self.relogin(&format!("the ChatGPT sign-in could not be renewed ({e})")),
+            )),
+        }
+    }
+
+    fn relogin(&self, why: &str) -> String {
+        format!("{why}. Run `mot login {}` (or /login in the TUI)", self.id)
+    }
+}
+
+/// A ChatGPT login from a stored OAuth credential. The account comes from
+/// the ID token when there is one, else from the access token.
+fn chatgpt_login(stored: &StoredCredential, id_token: Option<&str>) -> Option<ChatGptLogin> {
+    let StoredCredential::OAuth {
+        access_token,
+        refresh_token,
+        expires_at,
+    } = stored
+    else {
+        return None;
+    };
+    let account_id = id_token
+        .and_then(chatgpt::account_id)
+        .or_else(|| chatgpt::account_id(access_token))?;
+    Some(ChatGptLogin {
+        access_token: access_token.clone(),
+        refresh_token: refresh_token.clone(),
+        expires_at: expires_at.or_else(|| chatgpt::expires_at(access_token)),
+        account_id,
+    })
 }
 
 /// Environment, then keyring. Never fails: a missing or unreadable key becomes
@@ -280,6 +438,16 @@ fn resolve_with(
         "run `mot login {id}` (or /login in the TUI), or set {}",
         vars.join(" / ")
     );
+    if credentials::env_secret_in(vars, env).is_none()
+        && let Ok(Some(stored @ StoredCredential::OAuth { .. })) = store.get(id)
+    {
+        return match chatgpt_login(&stored, None) {
+            Some(login) => AuthState::ChatGpt(login),
+            None => AuthState::Missing(format!(
+                "the stored {id} sign-in names no ChatGPT account: {how}"
+            )),
+        };
+    }
     match credentials::resolve_secret_with(id, vars, env, store) {
         Ok(Some(found)) => AuthState::Key(found.secret),
         Ok(None) => AuthState::Missing(format!("not signed in to {id}: {how}")),
@@ -301,12 +469,17 @@ impl Provider for OpenAiProvider {
     }
 
     async fn stream(&self, request: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
-        let key = self.api_key()?;
-        let wire = self.wire_api();
+        let route = self.route().await?;
+        let chatgpt = route.account_id.is_some();
+        let wire = if chatgpt {
+            WireApi::Responses
+        } else {
+            self.wire_api()
+        };
         let (path, body) = match wire {
             WireApi::Responses => (
                 "responses",
-                request::build_body(&request, self.native(), &self.id),
+                request::build_body(&request, self.native(), chatgpt, &self.id),
             ),
             WireApi::Chat => (
                 "chat/completions",
@@ -317,12 +490,21 @@ impl Provider for OpenAiProvider {
             body.map_err(|e| ProviderError::Request(format!("cannot encode request: {e}")))?;
         let mut rb = self
             .client()?
-            .post(format!("{}/{path}", self.base_url))
+            .post(format!("{}/{path}", route.base_url))
             .header("content-type", "application/json")
             .header("accept", "text/event-stream")
             .body(body);
-        if let Some(key) = key {
+        if let Some(key) = route.bearer {
             rb = rb.bearer_auth(key);
+        }
+        if let Some(account) = route.account_id {
+            rb = rb
+                .header("chatgpt-account-id", account)
+                .header("openai-beta", "responses=experimental")
+                .header("originator", chatgpt::ORIGINATOR);
+            if let Some(session) = request.session_id.filter(|s| !s.is_empty()) {
+                rb = rb.header("session_id", session);
+            }
         }
         let response = send(rb).await?;
         Ok(match wire {
@@ -368,7 +550,7 @@ mod tests {
     fn key(state: &AuthState) -> Option<&str> {
         match state {
             AuthState::Key(k) => Some(k),
-            AuthState::Missing(_) => None,
+            AuthState::ChatGpt(_) | AuthState::Missing(_) => None,
         }
     }
 
@@ -716,5 +898,139 @@ mod discovery_tests {
         let models = p.list_models().await.unwrap();
         assert!(!models.is_empty());
         assert_eq!(models, p.builtin_models());
+    }
+}
+
+#[cfg(test)]
+mod chatgpt_tests {
+    use super::*;
+    use crate::test_http;
+    use crate::{MemoryBackend, StoredCredential};
+    use futures_util::StreamExt;
+    use mot_core::{ContentBlock, Message, Role, ThinkingLevel};
+    use std::sync::Arc;
+
+    const DONE: &str = concat!(
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",",
+        "\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
+    );
+
+    fn signed_in(expires_at: i64) -> CredentialStore {
+        let store = CredentialStore::with_backend(Arc::new(MemoryBackend::default()));
+        store
+            .set(
+                "chatgpt",
+                &StoredCredential::OAuth {
+                    access_token: chatgpt::test_jwt("acc-1", expires_at),
+                    refresh_token: Some("r1".into()),
+                    expires_at: Some(expires_at),
+                },
+            )
+            .unwrap();
+        store
+    }
+
+    async fn ask(p: &OpenAiProvider) {
+        let messages = [Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: "hi".into() }],
+        }];
+        let request = ChatRequest {
+            model: "gpt-6.2-sol",
+            system: Some("Be brief."),
+            messages: &messages,
+            tools: &[],
+            max_tokens: Some(100),
+            thinking: ThinkingLevel::Off,
+            session_id: Some("sess-9"),
+        };
+        let chunks: Vec<_> = p.stream(request).await.unwrap().collect().await;
+        assert!(chunks.iter().all(Result::is_ok), "{chunks:?}");
+    }
+
+    #[tokio::test]
+    async fn a_chatgpt_login_talks_to_the_backend_with_its_account() {
+        let far = crate::oauth::now_secs() + 3600;
+        let (base, server) = test_http::serve(vec![("200 OK", DONE.into())]).await;
+        let p = OpenAiProvider::named("chatgpt", signed_in(far))
+            .with_chatgpt_endpoints(format!("{base}/codex"), "http://127.0.0.1:9/t");
+        assert!(p.is_chatgpt());
+        assert_eq!(p.auth_problem().await, None);
+        ask(&p).await;
+        let seen = &server.await.unwrap()[0];
+        assert_eq!(seen.path, "/codex/responses");
+        assert_eq!(seen.header("chatgpt-account-id"), Some("acc-1"));
+        assert_eq!(seen.header("originator"), Some("codex_cli_rs"));
+        assert_eq!(seen.header("session_id"), Some("sess-9"));
+        let body: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
+        assert_eq!(body["instructions"], "Be brief.");
+        assert!(body.get("max_output_tokens").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_expiring_login_is_refreshed_and_persisted_first() {
+        let soon = crate::oauth::now_secs() + 10;
+        let later = crate::oauth::now_secs() + 7200;
+        let new_access = chatgpt::test_jwt("acc-1", later);
+        let (base, server) = test_http::serve(vec![
+            (
+                "200 OK",
+                format!(
+                    r#"{{"access_token":"{new_access}","refresh_token":"r2","expires_in":7200}}"#
+                ),
+            ),
+            ("200 OK", DONE.into()),
+        ])
+        .await;
+        let store = signed_in(soon);
+        let p = OpenAiProvider::named("chatgpt", store.clone())
+            .with_chatgpt_endpoints(format!("{base}/codex"), format!("{base}/token"));
+        ask(&p).await;
+        let seen = server.await.unwrap();
+        assert_eq!(seen[0].form_value("refresh_token").as_deref(), Some("r1"));
+        assert_eq!(
+            seen[1].header("authorization"),
+            Some(format!("Bearer {new_access}").as_str())
+        );
+        assert!(matches!(
+            store.get("chatgpt").unwrap(),
+            Some(StoredCredential::OAuth { refresh_token: Some(r), .. }) if r == "r2"
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_expired_login_that_cannot_renew_asks_to_sign_in_again() {
+        let past = crate::oauth::now_secs() - 10;
+        let p = OpenAiProvider::named("chatgpt", signed_in(past))
+            .with_chatgpt_endpoints("http://127.0.0.1:9/codex", "http://127.0.0.1:9/t");
+        let messages: [Message; 0] = [];
+        let err = p
+            .stream(ChatRequest {
+                model: "m",
+                system: None,
+                messages: &messages,
+                tools: &[],
+                max_tokens: None,
+                thinking: ThinkingLevel::Off,
+                session_id: None,
+            })
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&err, ProviderError::Auth(m) if m.contains("mot login chatgpt")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn an_api_key_in_the_environment_wins_over_the_sign_in() {
+        let state = resolve_with(
+            "chatgpt",
+            &credentials::env_vars("chatgpt"),
+            &|k| (k == "CHATGPT_API_KEY").then(|| "sk".to_string()),
+            &signed_in(0),
+        );
+        assert!(matches!(state, AuthState::Key(_)));
     }
 }

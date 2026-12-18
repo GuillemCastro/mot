@@ -42,11 +42,27 @@ impl Kind {
         }
     }
 
-    /// Whether the kind offers a browser login besides API keys.
+    /// Whether the kind offers a browser login besides API keys. Not for
+    /// OpenAI-compatible servers (an `openai` kind with a `base_url`).
     pub fn supports_oauth(self) -> bool {
         match self {
-            Self::Anthropic => true,
-            Self::OpenAi => false,
+            Self::Anthropic | Self::OpenAi => true,
+        }
+    }
+
+    /// Which browser login it offers.
+    pub fn oauth_kind(self) -> mot_providers::OAuthKind {
+        match self {
+            Self::Anthropic => mot_providers::OAuthKind::Anthropic,
+            Self::OpenAi => mot_providers::OAuthKind::ChatGpt,
+        }
+    }
+
+    /// The browser login, as offered in pickers.
+    pub fn oauth_label(self) -> &'static str {
+        match self {
+            Self::Anthropic => "Claude Pro/Max account",
+            Self::OpenAi => "ChatGPT Plus/Pro account",
         }
     }
 

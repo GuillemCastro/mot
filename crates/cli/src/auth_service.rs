@@ -25,6 +25,7 @@ pub fn provider_kinds() -> Vec<ProviderKind> {
             id: k.id().to_string(),
             label: k.label().to_string(),
             oauth: k.supports_oauth(),
+            oauth_label: k.oauth_label().to_string(),
             base_url: false,
             default_model: k.default_model().to_string(),
         })
@@ -33,6 +34,7 @@ pub fn provider_kinds() -> Vec<ProviderKind> {
         id: COMPATIBLE_ID.to_string(),
         label: COMPATIBLE_LABEL.to_string(),
         oauth: false,
+        oauth_label: String::new(),
         base_url: true,
         default_model: String::new(),
     });
@@ -155,7 +157,7 @@ impl AuthService {
     }
 
     fn check_oauth(&self, kind: Kind, provider: &str) -> Result<(), String> {
-        if kind.supports_oauth() {
+        if kind.supports_oauth() && !self.providers.is_compatible(provider) {
             Ok(())
         } else {
             Err(format!("OAuth login is not available for {provider}"))
@@ -272,7 +274,7 @@ impl AuthService {
         self.cancel_oauth();
         let pending = self
             .flow
-            .begin_anthropic_oauth()
+            .begin_oauth(kind.oauth_kind())
             .await
             .map_err(|e| e.to_string())?;
         let start = OAuthStart {
@@ -313,7 +315,7 @@ impl AuthService {
             _ = cancelled => return Err("the browser sign-in was cancelled".into()),
         };
         self.flow
-            .finish_anthropic_oauth(provider, &full, &code)
+            .finish_oauth(provider, &full, &code)
             .await
             .map_err(|e| e.to_string())?;
         *self.pending() = None;
@@ -333,7 +335,7 @@ impl AuthService {
         // failed paste can be retried.
         let (full, _) = self.take(&start.state, false)?;
         self.flow
-            .complete_anthropic_oauth(provider, &full, pasted)
+            .complete_oauth(provider, &full, pasted)
             .await
             .map_err(|e| e.to_string())?;
         *self.pending() = None;
@@ -535,13 +537,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adding_an_openai_provider_registers_it_and_refuses_oauth() {
+    async fn adding_an_openai_provider_registers_it_and_offers_chatgpt_but_not_for_servers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mot/config.toml");
         let (svc, registry) = for_test(&[], Some(path.clone()), &[]);
 
-        let err = svc.begin_oauth("openai", Some("openai")).await.unwrap_err();
-        assert!(err.contains("OAuth login is not available"), "{err}");
+        let start = svc.begin_oauth("openai", Some("openai")).await.unwrap();
+        assert!(
+            start
+                .auth_url
+                .starts_with("https://auth.openai.com/oauth/authorize?")
+        );
+        svc.cancel_oauth();
         assert_eq!(svc.flow.store().get("openai").unwrap(), None);
 
         let entries = svc
@@ -556,6 +563,12 @@ mod tests {
         assert!(registry.resolve("openai").await.is_ok());
         let config = Config::load_from(&path).unwrap();
         assert_eq!(config.providers["openai"].kind, Kind::OpenAi);
+
+        svc.add_keyless("local", COMPATIBLE_ID, "http://localhost:11434/v1")
+            .await
+            .unwrap();
+        let err = svc.begin_oauth("local", None).await.unwrap_err();
+        assert!(err.contains("OAuth login is not available"), "{err}");
     }
 
     /// A service whose Anthropic token endpoint is `token_url`.
@@ -810,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tui_offers_openai_as_an_api_key_only_kind() {
+    fn the_tui_offers_a_chatgpt_sign_in_for_openai_only() {
         let kinds = provider_kinds();
         let ids: Vec<_> = kinds.iter().map(|k| k.id.as_str()).collect();
         assert_eq!(ids, ["anthropic", "openai", "openai-compatible"]);
@@ -818,7 +831,8 @@ mod tests {
         assert!(kinds[2].default_model.is_empty(), "the server decides");
         let openai = &kinds[1];
         assert_eq!(openai.label, "OpenAI");
-        assert!(!openai.oauth);
+        assert!(openai.oauth);
+        assert_eq!(openai.oauth_label, "ChatGPT Plus/Pro account");
         assert_eq!(openai.default_model, "gpt-6.2-sol");
     }
 }

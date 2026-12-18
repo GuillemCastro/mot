@@ -15,6 +15,7 @@ use crate::credentials::{
     normalize_provider, resolve_secret_with,
 };
 use crate::loopback::{self, CallbackError, Loopback};
+use crate::openai::chatgpt;
 
 /// Providers shown in `auth status` even when nothing is configured.
 const KNOWN_PROVIDERS: [&str; 1] = ["anthropic"];
@@ -27,14 +28,28 @@ pub enum AuthFlowError {
     OAuth(#[from] OAuthError),
     #[error(transparent)]
     Callback(#[from] CallbackError),
+    #[error(
+        "this sign-in has no ChatGPT account. Use a ChatGPT Plus or Pro account, or an API key"
+    )]
+    NoChatGptAccount,
     #[error("the API key is empty")]
     EmptyKey,
 }
 
 /// First half of the OAuth login: open `auth_url` in a browser, keep the rest
 /// until the code comes back.
+/// Whose browser login this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OAuthKind {
+    /// Claude Pro/Max.
+    Anthropic,
+    /// ChatGPT Plus/Pro, through the Codex client. Unofficial.
+    ChatGpt,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct OAuthStart {
+    pub kind: OAuthKind,
     pub auth_url: String,
     pub verifier: String,
     pub state: String,
@@ -54,6 +69,7 @@ pub struct PendingOAuth {
 impl std::fmt::Debug for OAuthStart {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OAuthStart")
+            .field("kind", &self.kind)
             .field("auth_url", &self.auth_url)
             .field("verifier", &"<redacted>")
             .field("state", &self.state)
@@ -74,6 +90,8 @@ pub struct AuthFlow {
     store: CredentialStore,
     authorize_url: String,
     token_url: String,
+    chatgpt_authorize_url: String,
+    chatgpt_token_url: String,
     /// Built on first use so startup never pays for TLS initialization.
     client: OnceLock<reqwest::Client>,
 }
@@ -84,6 +102,8 @@ impl AuthFlow {
             store,
             authorize_url: oauth::AUTHORIZE_URL.to_string(),
             token_url: oauth::TOKEN_URL.to_string(),
+            chatgpt_authorize_url: chatgpt::AUTHORIZE_URL.to_string(),
+            chatgpt_token_url: chatgpt::TOKEN_URL.to_string(),
             client: OnceLock::new(),
         }
     }
@@ -103,6 +123,17 @@ impl AuthFlow {
         self
     }
 
+    /// Point the ChatGPT login at other endpoints (tests).
+    pub fn with_chatgpt_endpoints(
+        mut self,
+        authorize_url: impl Into<String>,
+        token_url: impl Into<String>,
+    ) -> Self {
+        self.chatgpt_authorize_url = authorize_url.into();
+        self.chatgpt_token_url = token_url.into();
+        self
+    }
+
     /// Store an API key for `provider_id` (any valid id; custom ones included).
     pub fn save_api_key(&self, provider_id: &str, key: &str) -> Result<(), AuthFlowError> {
         let key = key.trim();
@@ -118,21 +149,49 @@ impl AuthFlow {
         Ok(())
     }
 
-    /// Fresh PKCE verifier and state, a loopback listener on a free port and
-    /// the URL to authorize at. Without a listener the redirect goes to
-    /// Anthropic's page that shows `CODE#STATE` to paste.
-    pub async fn begin_anthropic_oauth(&self) -> Result<PendingOAuth, AuthFlowError> {
-        let callback = Loopback::bind(0, oauth::CALLBACK_PATH).await.ok();
+    /// Fresh PKCE verifier and state, a loopback listener and the URL to
+    /// authorize at.
+    ///
+    /// Anthropic listens on a free port, and without a listener redirects to
+    /// its page that shows `CODE#STATE`. ChatGPT only allows ports 1455 and
+    /// 1457. Without either, the redirect still names 1455: the browser
+    /// lands on a page that does not load, and the user pastes its URL.
+    pub async fn begin_oauth(&self, kind: OAuthKind) -> Result<PendingOAuth, AuthFlowError> {
+        let (callback, fallback) = match kind {
+            OAuthKind::Anthropic => (
+                Loopback::bind(0, oauth::CALLBACK_PATH).await.ok(),
+                oauth::MANUAL_REDIRECT_URI.to_string(),
+            ),
+            OAuthKind::ChatGpt => {
+                let mut bound = None;
+                for port in chatgpt::CALLBACK_PORTS {
+                    if let Ok(l) = Loopback::bind(port, chatgpt::CALLBACK_PATH).await {
+                        bound = Some(l);
+                        break;
+                    }
+                }
+                (bound, chatgpt::fallback_redirect_uri())
+            }
+        };
         let redirect_uri = callback
             .as_ref()
-            .map_or(oauth::MANUAL_REDIRECT_URI, Loopback::redirect_uri)
-            .to_string();
+            .map_or(fallback, |c| c.redirect_uri().to_string());
         let pkce = oauth::new_pkce();
         let state = oauth::new_state();
-        let auth_url =
-            oauth::authorize_url(&self.authorize_url, &pkce.challenge, &state, &redirect_uri)?;
+        let auth_url = match kind {
+            OAuthKind::Anthropic => {
+                oauth::authorize_url(&self.authorize_url, &pkce.challenge, &state, &redirect_uri)?
+            }
+            OAuthKind::ChatGpt => chatgpt::authorize_url(
+                &self.chatgpt_authorize_url,
+                &pkce.challenge,
+                &state,
+                &redirect_uri,
+            )?,
+        };
         Ok(PendingOAuth {
             start: OAuthStart {
+                kind,
                 auth_url,
                 verifier: pkce.verifier,
                 state,
@@ -144,35 +203,67 @@ impl AuthFlow {
 
     /// Finish the login with what the user pasted: the redirected URL or
     /// `CODE#STATE`. Checks `state` before anything is sent.
-    pub async fn complete_anthropic_oauth(
+    pub async fn complete_oauth(
         &self,
         provider_id: &str,
         start: &OAuthStart,
         pasted: &str,
     ) -> Result<(), AuthFlowError> {
         let code = loopback::parse_pasted(pasted, &start.state)?;
-        self.finish_anthropic_oauth(provider_id, start, &code).await
+        self.finish_oauth(provider_id, start, &code).await
     }
 
     /// Finish the login with a code whose `state` was already checked (from
     /// [`Loopback::wait`]): exchange it and store the tokens.
-    pub async fn finish_anthropic_oauth(
+    pub async fn finish_oauth(
         &self,
         provider_id: &str,
         start: &OAuthStart,
         code: &str,
     ) -> Result<(), AuthFlowError> {
         let client = self.client()?;
-        let tokens = oauth::exchange_code(
-            client,
-            &self.token_url,
-            code,
-            &start.state,
-            &start.verifier,
-            &start.redirect_uri,
-        )
-        .await?;
-        let credential = tokens.into_stored(auth::now_secs(), None);
+        let tokens = match start.kind {
+            OAuthKind::Anthropic => {
+                oauth::exchange_code(
+                    client,
+                    &self.token_url,
+                    code,
+                    &start.state,
+                    &start.verifier,
+                    &start.redirect_uri,
+                )
+                .await?
+            }
+            OAuthKind::ChatGpt => {
+                let tokens = chatgpt::exchange_code(
+                    client,
+                    &self.chatgpt_token_url,
+                    code,
+                    &start.verifier,
+                    &start.redirect_uri,
+                )
+                .await?;
+                let account = tokens
+                    .id_token
+                    .as_deref()
+                    .and_then(chatgpt::account_id)
+                    .or_else(|| chatgpt::account_id(&tokens.access_token));
+                if account.is_none() {
+                    return Err(AuthFlowError::NoChatGptAccount);
+                }
+                tokens
+            }
+        };
+        let mut credential = tokens.into_stored(auth::now_secs(), None);
+        if let StoredCredential::OAuth {
+            access_token,
+            expires_at: expires_at @ None,
+            ..
+        } = &mut credential
+            && start.kind == OAuthKind::ChatGpt
+        {
+            *expires_at = chatgpt::expires_at(access_token);
+        }
         let store = self.store.clone();
         let provider_id = normalize_provider(provider_id).map_err(AuthFlowError::Store)?;
         tokio::task::spawn_blocking(move || store.set(&provider_id, &credential))
@@ -313,8 +404,8 @@ mod tests {
     #[tokio::test]
     async fn begin_returns_a_pkce_url_bound_to_the_verifier_state_and_listener() {
         let flow = flow();
-        let pa = flow.begin_anthropic_oauth().await.unwrap();
-        let pb = flow.begin_anthropic_oauth().await.unwrap();
+        let pa = flow.begin_oauth(OAuthKind::Anthropic).await.unwrap();
+        let pb = flow.begin_oauth(OAuthKind::Anthropic).await.unwrap();
         let (a, b) = (&pa.start, &pb.start);
         let cb = pa.callback.as_ref().expect("a free port was bound");
         assert_eq!(a.redirect_uri, cb.redirect_uri());
@@ -345,7 +436,7 @@ mod tests {
         )])
         .await;
         let flow = flow().with_endpoints("https://claude.ai/oauth/authorize", format!("{base}/t"));
-        let pending = flow.begin_anthropic_oauth().await.unwrap();
+        let pending = flow.begin_oauth(OAuthKind::Anthropic).await.unwrap();
         let start = pending.start.clone();
         let waiting = tokio::spawn({
             let state = start.state.clone();
@@ -358,9 +449,7 @@ mod tests {
         let page = reqwest::get(&redirect).await.unwrap();
         assert!(page.status().is_success());
         let code = waiting.await.unwrap().unwrap();
-        flow.finish_anthropic_oauth("anthropic", &start, &code)
-            .await
-            .unwrap();
+        flow.finish_oauth("anthropic", &start, &code).await.unwrap();
         let req = &server.await.unwrap()[0];
         assert_eq!(req.form_value("code").as_deref(), Some("from-browser"));
         assert_eq!(
@@ -385,10 +474,10 @@ mod tests {
             "https://claude.ai/oauth/authorize",
             format!("{base}/v1/oauth/token"),
         );
-        let start = flow.begin_anthropic_oauth().await.unwrap().start;
+        let start = flow.begin_oauth(OAuthKind::Anthropic).await.unwrap().start;
 
         let before = auth::now_secs();
-        flow.complete_anthropic_oauth("anthropic", &start, &format!(" thecode#{} \n", start.state))
+        flow.complete_oauth("anthropic", &start, &format!(" thecode#{} \n", start.state))
             .await
             .unwrap();
         let after = auth::now_secs();
@@ -428,10 +517,10 @@ mod tests {
             "https://claude.ai/oauth/authorize",
             "http://127.0.0.1:9/token",
         );
-        let start = flow.begin_anthropic_oauth().await.unwrap().start;
+        let start = flow.begin_oauth(OAuthKind::Anthropic).await.unwrap().start;
 
         let err = flow
-            .complete_anthropic_oauth("anthropic", &start, "code#someone-elses-state")
+            .complete_oauth("anthropic", &start, "code#someone-elses-state")
             .await
             .unwrap_err();
         assert!(
@@ -440,7 +529,7 @@ mod tests {
         );
 
         let err = flow
-            .complete_anthropic_oauth("anthropic", &start, "just-a-code")
+            .complete_oauth("anthropic", &start, "just-a-code")
             .await
             .unwrap_err();
         assert!(
@@ -458,9 +547,9 @@ mod tests {
         )])
         .await;
         let flow = flow().with_endpoints("https://claude.ai/oauth/authorize", format!("{base}/t"));
-        let start = flow.begin_anthropic_oauth().await.unwrap().start;
+        let start = flow.begin_oauth(OAuthKind::Anthropic).await.unwrap().start;
         let err = flow
-            .complete_anthropic_oauth("anthropic", &start, &format!("bad#{}", start.state))
+            .complete_oauth("anthropic", &start, &format!("bad#{}", start.state))
             .await
             .unwrap_err()
             .to_string();
@@ -469,6 +558,47 @@ mod tests {
             "{err}"
         );
         assert_eq!(flow.store().get("anthropic").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_chatgpt_login_stores_tokens_that_name_an_account() {
+        let access = crate::openai::chatgpt::test_jwt("acc-7", 1_900_000_000);
+        let (base, server) = serve(vec![
+            (
+                "200 OK",
+                format!(r#"{{"access_token":"{access}","refresh_token":"r"}}"#),
+            ),
+            ("200 OK", r#"{"access_token":"opaque"}"#.into()),
+        ])
+        .await;
+        let flow = flow().with_chatgpt_endpoints(
+            "https://auth.openai.com/oauth/authorize",
+            format!("{base}/oauth/token"),
+        );
+        let start = flow.begin_oauth(OAuthKind::ChatGpt).await.unwrap().start;
+        assert!(
+            start
+                .auth_url
+                .starts_with("https://auth.openai.com/oauth/authorize?")
+        );
+        assert!(start.redirect_uri.ends_with("/auth/callback"));
+        flow.finish_oauth("chatgpt", &start, "c").await.unwrap();
+        assert!(matches!(
+            flow.store().get("chatgpt").unwrap(),
+            Some(StoredCredential::OAuth {
+                expires_at: Some(1_900_000_000),
+                ..
+            })
+        ));
+
+        let err = flow.finish_oauth("other", &start, "c").await.unwrap_err();
+        assert!(matches!(err, AuthFlowError::NoChatGptAccount), "{err}");
+        assert_eq!(flow.store().get("other").unwrap(), None);
+        let seen = server.await.unwrap();
+        assert_eq!(
+            seen[0].form_value("redirect_uri").as_deref(),
+            Some(start.redirect_uri.as_str())
+        );
     }
 
     #[test]
