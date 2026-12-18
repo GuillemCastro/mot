@@ -13,6 +13,10 @@ const MAX_CACHE_KEY: usize = 64;
 #[derive(Serialize)]
 struct Body<'a> {
     model: &'a str,
+    /// System text. Required by the ChatGPT backend, which takes no
+    /// developer messages for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
     stream: bool,
     /// Requests are stateless: history is resent every turn.
     store: bool,
@@ -230,11 +234,17 @@ pub(super) fn cache_key(session_id: &str) -> String {
 /// `native` is true for the official endpoint. Only there are the OpenAI-only
 /// fields sent: `reasoning` (for models in the effort table), `include` and
 /// `prompt_cache_key`. Other servers may reject them.
+///
+/// `chatgpt` is true for the ChatGPT backend: OpenAI fields as for the
+/// official endpoint, system text as `instructions`, and no
+/// `max_output_tokens` (it rejects it).
 pub(super) fn build_body(
     request: &ChatRequest<'_>,
     native: bool,
+    chatgpt: bool,
     provider: &str,
 ) -> serde_json::Result<Vec<u8>> {
+    let native = native || chatgpt;
     let mut input = Vec::with_capacity(request.messages.len() + 1);
     let system = request.system.into_iter().chain(
         request
@@ -247,9 +257,19 @@ pub(super) fn build_body(
                 _ => None,
             }),
     );
-    for text in system {
-        input.extend(message("developer", "input_text", &[text]));
-    }
+    let instructions = if chatgpt {
+        Some(
+            system
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        )
+    } else {
+        for text in system {
+            input.extend(message("developer", "input_text", &[text]));
+        }
+        None
+    };
     for m in request.messages {
         items(m.role, &m.content, provider, &mut input);
     }
@@ -264,6 +284,7 @@ pub(super) fn build_body(
 
     serde_json::to_vec(&Body {
         model: request.model,
+        instructions,
         stream: true,
         store: false,
         input,
@@ -278,7 +299,7 @@ pub(super) fn build_body(
                 strict: false,
             })
             .collect(),
-        max_output_tokens: request.max_tokens,
+        max_output_tokens: request.max_tokens.filter(|_| !chatgpt),
         reasoning,
         prompt_cache_key: native
             .then_some(request.session_id)
@@ -312,7 +333,7 @@ mod tests {
     }
 
     fn body(request: &ChatRequest<'_>, native: bool) -> Value {
-        serde_json::from_slice(&build_body(request, native, "openai").unwrap()).unwrap()
+        serde_json::from_slice(&build_body(request, native, false, "openai").unwrap()).unwrap()
     }
 
     fn user(text: &str) -> Message {
@@ -527,6 +548,24 @@ mod tests {
     }
 
     #[test]
+    fn the_chatgpt_backend_gets_instructions_and_no_output_cap() {
+        let messages = [Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: "hi".into() }],
+        }];
+        let mut r = request(&messages, &[]);
+        r.max_tokens = Some(10);
+        let b: Value =
+            serde_json::from_slice(&build_body(&r, false, true, "chatgpt").unwrap()).unwrap();
+        assert_eq!(b["instructions"], r.system.unwrap());
+        assert_eq!(b["input"][0]["role"], "user", "no developer message");
+        assert!(b.get("max_output_tokens").is_none());
+        assert_eq!(b["store"], false);
+        assert_eq!(b["include"][0], "reasoning.encrypted_content");
+        assert!(body(&r, true).get("instructions").is_none());
+    }
+
+    #[test]
     fn max_tokens_becomes_max_output_tokens() {
         let messages = [user("hi")];
         let mut r = request(&messages, &[]);
@@ -585,8 +624,8 @@ mod tests {
         let messages = [user("hi")];
         let r = request(&messages, &[]);
         assert_eq!(
-            build_body(&r, true, "openai").unwrap(),
-            build_body(&r, true, "openai").unwrap()
+            build_body(&r, true, false, "openai").unwrap(),
+            build_body(&r, true, false, "openai").unwrap()
         );
     }
 
@@ -611,7 +650,8 @@ mod tests {
 
     fn types(messages: &[Message], provider: &str) -> Vec<String> {
         let r = request(messages, &[]);
-        let b: Value = serde_json::from_slice(&build_body(&r, true, provider).unwrap()).unwrap();
+        let b: Value =
+            serde_json::from_slice(&build_body(&r, true, false, provider).unwrap()).unwrap();
         b["input"]
             .as_array()
             .unwrap()
@@ -635,7 +675,8 @@ mod tests {
             ["reasoning", "message", "function_call"]
         );
         let r = request(&messages, &[]);
-        let b: Value = serde_json::from_slice(&build_body(&r, true, "openai").unwrap()).unwrap();
+        let b: Value =
+            serde_json::from_slice(&build_body(&r, true, false, "openai").unwrap()).unwrap();
         assert_eq!(b["input"][2], serde_json::from_str::<Value>(ITEM).unwrap());
     }
 

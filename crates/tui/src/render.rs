@@ -1008,7 +1008,11 @@ fn login_body(m: &LoginModal, width: usize) -> ModalBody {
                 )));
             }
             lines.push(Line::default());
-            lines.push(list_row("Claude Pro/Max OAuth (Browser)", *selected == 0));
+            let oauth = m
+                .kind
+                .as_ref()
+                .map_or("Browser login", |k| k.oauth_label.as_str());
+            lines.push(list_row(&format!("{oauth} (Browser)"), *selected == 0));
             lines.push(list_row("API Key", *selected == 1));
             " ↑↓ move · Enter select · Esc back "
         }
@@ -1573,6 +1577,7 @@ mod tests {
                     id: "anthropic".into(),
                     label: "Anthropic".into(),
                     oauth: true,
+                    oauth_label: "Claude Pro/Max account".into(),
                     base_url: false,
                     default_model: "claude-sonnet-5-5".into(),
                 },
@@ -1580,6 +1585,7 @@ mod tests {
                     id: "keyed".into(),
                     label: "Keyed".into(),
                     oauth: false,
+                    oauth_label: "Claude Pro/Max account".into(),
                     base_url: false,
                     default_model: "k-1".into(),
                 },

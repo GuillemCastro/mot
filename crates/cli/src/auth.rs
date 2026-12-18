@@ -111,9 +111,9 @@ fn pick(p: &mut dyn Prompter, title: &str, options: &[String]) -> Result<usize> 
     }
 }
 
-fn choose_method(p: &mut dyn Prompter) -> Result<Method> {
+fn choose_method(p: &mut dyn Prompter, kind: Kind) -> Result<Method> {
     let options = [
-        "Claude Pro/Max account (browser OAuth)".to_string(),
+        format!("{} (browser OAuth)", kind.oauth_label()),
         "API key".to_string(),
     ];
     Ok(match pick(p, "Sign in with:", &options)? {
@@ -145,6 +145,8 @@ struct Target {
     env_vars: Vec<String>,
     /// Still to be written to `config.toml`, once the login succeeded.
     new_in: Option<(PathBuf, NewProvider)>,
+    /// An OpenAI-compatible server: no browser login.
+    compatible: bool,
 }
 
 impl Target {
@@ -152,6 +154,7 @@ impl Target {
         Some(Self {
             kind: providers.kind(&name)?,
             env_vars: providers.env_vars(&name),
+            compatible: providers.is_compatible(&name),
             name,
             new_in: None,
         })
@@ -232,6 +235,7 @@ fn add_provider(
         env_vars: mot_providers::credentials::env_vars(&name),
         name,
         kind: new.kind,
+        compatible: new.base_url.is_some(),
         new_in: Some((path.to_path_buf(), new)),
     })
 }
@@ -323,8 +327,8 @@ async fn sign_in(
     let keyless = target.new_in.as_ref().is_some_and(|(_, new)| new.keyless);
     let method = if keyless {
         Method::None
-    } else if target.kind.supports_oauth() {
-        choose_method(p)?
+    } else if target.kind.supports_oauth() && !target.compatible {
+        choose_method(p, target.kind)?
     } else {
         Method::ApiKey
     };
@@ -337,7 +341,7 @@ async fn sign_in(
             writeln!(out, "Saved the {provider} API key in the OS keyring.")?;
         }
         Method::OAuth => {
-            let pending = flow.begin_anthropic_oauth().await?;
+            let pending = flow.begin_oauth(target.kind.oauth_kind()).await?;
             let start = pending.start;
             writeln!(
                 out,
@@ -361,17 +365,16 @@ async fn sign_in(
                             let code = waited.map_err(|_| {
                                 anyhow::anyhow!("no answer from the browser in 10 minutes. Run `mot login` again")
                             })??;
-                            flow.finish_anthropic_oauth(provider, &start, &code).await?;
+                            flow.finish_oauth(provider, &start, &code).await?;
                         }
                         pasted = p.line_async("Redirected URL: ") => {
-                            flow.complete_anthropic_oauth(provider, &start, &pasted?).await?;
+                            flow.complete_oauth(provider, &start, &pasted?).await?;
                         }
                     }
                 }
                 None => {
                     let pasted = p.line("Paste the code shown after authorizing (CODE#STATE): ")?;
-                    flow.complete_anthropic_oauth(provider, &start, &pasted)
-                        .await?;
+                    flow.complete_oauth(provider, &start, &pasted).await?;
                 }
             }
             writeln!(out, "Signed in to {provider} (oauth).")?;
@@ -1144,8 +1147,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let flow = flow();
-        // Add a provider, type 2 (OpenAI), default name. No method prompt follows.
-        let mut p = Script::new(&["4", "2", ""], &["sk-openai"]);
+        // Add a provider, type 2 (OpenAI), default name, method 2 (API key).
+        let mut p = Script::new(&["4", "2", "", "2"], &["sk-openai"]);
         let mut out = Vec::new();
         super::login(
             &flow,
@@ -1163,8 +1166,10 @@ mod tests {
         assert!(out.contains("Signing in to \"openai\" (OpenAI)."), "{out}");
         assert!(out.contains("Saved the openai API key"), "{out}");
         assert!(
-            !p.asked.iter().any(|q| q.contains("Sign in with")),
-            "OpenAI has no browser login yet: {:?}",
+            p.asked
+                .iter()
+                .any(|q| q.contains("ChatGPT Plus/Pro account")),
+            "OpenAI offers a ChatGPT sign-in: {:?}",
             p.asked
         );
         assert!(matches!(
@@ -1272,7 +1277,7 @@ mod tests {
             CredentialStore::with_backend(Arc::new(MemoryBackend::default())),
         )
         .unwrap();
-        let mut p = Script::new(&[], &["sk-1"]);
+        let mut p = Script::new(&["2"], &["sk-1"]);
         super::login(
             &flow,
             &registry,
@@ -1286,7 +1291,7 @@ mod tests {
         .await
         .unwrap();
         assert!(flow.store().get("openai").unwrap().is_some());
-        assert!(p.asked.iter().all(|q| !q.contains("Sign in with")));
+        assert!(p.asked.iter().any(|q| q.contains("Sign in with")));
     }
 
     #[tokio::test]

@@ -10,10 +10,14 @@ mod http;
 
 #[cfg(any(feature = "anthropic", feature = "openai"))]
 pub mod loopback;
+// The login flow (`auth_flow`) uses all of it only with both features.
+#[cfg(any(feature = "anthropic", feature = "openai"))]
+#[cfg_attr(not(all(feature = "anthropic", feature = "openai")), allow(dead_code))]
+mod oauth;
 
 #[cfg(feature = "anthropic")]
 pub mod anthropic;
-#[cfg(feature = "anthropic")]
+#[cfg(all(feature = "anthropic", feature = "openai"))]
 mod auth_flow;
 #[cfg(feature = "openai")]
 pub mod openai;
@@ -27,7 +31,9 @@ pub use credentials::{
     SecretBackend, StoreError, StoredCredential,
 };
 
-#[cfg(feature = "anthropic")]
-pub use auth_flow::{AuthFlow, AuthFlowError, ConfiguredProvider, OAuthStart, PendingOAuth};
+#[cfg(all(feature = "anthropic", feature = "openai"))]
+pub use auth_flow::{
+    AuthFlow, AuthFlowError, ConfiguredProvider, OAuthKind, OAuthStart, PendingOAuth,
+};
 #[cfg(any(feature = "anthropic", feature = "openai"))]
 pub use loopback::{CallbackError, Loopback};

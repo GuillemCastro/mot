@@ -76,7 +76,7 @@ cargo install --path crates/cli --locked
 
 ```bash
 mot login        # pick or add a provider, then sign in (Claude Pro/Max OAuth or an API key, kept in the OS keyring)
-                 # for OpenAI, paste an API key
+                 # for OpenAI, sign in with a ChatGPT Plus/Pro account or paste an API key
 mot              # opens the terminal UI in the current directory
 ```
 
@@ -176,7 +176,7 @@ web_search_model = "claude-haiku-5-5"      # optional: model for web_search/web_
                                            # (default: the session model)
 
 [providers.openai]
-kind = "openai"                            # API key from OPENAI_API_KEY or the keyring
+kind = "openai"                            # API key from OPENAI_API_KEY, or a key or ChatGPT sign-in in the keyring
 
 # OpenAI-compatible servers (Ollama, vLLM, LM Studio, OpenRouter, ...): kind "openai" plus a base_url.
 # `mot login` adds them as "OpenAI-compatible". Models are listed from the server.
@@ -191,7 +191,7 @@ auth = "none"                              # the server takes no key
 | Provider | Auth methods |
 |---|---|
 | `anthropic` | Claude Pro/Max OAuth, API key |
-| `openai` | API key |
+| `openai` | ChatGPT Plus/Pro OAuth (browser), API key |
 | OpenAI-compatible (`openai` with `base_url`) | API key, or none |
 
 <details>
