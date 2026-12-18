@@ -332,6 +332,8 @@ impl ProviderRegistry {
                         let configured = p.builtin_models();
                         let shown = if configured.is_empty() {
                             "Model ids can be typed"
+                        } else if p.is_chatgpt() {
+                            "Showing the built-in list"
                         } else {
                             "Showing the models from config"
                         };

@@ -245,10 +245,11 @@ impl OpenAiProvider {
         models::merge(self.catalog_models(), &self.overrides, &self.id)
     }
 
-    /// Whether [`fetch_models`](Self::fetch_models) asks the server. Only
-    /// custom endpoints: the official list is huge and mostly not chat models.
+    /// Whether [`fetch_models`](Self::fetch_models) asks a server: custom
+    /// endpoints, and ChatGPT sign-ins (whose models depend on the plan). The
+    /// official API list is huge and mostly not chat models.
     pub fn discovers_models(&self) -> bool {
-        !self.native()
+        !self.native() || self.is_chatgpt()
     }
 
     /// A custom endpoint's live list (`GET {base_url}/models`), unfiltered,
@@ -257,6 +258,9 @@ impl OpenAiProvider {
     pub async fn fetch_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         if !self.discovers_models() {
             return Ok(self.builtin_models());
+        }
+        if self.is_chatgpt() {
+            return self.fetch_chatgpt_models().await;
         }
         let mut rb = self
             .client()?
@@ -274,7 +278,68 @@ impl OpenAiProvider {
         Ok(models::merge(listed, &self.overrides, &self.id))
     }
 
+    /// The ChatGPT backend's list for this account, with limits from the
+    /// built-in catalog where it knows the model.
+    async fn fetch_chatgpt_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        let route = self.route().await?;
+        let mut rb = self
+            .client()?
+            .get(format!(
+                "{}/models?client_version={}",
+                route.base_url,
+                chatgpt::CLIENT_VERSION
+            ))
+            .header("originator", chatgpt::ORIGINATOR)
+            .timeout(Duration::from_secs(10));
+        if let Some(key) = route.bearer {
+            rb = rb.bearer_auth(key);
+        }
+        if let Some(account) = route.account_id {
+            rb = rb.header("chatgpt-account-id", account);
+        }
+        let text = send(rb)
+            .await?
+            .text()
+            .await
+            .map_err(|e| ProviderError::Request(error_chain(&e)))?;
+        let listed = chatgpt::parse_models(&text).map_err(ProviderError::Protocol)?;
+        if listed.is_empty() {
+            return Err(ProviderError::Protocol(
+                "the ChatGPT backend lists no models".into(),
+            ));
+        }
+        let models = listed
+            .into_iter()
+            .map(|m| {
+                let known = catalog::MODELS.iter().find(|c| c.id == m.id);
+                ModelInfo {
+                    display_name: m.name,
+                    provider: self.id.clone(),
+                    context_window: m.context_window.or(known.map(|c| c.context)),
+                    max_output_tokens: known.map(|c| c.max_output),
+                    id: m.id,
+                }
+            })
+            .collect();
+        Ok(models::merge(models, &self.overrides, &self.id))
+    }
+
     fn catalog_models(&self) -> Vec<ModelInfo> {
+        if self.is_chatgpt() {
+            return chatgpt::FALLBACK_MODELS
+                .iter()
+                .map(|id| {
+                    let known = catalog::MODELS.iter().find(|c| c.id == *id);
+                    ModelInfo {
+                        id: id.to_string(),
+                        display_name: known.map_or_else(|| id.to_string(), |c| c.name.to_string()),
+                        provider: self.id.clone(),
+                        context_window: known.map(|c| c.context),
+                        max_output_tokens: known.map(|c| c.max_output),
+                    }
+                })
+                .collect();
+        }
         if !self.native() {
             return Vec::new();
         }
@@ -1021,6 +1086,47 @@ mod chatgpt_tests {
             matches!(&err, ProviderError::Auth(m) if m.contains("mot login chatgpt")),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_chatgpt_login_lists_its_accounts_models() {
+        let far = crate::oauth::now_secs() + 3600;
+        let body = r#"{"models":[{"slug":"gpt-6.2-sol","display_name":"Sol","visibility":"list","priority":1},
+            {"slug":"codex-x","visibility":"list","priority":2,"context_window":1000}]}"#;
+        let (base, server) = test_http::serve(vec![("200 OK", body.into())]).await;
+        let p = OpenAiProvider::named("chatgpt", signed_in(far))
+            .with_chatgpt_endpoints(format!("{base}/codex"), "http://127.0.0.1:9/t");
+        assert!(p.discovers_models());
+        let models = p.list_models().await.unwrap();
+        let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["gpt-6.2-sol", "codex-x"]);
+        assert_eq!(models[0].display_name, "Sol");
+        assert!(models[0].context_window.is_some(), "from the catalog");
+        assert_eq!(models[1].context_window, Some(1000));
+        let seen = &server.await.unwrap()[0];
+        assert!(
+            seen.path.starts_with("/codex/models?client_version="),
+            "{}",
+            seen.path
+        );
+        assert_eq!(seen.header("chatgpt-account-id"), Some("acc-1"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_chatgpt_listing_falls_back_to_the_built_in_list() {
+        let far = crate::oauth::now_secs() + 3600;
+        let (base, _server) = test_http::serve(vec![("403 Forbidden", "{}".into())]).await;
+        let p = OpenAiProvider::named("chatgpt", signed_in(far))
+            .with_chatgpt_endpoints(format!("{base}/codex"), "http://127.0.0.1:9/t");
+        assert!(p.fetch_models().await.is_err());
+        let ids: Vec<String> = p
+            .list_models()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, chatgpt::FALLBACK_MODELS);
     }
 
     #[test]
