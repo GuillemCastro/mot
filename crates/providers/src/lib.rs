@@ -8,6 +8,9 @@ pub mod credentials;
 #[cfg(any(feature = "anthropic", feature = "openai"))]
 mod http;
 
+#[cfg(any(feature = "anthropic", feature = "openai"))]
+pub mod loopback;
+
 #[cfg(feature = "anthropic")]
 pub mod anthropic;
 #[cfg(feature = "anthropic")]
