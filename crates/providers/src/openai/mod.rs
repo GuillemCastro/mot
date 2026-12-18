@@ -20,6 +20,7 @@ mod models;
 mod request;
 mod signature;
 mod sse;
+mod web;
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -79,6 +80,8 @@ pub struct OpenAiProvider {
     auth: Mutex<AuthState>,
     /// The server needs no key (a local one), so no credentials are sent.
     keyless: bool,
+    web_search: Option<bool>,
+
     base_url: String,
     /// `None` picks the endpoint's default (see [`wire_api`](Self::wire_api)).
     wire_api: Option<WireApi>,
@@ -109,6 +112,7 @@ impl OpenAiProvider {
             store,
             auth: Mutex::new(state),
             keyless: false,
+            web_search: None,
             base_url: DEFAULT_BASE_URL.to_string(),
             wire_api: None,
             overrides: BTreeMap::new(),
@@ -191,6 +195,12 @@ impl OpenAiProvider {
     /// For servers that need no key: nothing is ever sent as credentials.
     pub fn without_auth(mut self) -> Self {
         self.keyless = true;
+        self
+    }
+
+    /// Override the default native search capability.
+    pub fn with_web_search(mut self, enabled: bool) -> Self {
+        self.web_search = Some(enabled);
         self
     }
 
@@ -460,6 +470,53 @@ impl OpenAiProvider {
         }
     }
 
+    async fn run_web(
+        &self,
+        model: &str,
+        body: serde_json::Value,
+        target: Option<&reqwest::Url>,
+    ) -> Result<String, ProviderError> {
+        let hint = "Set `web_search_model = \"gpt-6-luna\"` under this provider in config.toml, using a model that supports web search";
+        if model.trim().is_empty() {
+            return Err(ProviderError::Unsupported(format!(
+                "no web search model configured. {hint}"
+            )));
+        }
+        let route = self.route().await?;
+        let mut rb = self
+            .client()?
+            .post(format!("{}/responses", route.base_url))
+            .header("accept", "text/event-stream")
+            .timeout(Duration::from_secs(90))
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        if let Some(key) = route.bearer {
+            rb = rb.bearer_auth(key);
+        }
+        if let Some(account) = route.account_id {
+            rb = rb
+                .header("chatgpt-account-id", account)
+                .header("openai-beta", "responses=experimental")
+                .header("originator", chatgpt::ORIGINATOR);
+        }
+        let operation = if target.is_some() {
+            "web fetch"
+        } else {
+            "web search"
+        };
+        let response = send(rb).await.map_err(|e| match e {
+            ProviderError::Api { status, message } => {
+                let mut message = format!("{operation} with model {model:?} failed: {message}");
+                if matches!(status, 400 | 404 | 422) {
+                    message.push_str(&format!(". {hint}"));
+                }
+                ProviderError::Api { status, message }
+            }
+            e => e,
+        })?;
+        web::answer(response, target).await
+    }
+
     fn relogin(&self, why: &str) -> String {
         format!("{why}. Run `mot login {}` (or /login in the TUI)", self.id)
     }
@@ -580,8 +637,48 @@ impl Provider for OpenAiProvider {
         })
     }
 
-    /// The live list on custom endpoints. If that fails, the configured
-    /// models alone, so a down server still offers what config names.
+    fn supports_web_search(&self) -> bool {
+        self.web_search.unwrap_or_else(|| self.native())
+    }
+
+    async fn web_search(&self, model: &str, query: &str) -> Result<String, ProviderError> {
+        if !self.supports_web_search() {
+            return Err(ProviderError::Unsupported(
+                "native web search is disabled".into(),
+            ));
+        }
+        self.run_web(model, web::body(model, query), None).await
+    }
+
+    fn supports_web_fetch(&self) -> bool {
+        self.native() && self.supports_web_search()
+    }
+
+    async fn web_fetch(&self, model: &str, url: &str) -> Result<String, ProviderError> {
+        if !self.supports_web_fetch() {
+            return Err(ProviderError::Unsupported(
+                "OpenAI page fetch is disabled".into(),
+            ));
+        }
+        let mut target = reqwest::Url::parse(url)
+            .ok()
+            .filter(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.has_host()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+            .ok_or_else(|| {
+                ProviderError::Request(
+                    "web fetch requires an HTTP or HTTPS URL without credentials".into(),
+                )
+            })?;
+        target.set_fragment(None);
+        self.run_web(model, web::fetch_body(model, &target), Some(&target))
+            .await
+    }
+
+    /// The live list on custom endpoints, falling back to configured models.
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         Ok(self
             .fetch_models()
@@ -1013,6 +1110,72 @@ mod chatgpt_tests {
         assert!(chunks.iter().all(Result::is_ok), "{chunks:?}");
     }
 
+    #[tokio::test]
+    async fn chatgpt_search_uses_streamed_answer_when_completion_has_no_output() {
+        let reply = concat!(
+            "data: {\"type\":\"response.output_item.done\",\"item\":",
+            "{\"type\":\"web_search_call\",\"action\":{\"sources\":[{\"url\":\"https://example.test/\"}]}}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"The \"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n"
+        );
+        let (base, server) = test_http::serve(vec![("200 OK", reply.into())]).await;
+        let p = OpenAiProvider::named("chatgpt", signed_in(crate::oauth::now_secs() + 3600))
+            .with_chatgpt_endpoints(format!("{base}/codex"), format!("{base}/token"));
+        let answer = p.web_search("gpt-6-luna", "test query").await.unwrap();
+        assert!(answer.starts_with("The answer\n\nSources:"));
+        let seen = &server.await.unwrap()[0];
+        assert_eq!(seen.path, "/codex/responses");
+        assert_eq!(seen.header("chatgpt-account-id"), Some("acc-1"));
+        let body: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
+        assert_eq!(body["input"][0]["content"][0]["text"], "test query");
+        assert_eq!(body["store"], false);
+    }
+
+    #[tokio::test]
+    async fn chatgpt_fetch_requires_a_completed_open_for_the_requested_url() {
+        let requested = "https://example.test/article";
+        let reply = |opened| {
+            format!(
+                "data: {}\n\ndata: {}\n\ndata: {}\n\n",
+                serde_json::json!({"type":"response.output_item.done","item":{
+                    "type":"web_search_call","status":"completed",
+                    "action":{"type":"open_page","url":opened}
+                }}),
+                serde_json::json!({"type":"response.output_text.delta","delta":"Page content"}),
+                serde_json::json!({"type":"response.completed","response":{}}),
+            )
+        };
+        let (base, server) = test_http::serve(vec![
+            ("200 OK", reply(requested)),
+            ("200 OK", reply("https://example.test/other")),
+        ])
+        .await;
+        let provider = OpenAiProvider::named("chatgpt", signed_in(crate::oauth::now_secs() + 3600))
+            .with_chatgpt_endpoints(format!("{base}/codex"), format!("{base}/token"));
+        assert!(provider.supports_web_fetch());
+        assert!(
+            provider
+                .web_fetch("gpt-6-luna", "file:///tmp/test")
+                .await
+                .is_err()
+        );
+        let summary = provider.web_fetch("gpt-6-luna", requested).await.unwrap();
+        assert!(summary.contains("Model-generated page summary"));
+        assert!(summary.contains("Page content"));
+        assert!(
+            provider
+                .web_fetch("gpt-6-luna", requested)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("did not confirm opening the requested URL")
+        );
+        let seen = server.await.unwrap();
+        assert_eq!(seen[0].path, "/codex/responses");
+        let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
+        assert_eq!(body["input"][0]["content"][0]["text"], requested);
+    }
     #[tokio::test]
     async fn a_chatgpt_login_talks_to_the_backend_with_its_account() {
         let far = crate::oauth::now_secs() + 3600;

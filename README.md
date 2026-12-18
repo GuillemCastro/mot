@@ -177,6 +177,7 @@ web_search_model = "claude-haiku-5-5"      # optional: model for web_search/web_
 
 [providers.openai]
 kind = "openai"                            # API key from OPENAI_API_KEY, or a key or ChatGPT sign-in in the keyring
+# web_search = false                       # optional: disable OpenAI web search and fetch
 
 # OpenAI-compatible servers (Ollama, vLLM, LM Studio, OpenRouter, ...): kind "openai" plus a base_url.
 # `mot login` adds them as "OpenAI-compatible". Models are listed from the server.

@@ -237,24 +237,32 @@ impl ProviderRegistry {
         parse_model(&self.names(), id, source).map_err(anyhow::Error::msg)
     }
 
-    /// Whether `name` has native web search and fetch.
-    pub fn supports_web(&self, name: &str) -> bool {
-        lock(&self.specs)
-            .get(name)
-            .is_some_and(|s| s.kind.supports_web())
+    /// Capabilities from config without resolving credentials or building clients.
+    pub fn supports_web(&self, name: &str, fetch: bool) -> bool {
+        lock(&self.specs).get(name).is_some_and(|s| match s.kind {
+            Kind::Anthropic => !fetch || s.kind.supports_web_fetch(),
+            Kind::OpenAi => {
+                let official = official_openai(s);
+                (!fetch || official) && s.web_search.unwrap_or(official)
+            }
+        })
     }
 
-    /// The model `name` uses for web requests: its `web_search_model`, else the
-    /// session's model when `name` is the active provider, else a small default.
+    /// OpenAI search never uses the active chat model. Custom endpoints
+    /// must name a search-capable model explicitly.
     pub fn web_model(&self, name: &str, active: &ModelRef) -> String {
         let specs = lock(&self.specs);
         let Some(spec) = specs.get(name) else {
             return String::new();
         };
-        spec.web_search_model
-            .clone()
-            .or_else(|| (active.provider == name).then(|| active.model.clone()))
-            .unwrap_or_else(|| spec.kind.default_web_model().to_string())
+        if let Some(model) = &spec.web_search_model {
+            return model.clone();
+        }
+        match spec.kind {
+            Kind::OpenAi if !official_openai(spec) => String::new(),
+            Kind::Anthropic if active.provider == name => active.model.clone(),
+            kind => kind.default_web_model().to_string(),
+        }
     }
 
     // ---- building -------------------------------------------------------------
@@ -379,6 +387,9 @@ fn build(name: &str, spec: &ProviderConfig, store: CredentialStore) -> Built {
         }
         Kind::OpenAi => {
             let mut p = OpenAiProvider::named(name, store);
+            if let Some(enabled) = spec.web_search {
+                p = p.with_web_search(enabled);
+            }
             if let Some(var) = &spec.api_key_env {
                 p = p.with_env_vars(vec![var.clone()]);
             }
@@ -415,6 +426,12 @@ fn model_overrides(models: &BTreeMap<String, ModelConfig>) -> BTreeMap<String, M
             )
         })
         .collect()
+}
+
+fn official_openai(spec: &ProviderConfig) -> bool {
+    spec.base_url
+        .as_deref()
+        .is_none_or(|url| url.trim_end_matches('/') == openai::DEFAULT_BASE_URL)
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -585,6 +602,7 @@ pub(crate) mod testing {
             base_url: base.map(str::to_string),
             api_key_env: None,
             web_search_model: web_model.map(str::to_string),
+            web_search: None,
             wire_api: None,
             auth: None,
             models: Default::default(),

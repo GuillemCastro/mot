@@ -74,13 +74,9 @@ impl Kind {
         }
     }
 
-    /// Web tools through the provider's native support.
-    pub fn supports_web(self) -> bool {
-        match self {
-            Self::Anthropic => true,
-            // Until the native `web_search` tool is wired up.
-            Self::OpenAi => false,
-        }
+    /// Whether this kind has native page fetch.
+    pub fn supports_web_fetch(self) -> bool {
+        self == Self::Anthropic
     }
 
     /// Model for web requests when neither `web_search_model` nor an active
@@ -139,6 +135,8 @@ pub struct ProviderConfig {
     pub api_key_env: Option<String>,
     /// A model of this provider, without the `<provider>/` prefix.
     pub web_search_model: Option<String>,
+    /// OpenAI only. Custom Responses endpoints must opt in.
+    pub web_search: Option<bool>,
     /// `openai` only. Defaults to `responses` without a `base_url`, else `chat`.
     pub wire_api: Option<WireApi>,
     /// `openai` only. `none` for servers that need no key.
@@ -165,6 +163,7 @@ impl ProviderConfig {
             base_url: None,
             api_key_env: None,
             web_search_model: None,
+            web_search: None,
             wire_api: None,
             auth: None,
             models: BTreeMap::new(),
@@ -291,6 +290,7 @@ mod tests {
                 base_url: Some("https://proxy.example.com".into()),
                 api_key_env: Some("WORK_KEY".into()),
                 web_search_model: Some("claude-haiku-5-5".into()),
+                web_search: None,
                 wire_api: None,
                 auth: None,
                 models: Default::default(),
