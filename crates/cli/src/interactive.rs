@@ -373,6 +373,20 @@ impl Backend {
             } => self.spawn_auth(reply, move |auth| async move {
                 auth.begin_oauth(&provider, new_kind.as_deref()).await
             }),
+            UiCommand::AwaitOAuth {
+                provider,
+                new_kind,
+                start,
+                reply,
+            } => self.spawn_auth(reply, move |auth| async move {
+                auth.await_oauth(&provider, new_kind.as_deref(), &start)
+                    .await
+            }),
+            UiCommand::CancelOAuth => {
+                if let Some(auth) = &self.auth {
+                    auth.cancel_oauth();
+                }
+            }
             UiCommand::CompleteOAuth {
                 provider,
                 new_kind,

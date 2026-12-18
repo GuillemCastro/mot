@@ -1,6 +1,7 @@
 //! Anthropic OAuth 2.0 authorization-code flow with PKCE (`S256`), as used by
-//! Claude Pro/Max logins: the user authorizes in a browser, the callback page
-//! shows a `CODE#STATE` string, and the user pastes it back.
+//! Claude Pro/Max logins: the user authorizes in a browser, which redirects
+//! to mot's loopback listener. Without a listener, the redirect goes to
+//! Anthropic's callback page, which shows `CODE#STATE` for the user to paste.
 
 use std::time::Duration;
 
@@ -16,16 +17,15 @@ use crate::credentials::StoredCredential;
 pub(crate) const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 pub(crate) const AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
 pub(crate) const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
-pub(crate) const REDIRECT_URI: &str = "https://platform.claude.com/oauth/code/callback";
+/// The manual redirect: a page that shows `CODE#STATE` to paste back.
+pub(crate) const MANUAL_REDIRECT_URI: &str = "https://platform.claude.com/oauth/code/callback";
+/// Path of the loopback redirect, `http://localhost:<port>/callback`.
+pub(crate) const CALLBACK_PATH: &str = "/callback";
 pub(crate) const SCOPE: &str = "user:inference user:profile";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum OAuthError {
-    #[error("expected the pasted text to look like CODE#STATE")]
-    Malformed,
-    #[error("the pasted state does not match this login attempt; start `login` again")]
-    StateMismatch,
     #[error("token request failed: {0}")]
     Request(String),
     #[error("token endpoint rejected the request ({status}): {message}")]
@@ -61,6 +61,7 @@ pub(crate) fn new_pkce() -> Pkce {
     }
 }
 
+/// Also the `state` of OAuth logins to other providers.
 pub(crate) fn new_state() -> String {
     random_token()
 }
@@ -69,31 +70,24 @@ pub(crate) fn authorize_url(
     base: &str,
     challenge: &str,
     state: &str,
+    redirect_uri: &str,
 ) -> Result<String, OAuthError> {
     let mut url = reqwest::Url::parse(base)
         .map_err(|e| OAuthError::Request(format!("bad authorize URL {base:?}: {e}")))?;
-    url.query_pairs_mut()
-        .append_pair("code", "true")
-        .append_pair("client_id", CLIENT_ID)
+    let mut q = url.query_pairs_mut();
+    if redirect_uri == MANUAL_REDIRECT_URI {
+        // Asks the callback page to show the code for pasting.
+        q.append_pair("code", "true");
+    }
+    q.append_pair("client_id", CLIENT_ID)
         .append_pair("response_type", "code")
-        .append_pair("redirect_uri", REDIRECT_URI)
+        .append_pair("redirect_uri", redirect_uri)
         .append_pair("scope", SCOPE)
         .append_pair("code_challenge", challenge)
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", state);
+    drop(q);
     Ok(url.into())
-}
-
-/// Split the pasted `CODE#STATE`. Whitespace is dropped entirely: terminals
-/// wrap long pastes, and neither part can contain any.
-pub(crate) fn parse_pasted(pasted: &str) -> Result<(String, String), OAuthError> {
-    let compact: String = pasted.split_whitespace().collect();
-    match compact.split_once('#') {
-        Some((code, state)) if !code.is_empty() && !state.is_empty() => {
-            Ok((code.to_string(), state.to_string()))
-        }
-        _ => Err(OAuthError::Malformed),
-    }
 }
 
 #[derive(Deserialize)]
@@ -125,6 +119,7 @@ pub(crate) async fn exchange_code(
     code: &str,
     state: &str,
     verifier: &str,
+    redirect_uri: &str,
 ) -> Result<Tokens, OAuthError> {
     post_form(
         client,
@@ -134,7 +129,7 @@ pub(crate) async fn exchange_code(
             ("code", code),
             ("state", state),
             ("client_id", CLIENT_ID),
-            ("redirect_uri", REDIRECT_URI),
+            ("redirect_uri", redirect_uri),
             ("code_verifier", verifier),
         ],
     )
@@ -238,7 +233,7 @@ mod tests {
 
     #[test]
     fn authorize_url_carries_every_required_parameter() {
-        let url = authorize_url(AUTHORIZE_URL, "CHAL", "STATE").unwrap();
+        let url = authorize_url(AUTHORIZE_URL, "CHAL", "STATE", MANUAL_REDIRECT_URI).unwrap();
         let url = reqwest::Url::parse(&url).unwrap();
         assert_eq!(url.origin().ascii_serialization(), "https://claude.ai");
         assert_eq!(url.path(), "/oauth/authorize");
@@ -254,25 +249,12 @@ mod tests {
         assert_eq!(q["code_challenge_method"], "S256");
         assert_eq!(q["state"], "STATE");
         assert_eq!(q["code"], "true");
-    }
 
-    #[test]
-    fn pasted_code_must_be_code_hash_state() {
-        assert_eq!(
-            parse_pasted("  abc123#st_4te\n").unwrap(),
-            ("abc123".into(), "st_4te".into())
-        );
-        // A terminal-wrapped paste still parses.
-        assert_eq!(
-            parse_pasted("abc\n123#st\n_4te").unwrap(),
-            ("abc123".into(), "st_4te".into())
-        );
-        for bad in ["", "abc", "#state", "code#", "   "] {
-            assert!(
-                matches!(parse_pasted(bad), Err(OAuthError::Malformed)),
-                "{bad:?}"
-            );
-        }
+        let url = authorize_url(AUTHORIZE_URL, "C", "S", "http://localhost:4321/callback").unwrap();
+        let url = reqwest::Url::parse(&url).unwrap();
+        let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(q["redirect_uri"], "http://localhost:4321/callback");
+        assert!(!q.contains_key("code"), "the loopback gets the code itself");
     }
 
     #[test]
@@ -315,6 +297,7 @@ mod tests {
             "the-code",
             "the-state",
             "the-verifier",
+            MANUAL_REDIRECT_URI,
         )
         .await
         .unwrap();
@@ -340,7 +323,7 @@ mod tests {
             ("code", "the-code"),
             ("state", "the-state"),
             ("client_id", CLIENT_ID),
-            ("redirect_uri", REDIRECT_URI),
+            ("redirect_uri", MANUAL_REDIRECT_URI),
             ("code_verifier", "the-verifier"),
         ] {
             assert_eq!(req.form_value(k).as_deref(), Some(v), "{k}");

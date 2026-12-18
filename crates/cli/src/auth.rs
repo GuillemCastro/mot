@@ -3,7 +3,9 @@
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::future::BoxFuture;
 
 use anyhow::{Context, Result, bail};
 use mot_core::ProviderResolver;
@@ -18,6 +20,12 @@ use crate::providers::{NO_PROVIDERS, ProviderRegistry};
 pub trait Prompter {
     /// Visible single-line answer.
     fn line(&mut self, prompt: &str) -> Result<String>;
+    /// A visible line read without blocking, so a login can race it against
+    /// the browser callback. The default reads [`line`](Self::line) at once.
+    fn line_async(&mut self, prompt: &str) -> BoxFuture<'static, Result<String>> {
+        let answer = self.line(prompt);
+        Box::pin(async move { answer })
+    }
     /// Answer that must not be echoed (API keys).
     fn secret(&mut self, prompt: &str) -> Result<String>;
     /// Best effort; `false` means the user has to open the URL themselves.
@@ -40,6 +48,25 @@ impl Prompter for Terminal {
         Ok(line.trim().to_string())
     }
 
+    /// Reads on a thread of its own. If the callback wins, the thread stays
+    /// blocked on stdin until the process exits, which `mot login` does next.
+    fn line_async(&mut self, prompt: &str) -> BoxFuture<'static, Result<String>> {
+        let mut err = std::io::stderr();
+        let _ = write!(err, "{prompt}");
+        let _ = err.flush();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let answer = match std::io::stdin().lock().read_line(&mut line) {
+                Ok(0) => Err(anyhow::anyhow!("no input (stdin closed)")),
+                Ok(_) => Ok(line.trim().to_string()),
+                Err(e) => Err(e.into()),
+            };
+            let _ = tx.send(answer);
+        });
+        Box::pin(async move { rx.await.context("stdin reader stopped")? })
+    }
+
     fn secret(&mut self, prompt: &str) -> Result<String> {
         rpassword::prompt_password(prompt)
             .context("cannot read the key without echo (is there a terminal?); set the provider's API key environment variable instead")
@@ -51,6 +78,9 @@ impl Prompter for Terminal {
 }
 
 type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// How long a login waits for the browser before giving up.
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Method {
@@ -307,7 +337,8 @@ async fn sign_in(
             writeln!(out, "Saved the {provider} API key in the OS keyring.")?;
         }
         Method::OAuth => {
-            let start = flow.begin_anthropic_oauth()?;
+            let pending = flow.begin_anthropic_oauth().await?;
+            let start = pending.start;
             writeln!(
                 out,
                 "Open this URL in your browser and authorize mot:\n\n{}\n",
@@ -316,9 +347,33 @@ async fn sign_in(
             if p.open_browser(&start.auth_url) {
                 writeln!(out, "(opened in your browser)")?;
             }
-            let pasted = p.line("Paste the code shown after authorizing (CODE#STATE): ")?;
-            flow.complete_anthropic_oauth(provider, &start.verifier, &start.state, &pasted)
-                .await?;
+            match pending.callback {
+                Some(callback) => {
+                    writeln!(
+                        out,
+                        "Waiting for the browser. If it runs on another machine, paste the URL it was redirected to."
+                    )?;
+                    out.flush()?;
+                    let waited =
+                        tokio::time::timeout(CALLBACK_TIMEOUT, callback.wait(&start.state));
+                    tokio::select! {
+                        waited = waited => {
+                            let code = waited.map_err(|_| {
+                                anyhow::anyhow!("no answer from the browser in 10 minutes. Run `mot login` again")
+                            })??;
+                            flow.finish_anthropic_oauth(provider, &start, &code).await?;
+                        }
+                        pasted = p.line_async("Redirected URL: ") => {
+                            flow.complete_anthropic_oauth(provider, &start, &pasted?).await?;
+                        }
+                    }
+                }
+                None => {
+                    let pasted = p.line("Paste the code shown after authorizing (CODE#STATE): ")?;
+                    flow.complete_anthropic_oauth(provider, &start, &pasted)
+                        .await?;
+                }
+            }
             writeln!(out, "Signed in to {provider} (oauth).")?;
         }
     }
@@ -720,7 +775,9 @@ mod tests {
                     .split(['?', '&'])
                     .find_map(|kv| kv.strip_prefix("state="))
                     .context("no state in the URL")?;
-                Ok(format!("the-code#{state}"))
+                Ok(format!(
+                    "http://localhost/callback?code=the-code&state={state}"
+                ))
             }
             fn secret(&mut self, _: &str) -> Result<String> {
                 bail!("no secret expected")
@@ -757,6 +814,88 @@ mod tests {
         ));
         let request = server.await.unwrap();
         assert!(request.contains("code=the-code"), "{request}");
+    }
+
+    #[tokio::test]
+    async fn oauth_login_finishes_when_the_browser_hits_the_loopback() {
+        let (base, server) = mot_test_token_server().await;
+        let flow = flow().with_endpoints(
+            "https://claude.ai/oauth/authorize",
+            format!("{base}/v1/oauth/token"),
+        );
+
+        /// Picks OAuth, then "authorizes" by calling the redirect itself and
+        /// never answers the paste prompt.
+        struct Browser;
+        impl Prompter for Browser {
+            fn line(&mut self, _: &str) -> Result<String> {
+                Ok("1".into())
+            }
+            fn line_async(&mut self, _: &str) -> BoxFuture<'static, Result<String>> {
+                Box::pin(std::future::pending())
+            }
+            fn secret(&mut self, _: &str) -> Result<String> {
+                bail!("no secret expected")
+            }
+            fn open_browser(&mut self, url: &str) -> bool {
+                let url = reqwest::Url::parse(url).unwrap();
+                let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+                let redirect = format!("{}?code=cb-code&state={}", q["redirect_uri"], q["state"]);
+                tokio::spawn(async move {
+                    let port = reqwest::Url::parse(&redirect).unwrap().port().unwrap();
+                    let path = &redirect[redirect.find("/callback").unwrap()..];
+                    let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                        .await
+                        .unwrap();
+                    sock.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                    let mut page = String::new();
+                    sock.read_to_string(&mut page).await.unwrap();
+                });
+                true
+            }
+        }
+
+        let mut out = Vec::new();
+        login(
+            &flow,
+            &providers(),
+            Some("anthropic"),
+            &mut Browser,
+            &no_env,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert!(text(out).contains("Waiting for the browser."));
+        let request = server.await.unwrap();
+        assert!(request.contains("code=cb-code"), "{request}");
+        assert!(
+            request.contains("redirect_uri=http%3A%2F%2Flocalhost%3A"),
+            "{request}"
+        );
+        assert!(flow.store().get("anthropic").unwrap().is_some());
+    }
+
+    /// One-shot token endpoint. Returns the raw request it got.
+    async fn mot_test_token_server() -> (String, tokio::task::JoinHandle<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let body = r#"{"access_token":"sk-ant-oat01-n","refresh_token":"r","expires_in":3600}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.shutdown().await.ok();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        (base, server)
     }
 
     #[tokio::test]

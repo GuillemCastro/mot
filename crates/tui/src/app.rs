@@ -292,6 +292,22 @@ pub async fn run(
                         reply: tx,
                     })
                 }
+                Effect::AwaitOAuth {
+                    req,
+                    provider,
+                    new_kind,
+                    start,
+                } => {
+                    let (tx, rx) = oneshot::channel();
+                    forward(rx, req, &auth_tx, AuthReply::Dropped, AuthReply::Entries);
+                    commands.send(UiCommand::AwaitOAuth {
+                        provider,
+                        new_kind,
+                        start,
+                        reply: tx,
+                    })
+                }
+                Effect::CancelOAuth => commands.send(UiCommand::CancelOAuth),
                 Effect::CompleteOAuth {
                     req,
                     provider,

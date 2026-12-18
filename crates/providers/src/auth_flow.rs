@@ -1,8 +1,9 @@
 //! Sign-in flows shared by every front end.
 //!
-//! [`AuthFlow`] has no I/O of its own beyond the keyring and the token
-//! endpoint: callers (the `mot login` command, the TUI's `/login` modal) do
-//! the prompting and open the browser, then drive these methods.
+//! [`AuthFlow`] has no I/O of its own beyond the keyring, the token endpoint
+//! and the loopback listener it binds: callers (the `mot login` command, the
+//! TUI's `/login` modal) do the prompting and open the browser, then race the
+//! listener against a paste and finish with whichever answered first.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -13,6 +14,7 @@ use crate::credentials::{
     AuthStatus, CredentialStore, ProviderAuth, StoreError, StoredCredential, env_vars,
     normalize_provider, resolve_secret_with,
 };
+use crate::loopback::{self, CallbackError, Loopback};
 
 /// Providers shown in `auth status` even when nothing is configured.
 const KNOWN_PROVIDERS: [&str; 1] = ["anthropic"];
@@ -23,17 +25,30 @@ pub enum AuthFlowError {
     Store(#[from] StoreError),
     #[error(transparent)]
     OAuth(#[from] OAuthError),
+    #[error(transparent)]
+    Callback(#[from] CallbackError),
     #[error("the API key is empty")]
     EmptyKey,
 }
 
-/// First half of the OAuth login: open `auth_url` in a browser, keep
-/// `verifier` and `state` until the user pastes the code back.
+/// First half of the OAuth login: open `auth_url` in a browser, keep the rest
+/// until the code comes back.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OAuthStart {
     pub auth_url: String,
     pub verifier: String,
     pub state: String,
+    /// Where the browser is sent, and what the token exchange must repeat.
+    pub redirect_uri: String,
+}
+
+/// A started login: the URL to open, and the listener for its redirect.
+/// `callback` is `None` when no loopback port could be bound (or the
+/// provider has no loopback redirect): the code is then pasted.
+#[derive(Debug)]
+pub struct PendingOAuth {
+    pub start: OAuthStart,
+    pub callback: Option<Loopback>,
 }
 
 impl std::fmt::Debug for OAuthStart {
@@ -42,6 +57,7 @@ impl std::fmt::Debug for OAuthStart {
             .field("auth_url", &self.auth_url)
             .field("verifier", &"<redacted>")
             .field("state", &self.state)
+            .field("redirect_uri", &self.redirect_uri)
             .finish()
     }
 }
@@ -102,33 +118,60 @@ impl AuthFlow {
         Ok(())
     }
 
-    /// Fresh PKCE verifier/state and the URL to authorize at.
-    pub fn begin_anthropic_oauth(&self) -> Result<OAuthStart, AuthFlowError> {
+    /// Fresh PKCE verifier and state, a loopback listener on a free port and
+    /// the URL to authorize at. Without a listener the redirect goes to
+    /// Anthropic's page that shows `CODE#STATE` to paste.
+    pub async fn begin_anthropic_oauth(&self) -> Result<PendingOAuth, AuthFlowError> {
+        let callback = Loopback::bind(0, oauth::CALLBACK_PATH).await.ok();
+        let redirect_uri = callback
+            .as_ref()
+            .map_or(oauth::MANUAL_REDIRECT_URI, Loopback::redirect_uri)
+            .to_string();
         let pkce = oauth::new_pkce();
         let state = oauth::new_state();
-        let auth_url = oauth::authorize_url(&self.authorize_url, &pkce.challenge, &state)?;
-        Ok(OAuthStart {
-            auth_url,
-            verifier: pkce.verifier,
-            state,
+        let auth_url =
+            oauth::authorize_url(&self.authorize_url, &pkce.challenge, &state, &redirect_uri)?;
+        Ok(PendingOAuth {
+            start: OAuthStart {
+                auth_url,
+                verifier: pkce.verifier,
+                state,
+                redirect_uri,
+            },
+            callback,
         })
     }
 
-    /// Finish the login with the `CODE#STATE` the callback page showed:
-    /// checks `state`, exchanges the code and stores the tokens.
+    /// Finish the login with what the user pasted: the redirected URL or
+    /// `CODE#STATE`. Checks `state` before anything is sent.
     pub async fn complete_anthropic_oauth(
         &self,
         provider_id: &str,
-        verifier: &str,
-        expected_state: &str,
-        pasted_code_and_state: &str,
+        start: &OAuthStart,
+        pasted: &str,
     ) -> Result<(), AuthFlowError> {
-        let (code, state) = oauth::parse_pasted(pasted_code_and_state)?;
-        if state != expected_state {
-            return Err(OAuthError::StateMismatch.into());
-        }
+        let code = loopback::parse_pasted(pasted, &start.state)?;
+        self.finish_anthropic_oauth(provider_id, start, &code).await
+    }
+
+    /// Finish the login with a code whose `state` was already checked (from
+    /// [`Loopback::wait`]): exchange it and store the tokens.
+    pub async fn finish_anthropic_oauth(
+        &self,
+        provider_id: &str,
+        start: &OAuthStart,
+        code: &str,
+    ) -> Result<(), AuthFlowError> {
         let client = self.client()?;
-        let tokens = oauth::exchange_code(client, &self.token_url, &code, &state, verifier).await?;
+        let tokens = oauth::exchange_code(
+            client,
+            &self.token_url,
+            code,
+            &start.state,
+            &start.verifier,
+            &start.redirect_uri,
+        )
+        .await?;
         let credential = tokens.into_stored(auth::now_secs(), None);
         let store = self.store.clone();
         let provider_id = normalize_provider(provider_id).map_err(AuthFlowError::Store)?;
@@ -267,11 +310,16 @@ mod tests {
         assert_eq!(flow.store().get("other").unwrap(), None);
     }
 
-    #[test]
-    fn begin_returns_a_pkce_url_bound_to_the_verifier_and_state() {
+    #[tokio::test]
+    async fn begin_returns_a_pkce_url_bound_to_the_verifier_state_and_listener() {
         let flow = flow();
-        let a = flow.begin_anthropic_oauth().unwrap();
-        let b = flow.begin_anthropic_oauth().unwrap();
+        let pa = flow.begin_anthropic_oauth().await.unwrap();
+        let pb = flow.begin_anthropic_oauth().await.unwrap();
+        let (a, b) = (&pa.start, &pb.start);
+        let cb = pa.callback.as_ref().expect("a free port was bound");
+        assert_eq!(a.redirect_uri, cb.redirect_uri());
+        assert!(a.redirect_uri.starts_with("http://localhost:"));
+        assert!(a.redirect_uri.ends_with("/callback"));
         assert_ne!(a.verifier, b.verifier);
         assert_ne!(a.state, b.state);
 
@@ -281,11 +329,48 @@ mod tests {
         assert_eq!(q["code_challenge"], oauth::challenge_for(&a.verifier));
         assert_eq!(q["code_challenge_method"], "S256");
         assert_eq!(q["state"], a.state);
+        assert_eq!(q["redirect_uri"], a.redirect_uri);
         assert!(
             !a.auth_url.contains(&a.verifier),
             "the verifier must not be in the URL"
         );
         assert!(!format!("{a:?}").contains(&a.verifier));
+    }
+
+    #[tokio::test]
+    async fn the_callback_path_exchanges_with_the_loopback_redirect() {
+        let (base, server) = serve(vec![(
+            "200 OK",
+            r#"{"access_token":"sk-ant-oat01-cb","expires_in":60}"#.into(),
+        )])
+        .await;
+        let flow = flow().with_endpoints("https://claude.ai/oauth/authorize", format!("{base}/t"));
+        let pending = flow.begin_anthropic_oauth().await.unwrap();
+        let start = pending.start.clone();
+        let waiting = tokio::spawn({
+            let state = start.state.clone();
+            async move { pending.callback.unwrap().wait(&state).await }
+        });
+        let redirect = format!(
+            "{}?code=from-browser&state={}",
+            start.redirect_uri, start.state
+        );
+        let page = reqwest::get(&redirect).await.unwrap();
+        assert!(page.status().is_success());
+        let code = waiting.await.unwrap().unwrap();
+        flow.finish_anthropic_oauth("anthropic", &start, &code)
+            .await
+            .unwrap();
+        let req = &server.await.unwrap()[0];
+        assert_eq!(req.form_value("code").as_deref(), Some("from-browser"));
+        assert_eq!(
+            req.form_value("redirect_uri").as_deref(),
+            Some(start.redirect_uri.as_str())
+        );
+        assert!(matches!(
+            flow.store().get("anthropic").unwrap(),
+            Some(StoredCredential::OAuth { access_token, .. }) if access_token == "sk-ant-oat01-cb"
+        ));
     }
 
     #[tokio::test]
@@ -300,17 +385,12 @@ mod tests {
             "https://claude.ai/oauth/authorize",
             format!("{base}/v1/oauth/token"),
         );
-        let start = flow.begin_anthropic_oauth().unwrap();
+        let start = flow.begin_anthropic_oauth().await.unwrap().start;
 
         let before = auth::now_secs();
-        flow.complete_anthropic_oauth(
-            "anthropic",
-            &start.verifier,
-            &start.state,
-            &format!(" thecode#{} \n", start.state),
-        )
-        .await
-        .unwrap();
+        flow.complete_anthropic_oauth("anthropic", &start, &format!(" thecode#{} \n", start.state))
+            .await
+            .unwrap();
         let after = auth::now_secs();
 
         let Some(StoredCredential::OAuth {
@@ -348,28 +428,23 @@ mod tests {
             "https://claude.ai/oauth/authorize",
             "http://127.0.0.1:9/token",
         );
-        let start = flow.begin_anthropic_oauth().unwrap();
+        let start = flow.begin_anthropic_oauth().await.unwrap().start;
 
         let err = flow
-            .complete_anthropic_oauth(
-                "anthropic",
-                &start.verifier,
-                &start.state,
-                "code#someone-elses-state",
-            )
+            .complete_anthropic_oauth("anthropic", &start, "code#someone-elses-state")
             .await
             .unwrap_err();
         assert!(
-            matches!(err, AuthFlowError::OAuth(OAuthError::StateMismatch)),
+            matches!(err, AuthFlowError::Callback(CallbackError::StateMismatch)),
             "{err}"
         );
 
         let err = flow
-            .complete_anthropic_oauth("anthropic", &start.verifier, &start.state, "just-a-code")
+            .complete_anthropic_oauth("anthropic", &start, "just-a-code")
             .await
             .unwrap_err();
         assert!(
-            matches!(err, AuthFlowError::OAuth(OAuthError::Malformed)),
+            matches!(err, AuthFlowError::Callback(CallbackError::Malformed)),
             "{err}"
         );
         assert_eq!(flow.store().get("anthropic").unwrap(), None);
@@ -383,14 +458,9 @@ mod tests {
         )])
         .await;
         let flow = flow().with_endpoints("https://claude.ai/oauth/authorize", format!("{base}/t"));
-        let start = flow.begin_anthropic_oauth().unwrap();
+        let start = flow.begin_anthropic_oauth().await.unwrap().start;
         let err = flow
-            .complete_anthropic_oauth(
-                "anthropic",
-                &start.verifier,
-                &start.state,
-                &format!("bad#{}", start.state),
-            )
+            .complete_anthropic_oauth("anthropic", &start, &format!("bad#{}", start.state))
             .await
             .unwrap_err()
             .to_string();

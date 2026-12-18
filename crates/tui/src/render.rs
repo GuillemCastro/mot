@@ -1046,10 +1046,12 @@ fn login_body(m: &LoginModal, width: usize) -> ModalBody {
                 lines.push(Line::from(Span::styled(part, Style::new().fg(Color::Cyan))));
             }
             lines.push(Line::default());
-            lines.push(Line::from(Span::styled(
-                "After authorizing, paste the code (CODE#STATE):",
-                dim(),
-            )));
+            let ask = if start.listening {
+                "Waiting for the browser. If it runs on another machine, paste the URL it was redirected to:"
+            } else {
+                "After authorizing, paste the code (CODE#STATE):"
+            };
+            lines.extend(wrap(vec![Span::styled(ask, dim())], width, &[], &[]));
             let (row, col) = input_row(input, width);
             cursor = Some((col, lines.len()));
             lines.push(row);
@@ -1788,7 +1790,7 @@ mod tests {
             1,
             crate::login::AuthReply::Oauth(Ok(crate::OAuthStart {
                 auth_url: url.clone(),
-                verifier: "v".into(),
+                listening: false,
                 state: "s".into(),
             })),
         );

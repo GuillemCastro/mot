@@ -28,4 +28,6 @@ pub use credentials::{
 };
 
 #[cfg(feature = "anthropic")]
-pub use auth_flow::{AuthFlow, AuthFlowError, ConfiguredProvider, OAuthStart};
+pub use auth_flow::{AuthFlow, AuthFlowError, ConfiguredProvider, OAuthStart, PendingOAuth};
+#[cfg(any(feature = "anthropic", feature = "openai"))]
+pub use loopback::{CallbackError, Loopback};
