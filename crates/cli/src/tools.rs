@@ -45,6 +45,7 @@ mod tests {
             base_url: None,
             api_key_env: None,
             web_search_model: None,
+            web_search: None,
             wire_api: None,
             auth: None,
             models: Default::default(),

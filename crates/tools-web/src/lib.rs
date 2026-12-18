@@ -203,9 +203,9 @@ impl Tool for WebFetchTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "web_fetch".into(),
-            description: "Fetch a web page by URL and return its title, URL and text content. \
-                Only http(s) URLs. Use it to read a page found with web_search or named by the \
-                user."
+            description: "Read a web page by URL. Returns the source and page text or a summary, \
+                depending on the provider. Only HTTP or HTTPS URLs. Use it for a page found \
+                with web_search or named by the user."
                 .into(),
             input_schema: json!({
                 "type": "object",

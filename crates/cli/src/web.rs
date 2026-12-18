@@ -41,7 +41,7 @@ impl WebSearch {
         let active = self.active.borrow().clone();
         let mut unauthenticated = Vec::new();
         for name in self.order(&active) {
-            if !self.registry.supports_web(&name) {
+            if !self.registry.supports_web(&name, fetch) {
                 continue;
             }
             let provider = match self.registry.resolve(&name).await {
@@ -106,11 +106,14 @@ impl Provider for WebSearch {
         self.registry
             .names()
             .iter()
-            .any(|n| self.registry.supports_web(n))
+            .any(|n| self.registry.supports_web(n, false))
     }
 
     fn supports_web_fetch(&self) -> bool {
-        self.supports_web_search()
+        self.registry
+            .names()
+            .iter()
+            .any(|n| self.registry.supports_web(n, true))
     }
 
     async fn web_search(&self, _model: &str, query: &str) -> Result<String, ProviderError> {
@@ -239,6 +242,55 @@ mod tests {
         assert_eq!(s[1].requests()[0].body["model"], "claude-big");
     }
 
+    #[tokio::test]
+    async fn openai_search_is_separate_from_fetch_and_never_retries_with_chat_model() {
+        use crate::config::{AuthMode, Kind, ProviderConfig};
+
+        let mut official = ProviderConfig::of(Kind::OpenAi);
+        let active = ModelRef::new("official", "chat-model");
+        let (r, _) = registry(&[("official", official.clone())], &[]);
+        assert_eq!(r.web_model("official", &active), "gpt-6-luna");
+        let (w, _) = web(r, active);
+        assert!(w.supports_web_search());
+        assert!(w.supports_web_fetch());
+
+        let server = Server::start(
+            "400 Bad Request",
+            r#"{"error":{"message":"tool not supported"}}"#,
+        )
+        .await;
+        official.base_url = Some(server.url.clone());
+        official.auth = Some(AuthMode::None);
+        official.web_search_model = Some("search-model".into());
+        let (r, _) = registry(&[("custom", official.clone())], &[]);
+        let (w, _) = web(r, ModelRef::new("custom", "chat-model"));
+        assert!(!w.supports_web_search());
+        assert!(w.web_search("ignored", "query").await.is_err());
+        assert!(server.requests().is_empty());
+
+        official.web_search = Some(true);
+        let (r, _) = registry(&[("custom", official)], &[]);
+        let (w, _) = web(r, ModelRef::new("custom", "chat-model"));
+        assert!(w.supports_web_search());
+        let err = w
+            .web_search("ignored", "query")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("custom") && err.contains("search-model"),
+            "{err}"
+        );
+        assert!(err.contains("web_search_model = \"gpt-6-luna\""), "{err}");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].body["model"], "search-model");
+        assert_eq!(requests[0].body["tools"][0]["type"], "web_search");
+        assert_eq!(
+            requests[0].body["include"][0],
+            "web_search_call.action.sources"
+        );
+    }
     #[tokio::test]
     async fn the_web_provider_never_chats_but_advertises_web_support() {
         let (r, _) = registry(&[("work", spec(None, None))], &[]);
