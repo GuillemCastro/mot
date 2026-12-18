@@ -13,10 +13,10 @@ use async_trait::async_trait;
 use mot_core::{ModelInfo, ModelRef, ModelRefError, Provider, ProviderError, ProviderResolver};
 use mot_providers::anthropic::AnthropicProvider;
 use mot_providers::credentials::{env_vars, normalize_provider};
-use mot_providers::openai::{self, OpenAiProvider};
+use mot_providers::openai::{self, ModelOverride, OpenAiProvider};
 use mot_providers::{AuthFlow, AuthStatus, ConfiguredProvider, CredentialStore};
 
-use crate::config::{AuthMode, Kind, ProviderConfig, WireApi};
+use crate::config::{AuthMode, Kind, ModelConfig, ProviderConfig, WireApi};
 
 /// What to tell a user who has no provider yet.
 pub const NO_PROVIDERS: &str = "no providers are configured. Run `mot login` to add one";
@@ -315,6 +315,25 @@ impl ProviderRegistry {
                         )),
                     ),
                 },
+                Ok(Built::OpenAi(p)) if p.discovers_models() => match p.fetch_models().await {
+                    Ok(models) if !models.is_empty() => (models, None),
+                    Ok(_) => (
+                        Vec::new(),
+                        Some("the server lists no models. Model ids can be typed".to_string()),
+                    ),
+                    Err(e) => {
+                        let configured = p.builtin_models();
+                        let shown = if configured.is_empty() {
+                            "Model ids can be typed"
+                        } else {
+                            "Showing the models from config"
+                        };
+                        (
+                            configured,
+                            Some(format!("live model list unavailable ({e}). {shown}")),
+                        )
+                    }
+                },
                 Ok(Built::OpenAi(p)) => (
                     p.builtin_models(),
                     Some("showing the built-in list. Other model ids can be typed".to_string()),
@@ -366,9 +385,27 @@ fn build(name: &str, spec: &ProviderConfig, store: CredentialStore) -> Built {
             if spec.auth == Some(AuthMode::None) {
                 p = p.without_auth();
             }
+            if !spec.models.is_empty() {
+                p = p.with_model_overrides(model_overrides(&spec.models));
+            }
             Built::OpenAi(Arc::new(p))
         }
     }
+}
+
+fn model_overrides(models: &BTreeMap<String, ModelConfig>) -> BTreeMap<String, ModelOverride> {
+    models
+        .iter()
+        .map(|(id, m)| {
+            (
+                id.clone(),
+                ModelOverride {
+                    context_window: m.context_window,
+                    max_output_tokens: m.max_output_tokens,
+                },
+            )
+        })
+        .collect()
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -541,6 +578,7 @@ pub(crate) mod testing {
             web_search_model: web_model.map(str::to_string),
             wire_api: None,
             auth: None,
+            models: Default::default(),
         }
     }
 
@@ -782,6 +820,44 @@ mod tests {
                 .iter()
                 .all(|m| m.provider == "work" && !m.id.contains('/'))
         );
+    }
+
+    fn local_openai(url: &str) -> ProviderConfig {
+        let mut spec = ProviderConfig::of(Kind::OpenAi);
+        spec.base_url = Some(url.to_string());
+        spec.auth = Some(AuthMode::None);
+        spec.models.insert(
+            "pinned".into(),
+            ModelConfig {
+                context_window: Some(8192),
+                max_output_tokens: None,
+            },
+        );
+        spec
+    }
+
+    #[tokio::test]
+    async fn a_custom_openai_endpoint_lists_its_servers_models_and_config_ones() {
+        let server = Server::start("200 OK", r#"{"data":[{"id":"qwen3:8b"}]}"#).await;
+        let (r, _) = registry(&[("local", local_openai(&server.url))], &[]);
+        let listings = r.discover().await;
+        let local = listings.iter().find(|l| l.provider == "local").unwrap();
+        assert_eq!(local.note, None);
+        let ids: Vec<&str> = local.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["qwen3:8b", "pinned"]);
+        assert_eq!(local.models[1].context_window, Some(8192));
+    }
+
+    #[tokio::test]
+    async fn a_down_custom_endpoint_still_shows_the_models_from_config() {
+        let server = Server::start("500 Internal Server Error", "{}").await;
+        let (r, _) = registry(&[("local", local_openai(&server.url))], &[]);
+        let listings = r.discover().await;
+        let local = listings.iter().find(|l| l.provider == "local").unwrap();
+        let note = local.note.as_deref().unwrap();
+        assert!(note.contains("models from config"), "{note}");
+        let ids: Vec<&str> = local.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["pinned"]);
     }
 
     #[tokio::test]

@@ -9,10 +9,12 @@
 mod catalog;
 mod chat;
 mod efforts;
+mod models;
 mod request;
 mod signature;
 mod sse;
 
+use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -21,6 +23,8 @@ use mot_core::{ChatRequest, ChunkStream, ModelInfo, Provider, ProviderError};
 
 use crate::credentials::{self, CredentialStore};
 use crate::http::{error_chain, send};
+
+pub use models::ModelOverride;
 
 /// Account name of the built-in login in the credential store.
 pub const PROVIDER_ID: &str = "openai";
@@ -57,6 +61,8 @@ pub struct OpenAiProvider {
     base_url: String,
     /// `None` picks the endpoint's default (see [`wire_api`](Self::wire_api)).
     wire_api: Option<WireApi>,
+    /// Configured limits per model id. Configured ids are always listed.
+    overrides: BTreeMap<String, ModelOverride>,
     /// Built on first request so startup never pays for TLS initialization.
     client: OnceLock<reqwest::Client>,
 }
@@ -71,6 +77,7 @@ impl OpenAiProvider {
             keyless: false,
             base_url: DEFAULT_BASE_URL.to_string(),
             wire_api: None,
+            overrides: BTreeMap::new(),
             client: OnceLock::new(),
         }
     }
@@ -117,6 +124,13 @@ impl OpenAiProvider {
 
     pub fn with_wire_api(mut self, wire_api: WireApi) -> Self {
         self.wire_api = Some(wire_api);
+        self
+    }
+
+    /// Limits for these model ids, winning over what the server reports.
+    /// Ids the server does not list are listed anyway.
+    pub fn with_model_overrides(mut self, overrides: BTreeMap<String, ModelOverride>) -> Self {
+        self.overrides = overrides;
         self
     }
 
@@ -170,9 +184,43 @@ impl OpenAiProvider {
         }
     }
 
-    /// The models offered in pickers, from the built-in catalog. Other ids
-    /// can be typed. A custom endpoint has no catalog, so it lists none.
+    /// The models offered in pickers without asking the server: the built-in
+    /// catalog on the official endpoint, plus configured models. Other ids
+    /// can be typed.
     pub fn builtin_models(&self) -> Vec<ModelInfo> {
+        models::merge(self.catalog_models(), &self.overrides, &self.id)
+    }
+
+    /// Whether [`fetch_models`](Self::fetch_models) asks the server. Only
+    /// custom endpoints: the official list is huge and mostly not chat models.
+    pub fn discovers_models(&self) -> bool {
+        !self.native()
+    }
+
+    /// A custom endpoint's live list (`GET {base_url}/models`), unfiltered,
+    /// with configured overrides applied and configured models appended. The
+    /// official endpoint returns [`builtin_models`](Self::builtin_models).
+    pub async fn fetch_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        if !self.discovers_models() {
+            return Ok(self.builtin_models());
+        }
+        let mut rb = self
+            .client()?
+            .get(format!("{}/models", self.base_url))
+            .timeout(Duration::from_secs(10));
+        if let Some(key) = self.api_key()? {
+            rb = rb.bearer_auth(key);
+        }
+        let text = send(rb)
+            .await?
+            .text()
+            .await
+            .map_err(|e| ProviderError::Request(error_chain(&e)))?;
+        let listed = models::parse(&text, &self.id)?;
+        Ok(models::merge(listed, &self.overrides, &self.id))
+    }
+
+    fn catalog_models(&self) -> Vec<ModelInfo> {
         if !self.native() {
             return Vec::new();
         }
@@ -285,8 +333,13 @@ impl Provider for OpenAiProvider {
         })
     }
 
+    /// The live list on custom endpoints. If that fails, the configured
+    /// models alone, so a down server still offers what config names.
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
-        Ok(self.builtin_models())
+        Ok(self
+            .fetch_models()
+            .await
+            .unwrap_or_else(|_| self.builtin_models()))
     }
 }
 
@@ -586,5 +639,82 @@ mod tests {
         assert_eq!(body["model"], "llama3.1");
         assert_eq!(body["messages"][0]["role"], "user");
         assert!(body.get("reasoning_effort").is_none(), "custom endpoint");
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use crate::test_http;
+
+    fn overrides() -> BTreeMap<String, ModelOverride> {
+        BTreeMap::from([(
+            "pinned".to_string(),
+            ModelOverride {
+                context_window: Some(8192),
+                max_output_tokens: None,
+            },
+        )])
+    }
+
+    #[tokio::test]
+    async fn a_custom_endpoint_lists_what_its_server_serves() {
+        let body = r#"{"data":[{"id":"llama3.1","context_length":4096},{"id":"pinned"}]}"#;
+        let (base, server) = test_http::serve(vec![("200 OK", body.to_string())]).await;
+        let p = OpenAiProvider::named(
+            "local",
+            crate::CredentialStore::with_backend(std::sync::Arc::new(
+                crate::MemoryBackend::default(),
+            )),
+        )
+        .with_base_url(format!("{base}/v1"))
+        .with_model_overrides(overrides())
+        .without_auth();
+        let models = p.list_models().await.unwrap();
+        let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["llama3.1", "pinned"]);
+        assert_eq!(models[0].context_window, Some(4096));
+        assert_eq!(models[0].provider, "local");
+        assert_eq!(models[1].context_window, Some(8192));
+        let seen = server.await.unwrap();
+        assert_eq!(seen[0].method, "GET");
+        assert_eq!(seen[0].path, "/v1/models");
+        assert_eq!(seen[0].header("authorization"), None);
+    }
+
+    #[tokio::test]
+    async fn the_key_is_sent_when_the_server_needs_one() {
+        let (base, server) = test_http::serve(vec![("200 OK", r#"{"data":[]}"#.into())]).await;
+        let p = OpenAiProvider::new("sk-or").with_base_url(base);
+        assert!(p.fetch_models().await.unwrap().is_empty());
+        assert_eq!(
+            server.await.unwrap()[0].header("authorization"),
+            Some("Bearer sk-or")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_server_still_lists_configured_models() {
+        let (base, _server) =
+            test_http::serve(vec![("503 Service Unavailable", "{}".into())]).await;
+        let p = OpenAiProvider::new("k")
+            .with_base_url(base)
+            .with_model_overrides(overrides());
+        assert!(matches!(
+            p.fetch_models().await,
+            Err(ProviderError::Api { status: 503, .. })
+        ));
+        let models = p.list_models().await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "pinned");
+    }
+
+    #[tokio::test]
+    async fn the_official_endpoint_never_asks_the_server() {
+        let p = OpenAiProvider::new("k");
+        assert!(!p.discovers_models());
+        let models = p.list_models().await.unwrap();
+        assert!(!models.is_empty());
+        assert_eq!(models, p.builtin_models());
     }
 }
