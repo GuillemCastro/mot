@@ -3,10 +3,12 @@
 //! registry, and hot-reloading credentials.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use mot_providers::{AuthFlow, AuthStatus, CredentialKind, ProviderAuth};
+use mot_providers::{AuthFlow, AuthStatus, CredentialKind, Loopback, ProviderAuth};
 use mot_tui::{AuthEntry, AuthSource, CredentialKind as UiKind, OAuthStart, ProviderKind};
+use tokio::sync::Notify;
 
 use crate::config::Kind;
 use crate::provider_setup::{self, COMPATIBLE_ID, COMPATIBLE_LABEL, NewProvider};
@@ -44,7 +46,21 @@ pub struct AuthService {
     config_path: Option<PathBuf>,
     env: Env,
     open_browser: fn(&str) -> bool,
+    /// The browser login in progress. One at a time: a new one replaces it.
+    pending: Mutex<Option<Pending>>,
+    /// Wakes a callback wait when its login is pasted, cancelled or replaced.
+    cancel: Notify,
 }
+
+/// A started browser login, kept here so the TUI never holds the verifier.
+struct Pending {
+    start: mot_providers::OAuthStart,
+    /// Taken by the callback wait, dropped when the code is pasted instead.
+    callback: Option<Loopback>,
+}
+
+/// How long `/login` waits for the browser before giving up on it.
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(600);
 
 impl AuthService {
     pub fn new(
@@ -58,7 +74,42 @@ impl AuthService {
             config_path,
             env: Box::new(|k| std::env::var(k).ok()),
             open_browser: crate::browser::open,
+            pending: Mutex::new(None),
+            cancel: Notify::new(),
         }
+    }
+
+    fn pending(&self) -> std::sync::MutexGuard<'_, Option<Pending>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The pending login with this `state`: its start, and its listener when
+    /// `take_callback`. Otherwise the listener is dropped and its wait is
+    /// woken, so the port is freed.
+    fn take(
+        &self,
+        state: &str,
+        take_callback: bool,
+    ) -> Result<(mot_providers::OAuthStart, Option<Loopback>), String> {
+        let mut pending = self.pending();
+        let p = pending
+            .as_mut()
+            .filter(|p| p.start.state == state)
+            .ok_or("this sign-in has expired. Start it again")?;
+        let callback = p.callback.take();
+        let start = p.start.clone();
+        drop(pending);
+        if take_callback {
+            return Ok((start, callback));
+        }
+        self.cancel.notify_waiters();
+        Ok((start, None))
+    }
+
+    /// Forget the browser login in progress and free its port.
+    pub fn cancel_oauth(&self) {
+        *self.pending() = None;
+        self.cancel.notify_waiters();
     }
 
     /// The kind a login targets: the configured provider's, or the one a new
@@ -218,18 +269,55 @@ impl AuthService {
     ) -> Result<OAuthStart, String> {
         let (kind, _) = self.target(provider, new_kind, None, false)?;
         self.check_oauth(kind, provider)?;
-        let start = self
+        self.cancel_oauth();
+        let pending = self
             .flow
             .begin_anthropic_oauth()
+            .await
             .map_err(|e| e.to_string())?;
+        let start = OAuthStart {
+            auth_url: pending.start.auth_url.clone(),
+            state: pending.start.state.clone(),
+            listening: pending.callback.is_some(),
+        };
+        *self.pending() = Some(Pending {
+            start: pending.start,
+            callback: pending.callback,
+        });
         let (open, url) = (self.open_browser, start.auth_url.clone());
         // Launching a browser can take a moment. The URL is shown regardless.
         let _ = tokio::task::spawn_blocking(move || open(&url)).await;
-        Ok(OAuthStart {
-            auth_url: start.auth_url,
-            verifier: start.verifier,
-            state: start.state,
-        })
+        Ok(start)
+    }
+
+    /// Wait for the browser to hit the loopback, then finish the login. Ends
+    /// with an error when the code is pasted instead, or the login is
+    /// cancelled or replaced.
+    pub async fn await_oauth(
+        self: &Arc<Self>,
+        provider: &str,
+        new_kind: Option<&str>,
+        start: &OAuthStart,
+    ) -> Result<Vec<AuthEntry>, String> {
+        let (kind, new) = self.target(provider, new_kind, None, false)?;
+        self.check_oauth(kind, provider)?;
+        let cancelled = self.cancel.notified();
+        tokio::pin!(cancelled);
+        cancelled.as_mut().enable();
+        let (full, callback) = self.take(&start.state, true)?;
+        let callback = callback.ok_or("no browser callback for this sign-in")?;
+        let code = tokio::select! {
+            waited = tokio::time::timeout(CALLBACK_TIMEOUT, callback.wait(&full.state)) => waited
+                .map_err(|_| "no answer from the browser in 10 minutes. Paste the redirected URL instead".to_string())?
+                .map_err(|e| e.to_string())?,
+            _ = cancelled => return Err("the browser sign-in was cancelled".into()),
+        };
+        self.flow
+            .finish_anthropic_oauth(provider, &full, &code)
+            .await
+            .map_err(|e| e.to_string())?;
+        *self.pending() = None;
+        self.finish(provider, new).await
     }
 
     pub async fn complete_oauth(
@@ -241,10 +329,14 @@ impl AuthService {
     ) -> Result<Vec<AuthEntry>, String> {
         let (kind, new) = self.target(provider, new_kind, None, false)?;
         self.check_oauth(kind, provider)?;
+        // Pasting ends the callback wait. The login stays pending so a
+        // failed paste can be retried.
+        let (full, _) = self.take(&start.state, false)?;
         self.flow
-            .complete_anthropic_oauth(provider, &start.verifier, &start.state, pasted)
+            .complete_anthropic_oauth(provider, &full, pasted)
             .await
             .map_err(|e| e.to_string())?;
+        *self.pending() = None;
         self.finish(provider, new).await
     }
 
@@ -466,6 +558,108 @@ mod tests {
         assert_eq!(config.providers["openai"].kind, Kind::OpenAi);
     }
 
+    /// A service whose Anthropic token endpoint is `token_url`.
+    fn with_token_endpoint(token_url: &str) -> Arc<AuthService> {
+        use mot_providers::{CredentialStore, MemoryBackend};
+        let store = CredentialStore::with_backend(Arc::new(MemoryBackend::default()));
+        let registry = Arc::new(
+            ProviderRegistry::new(
+                [(
+                    "anthropic".to_string(),
+                    crate::config::ProviderConfig::of(Kind::Anthropic),
+                )]
+                .into(),
+                store.clone(),
+            )
+            .unwrap(),
+        );
+        let flow =
+            AuthFlow::new(store).with_endpoints("https://claude.ai/oauth/authorize", token_url);
+        Arc::new(AuthService::new(Arc::new(flow), registry, None).with_browser(|_| true))
+    }
+
+    /// Play the browser: follow the start's redirect with its state.
+    async fn redirect(start: &OAuthStart, code: &str) {
+        let url = reqwest::Url::parse(&start.auth_url).unwrap();
+        let q: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        let to = format!("{}?code={code}&state={}", q["redirect_uri"], start.state);
+        let port = reqwest::Url::parse(&to).unwrap().port().unwrap();
+        let path = &to[to.find("/callback").unwrap()..];
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        sock.write_all(format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut page = String::new();
+        sock.read_to_string(&mut page).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_browser_callback_finishes_a_tui_login() {
+        let token = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_url = format!("http://{}/t", token.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = token.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = r#"{"access_token":"sk-ant-oat01-tui","expires_in":3600}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let svc = with_token_endpoint(&token_url);
+        let start = svc.begin_oauth("anthropic", None).await.unwrap();
+        assert!(start.listening);
+        let waiting = tokio::spawn({
+            let (svc, start) = (svc.clone(), start.clone());
+            async move { svc.await_oauth("anthropic", None, &start).await }
+        });
+        redirect(&start, "c1").await;
+        let entries = waiting.await.unwrap().unwrap();
+        assert_eq!(
+            source(&entries, "anthropic"),
+            AuthSource::Keyring(UiKind::OAuth)
+        );
+    }
+
+    #[tokio::test]
+    async fn pasting_or_cancelling_ends_the_browser_wait() {
+        let svc = with_token_endpoint("http://127.0.0.1:9/t");
+        let start = svc.begin_oauth("anthropic", None).await.unwrap();
+        let waiting = tokio::spawn({
+            let (svc, start) = (svc.clone(), start.clone());
+            async move { svc.await_oauth("anthropic", None, &start).await }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let err = svc
+            .complete_oauth("anthropic", None, &start, "code#forged")
+            .await
+            .unwrap_err();
+        assert!(err.contains("does not match"), "{err}");
+        let err = waiting.await.unwrap().unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+
+        let start = svc.begin_oauth("anthropic", None).await.unwrap();
+        let waiting = tokio::spawn({
+            let (svc, start) = (svc.clone(), start.clone());
+            async move { svc.await_oauth("anthropic", None, &start).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        svc.cancel_oauth();
+        assert!(waiting.await.unwrap().unwrap_err().contains("cancelled"));
+        let err = svc
+            .complete_oauth("anthropic", None, &start, "x#y")
+            .await
+            .unwrap_err();
+        assert!(err.contains("expired"), "{err}");
+    }
+
     #[tokio::test]
     async fn compatible_servers_are_added_with_or_without_a_key() {
         let dir = tempfile::tempdir().unwrap();
@@ -592,7 +786,14 @@ mod tests {
         let start = svc.begin_oauth("work", None).await.unwrap();
         assert_eq!(OPENED.load(Ordering::SeqCst), 1);
         assert!(start.auth_url.contains(&format!("state={}", start.state)));
-        svc.begin_oauth("fresh", Some("anthropic")).await.unwrap();
+        let fresh = svc.begin_oauth("fresh", Some("anthropic")).await.unwrap();
+        // One browser login at a time: the new one replaced the first.
+        let err = svc
+            .complete_oauth("work", None, &start, &format!("c#{}", start.state))
+            .await
+            .unwrap_err();
+        assert!(err.contains("expired"), "{err}");
+        let start = fresh;
 
         assert!(svc.begin_oauth("gateway", None).await.is_err());
         assert!(
@@ -602,7 +803,7 @@ mod tests {
         );
         // A forged state fails locally, before any network access.
         let err = svc
-            .complete_oauth("work", None, &start, "code#forged")
+            .complete_oauth("fresh", Some("anthropic"), &start, "code#forged")
             .await
             .unwrap_err();
         assert!(err.contains("does not match"), "{err}");

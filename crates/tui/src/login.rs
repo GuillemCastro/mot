@@ -183,6 +183,10 @@ pub struct LoginModal {
     pub base_url: String,
     pub error: Option<String>,
     pending: Option<u64>,
+    /// The `AwaitOAuth` request waiting for the browser, while on `Code`.
+    callback: Option<u64>,
+    /// An effect a reply produced, for [`take_effect`](Self::take_effect).
+    outbox: Option<Effect>,
 }
 
 impl LoginModal {
@@ -202,6 +206,8 @@ impl LoginModal {
             base_url: String::new(),
             error: None,
             pending: None,
+            callback: None,
+            outbox: None,
         };
         if modal.providers.is_empty() {
             modal.begin_add();
@@ -429,7 +435,11 @@ impl LoginModal {
             LoginStep::ApiKey { .. } if self.oauth() => LoginStep::Method { selected: 1 },
             LoginStep::ApiKey { .. } if self.adds_server() => LoginStep::KeyNeeded { selected: 0 },
             LoginStep::ApiKey { .. } => self.before_method(),
-            LoginStep::Code { .. } => LoginStep::Method { selected: 0 },
+            LoginStep::Code { .. } => {
+                self.step = LoginStep::Method { selected: 0 };
+                self.callback = None;
+                return ModalKey::Send(Effect::CancelOAuth);
+            }
             LoginStep::Starting
             | LoginStep::Saving
             | LoginStep::Adding
@@ -579,6 +589,8 @@ impl LoginModal {
                 }
                 let pasted = Secret::new(pasted);
                 let start = start.clone();
+                // The backend ends the browser wait. Its reply is not news.
+                self.callback = None;
                 self.step = LoginStep::SigningIn {
                     start: start.clone(),
                 };
@@ -603,6 +615,9 @@ impl LoginModal {
     /// Apply a backend reply. Returns the finished flow on success. Failures
     /// become an inline error on the step that can retry.
     pub fn reply(&mut self, req: u64, reply: AuthReply) -> Option<AuthDone> {
+        if self.callback == Some(req) {
+            return self.callback_reply(reply);
+        }
         if self.pending != Some(req) {
             return None;
         }
@@ -618,6 +633,15 @@ impl LoginModal {
                 self.pending = None;
                 match result {
                     Ok(start) => {
+                        if start.listening {
+                            self.callback = Some(req);
+                            self.outbox = Some(Effect::AwaitOAuth {
+                                req,
+                                provider: self.provider.clone(),
+                                new_kind: self.new_kind(),
+                                start: start.clone(),
+                            });
+                        }
                         self.step = LoginStep::Code {
                             start,
                             input: String::new(),
@@ -678,6 +702,30 @@ impl LoginModal {
             }
             _ => None,
         }
+    }
+
+    /// The browser reached the backend (or gave up) while the user could
+    /// still paste. A failure leaves the paste path open.
+    fn callback_reply(&mut self, reply: AuthReply) -> Option<AuthDone> {
+        self.callback = None;
+        if !matches!(self.step, LoginStep::Code { .. }) {
+            return None;
+        }
+        match reply {
+            AuthReply::Entries(Ok(entries)) => {
+                Some(self.done(entries, format!("Signed in to {} (oauth).", self.provider)))
+            }
+            AuthReply::Entries(Err(e)) => {
+                self.error = Some(e);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// An effect produced by the last reply (waiting for the browser).
+    pub fn take_effect(&mut self) -> Option<Effect> {
+        self.outbox.take()
     }
 
     fn done(&self, entries: Vec<AuthEntry>, notice: String) -> AuthDone {
@@ -844,8 +892,8 @@ mod tests {
     fn start() -> OAuthStart {
         OAuthStart {
             auth_url: "https://claude.example/authorize?x=1".into(),
-            verifier: "verifier-1".into(),
             state: "state-1".into(),
+            listening: false,
         }
     }
 
@@ -950,6 +998,93 @@ mod tests {
         assert!(matches!(m.step, LoginStep::Name { .. }), "{:?}", m.error);
         press(&mut m, &mut ids, KeyCode::Enter); // default name
         (m, ids)
+    }
+
+    fn listening() -> OAuthStart {
+        OAuthStart {
+            listening: true,
+            ..start()
+        }
+    }
+
+    /// Open on `work`, pick OAuth and get a start that listens.
+    fn at_code_listening() -> (LoginModal, ReqIds) {
+        let (mut m, mut ids) = modal();
+        press(&mut m, &mut ids, KeyCode::Enter); // work
+        press(&mut m, &mut ids, KeyCode::Enter); // OAuth: BeginOAuth req 1
+        assert!(m.reply(1, AuthReply::Oauth(Ok(listening()))).is_none());
+        (m, ids)
+    }
+
+    #[test]
+    fn a_listening_start_waits_for_the_browser_and_its_answer_signs_in() {
+        let (mut m, _) = at_code_listening();
+        assert_eq!(
+            m.take_effect(),
+            Some(Effect::AwaitOAuth {
+                req: 1,
+                provider: "work".into(),
+                new_kind: None,
+                start: listening(),
+            })
+        );
+        assert!(
+            matches!(m.step, LoginStep::Code { .. }),
+            "paste stays possible"
+        );
+        let done = m.reply(1, AuthReply::Entries(Ok(Vec::new()))).unwrap();
+        assert_eq!(done.notice, "Signed in to work (oauth).");
+    }
+
+    #[test]
+    fn a_failed_wait_keeps_the_paste_path_and_pasting_ignores_the_wait() {
+        let (mut m, mut ids) = at_code_listening();
+        assert!(
+            m.reply(1, AuthReply::Entries(Err("refused".into())))
+                .is_none()
+        );
+        assert!(matches!(m.step, LoginStep::Code { .. }));
+        assert_eq!(m.error.as_deref(), Some("refused"));
+
+        let (mut m, mut ids2) = at_code_listening();
+        type_str(
+            &mut m,
+            &mut ids2,
+            "http://localhost/callback?code=c&state=state-1",
+        );
+        let sent = press(&mut m, &mut ids2, KeyCode::Enter);
+        assert!(matches!(
+            sent,
+            ModalKey::Send(Effect::CompleteOAuth { req: 2, .. })
+        ));
+        assert!(
+            m.reply(1, AuthReply::Entries(Err("cancelled".into())))
+                .is_none()
+        );
+        assert!(
+            m.reply(2, AuthReply::Entries(Err("bad code".into())))
+                .is_none()
+        );
+        assert_eq!(
+            m.error.as_deref(),
+            Some("bad code"),
+            "the wait's end is not shown"
+        );
+        let _ = &mut ids;
+    }
+
+    #[test]
+    fn going_back_from_the_code_cancels_the_browser_login() {
+        let (mut m, mut ids) = at_code_listening();
+        assert_eq!(
+            press(&mut m, &mut ids, KeyCode::Esc),
+            ModalKey::Send(Effect::CancelOAuth)
+        );
+        assert!(matches!(m.step, LoginStep::Method { selected: 0 }));
+        assert!(
+            m.reply(1, AuthReply::Entries(Ok(Vec::new()))).is_none(),
+            "stale"
+        );
     }
 
     #[test]

@@ -114,7 +114,17 @@ pub enum UiCommand {
         new_kind: Option<String>,
         reply: oneshot::Sender<Result<OAuthStart, String>>,
     },
-    /// Finish an OAuth flow with the pasted `CODE#STATE`.
+    /// Wait for the browser to reach the backend's listener, then finish the
+    /// OAuth flow. Fails once the code is pasted or the flow is cancelled.
+    AwaitOAuth {
+        provider: String,
+        new_kind: Option<String>,
+        start: OAuthStart,
+        reply: oneshot::Sender<Result<Vec<AuthEntry>, String>>,
+    },
+    /// Forget the OAuth flow in progress (the user went back).
+    CancelOAuth,
+    /// Finish an OAuth flow with the pasted redirected URL or `CODE#STATE`.
     CompleteOAuth {
         provider: String,
         new_kind: Option<String>,
@@ -277,22 +287,15 @@ impl AuthEntry {
     }
 }
 
-/// A started OAuth flow: what to show the user and what completing it needs.
-#[derive(Clone, PartialEq, Eq)]
+/// A started OAuth flow: what to show the user. The backend keeps the
+/// secrets and finds the login again by `state`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OAuthStart {
     pub auth_url: String,
-    pub verifier: String,
     pub state: String,
-}
-
-impl std::fmt::Debug for OAuthStart {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OAuthStart")
-            .field("auth_url", &self.auth_url)
-            .field("verifier", &"<redacted>")
-            .field("state", &self.state)
-            .finish()
-    }
+    /// The backend listens for the browser's redirect: wait for it with
+    /// `AwaitOAuth`, or let the user paste the redirected URL.
+    pub listening: bool,
 }
 
 #[cfg(test)]
@@ -322,11 +325,5 @@ mod tests {
     fn debug_output_never_contains_secrets() {
         let secret = Secret::new("sk-ant-very-secret");
         assert_eq!(format!("{secret:?}"), "<redacted>");
-        let start = OAuthStart {
-            auth_url: "https://example.test/auth".into(),
-            verifier: "the-verifier".into(),
-            state: "st".into(),
-        };
-        assert!(!format!("{start:?}").contains("the-verifier"));
     }
 }

@@ -41,6 +41,14 @@ pub struct Loopback {
     redirect_uri: String,
 }
 
+impl std::fmt::Debug for Loopback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Loopback")
+            .field("redirect_uri", &self.redirect_uri)
+            .finish()
+    }
+}
+
 impl Loopback {
     /// Listen on `port` (`0` picks a free one) for requests to `path`. Fails
     /// when the port is taken: the caller then offers the paste path only.

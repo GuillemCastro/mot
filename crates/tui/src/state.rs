@@ -135,7 +135,7 @@ pub enum Overlay {
         scroll: usize,
     },
     Approval(Approval),
-    Login(LoginModal),
+    Login(Box<LoginModal>),
     Logout(LogoutModal),
     Mcp(McpModal),
 }
@@ -176,6 +176,13 @@ pub enum Effect {
         provider: String,
         new_kind: Option<String>,
     },
+    AwaitOAuth {
+        req: u64,
+        provider: String,
+        new_kind: Option<String>,
+        start: OAuthStart,
+    },
+    CancelOAuth,
     CompleteOAuth {
         req: u64,
         provider: String,
@@ -752,7 +759,13 @@ impl AppState {
     /// for requests that are no longer awaited are dropped.
     pub fn auth_reply(&mut self, req: u64, reply: AuthReply) -> Vec<Effect> {
         let done = match &mut self.overlay {
-            Overlay::Login(modal) => modal.reply(req, reply),
+            Overlay::Login(modal) => {
+                let done = modal.reply(req, reply);
+                if let Some(effect) = modal.take_effect() {
+                    return vec![effect];
+                }
+                done
+            }
             Overlay::Logout(modal) => modal.reply(req, reply, &self.auth),
             _ => None,
         };
@@ -1135,7 +1148,7 @@ impl AppState {
                 vec![effect]
             }
             Command::Login => {
-                self.overlay = Overlay::Login(LoginModal::new(&self.auth, &self.kinds));
+                self.overlay = Overlay::Login(Box::new(LoginModal::new(&self.auth, &self.kinds)));
                 Vec::new()
             }
             Command::Logout => {
@@ -2028,7 +2041,7 @@ mod tests {
             2,
             AuthReply::Oauth(Ok(OAuthStart {
                 auth_url: "u".into(),
-                verifier: "v".into(),
+                listening: false,
                 state: "s".into(),
             })),
         );
