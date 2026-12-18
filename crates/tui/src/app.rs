@@ -251,6 +251,7 @@ pub async fn run(
                     req,
                     provider,
                     new_kind,
+                    base_url,
                     key,
                 } => {
                     let (tx, rx) = oneshot::channel();
@@ -258,7 +259,23 @@ pub async fn run(
                     commands.send(UiCommand::SaveApiKey {
                         provider,
                         new_kind,
+                        base_url,
                         key,
+                        reply: tx,
+                    })
+                }
+                Effect::AddKeyless {
+                    req,
+                    provider,
+                    kind,
+                    base_url,
+                } => {
+                    let (tx, rx) = oneshot::channel();
+                    forward(rx, req, &auth_tx, AuthReply::Dropped, AuthReply::Entries);
+                    commands.send(UiCommand::AddKeyless {
+                        provider,
+                        kind,
+                        base_url,
                         reply: tx,
                     })
                 }
