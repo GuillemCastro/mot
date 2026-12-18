@@ -21,6 +21,75 @@ pub const BACKEND_URL: &str = "https://chatgpt.com/backend-api/codex";
 /// Sent as `originator`, as the backend expects from Codex clients.
 pub(crate) const ORIGINATOR: &str = "codex_cli_rs";
 
+/// The Codex client version the models endpoint is asked as. It hides models
+/// that need a newer client, so this tracks a recent Codex release.
+pub(crate) const CLIENT_VERSION: &str = "0.80.0";
+
+/// The models a ChatGPT account may use, offered when the live list cannot
+/// be fetched. Ids only: names and limits come from the built-in catalog,
+/// which a test checks they are in.
+pub(crate) const FALLBACK_MODELS: &[&str] = &["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra"];
+
+#[derive(serde::Deserialize)]
+struct ModelList {
+    #[serde(default)]
+    models: Vec<ModelEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct ModelEntry {
+    slug: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    /// `list`, `hide` or `none`. Only listed models are offered.
+    #[serde(default)]
+    visibility: Option<String>,
+    /// Lower sorts first.
+    #[serde(default)]
+    priority: Option<i64>,
+    #[serde(default)]
+    context_window: Option<i64>,
+    #[serde(default)]
+    max_context_window: Option<i64>,
+}
+
+/// A model the Codex endpoint offers: id, name and context window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CodexModel {
+    pub id: String,
+    pub name: String,
+    pub context_window: Option<u32>,
+}
+
+/// Parse `GET {backend}/models`: listed models, by priority then server order.
+pub(crate) fn parse_models(body: &str) -> Result<Vec<CodexModel>, String> {
+    let list: ModelList =
+        serde_json::from_str(body).map_err(|e| format!("invalid model list: {e}"))?;
+    let mut entries: Vec<(usize, ModelEntry)> = list
+        .models
+        .into_iter()
+        .filter(|m| !m.slug.is_empty())
+        .filter(|m| m.visibility.as_deref().is_none_or(|v| v == "list"))
+        .enumerate()
+        .collect();
+    entries.sort_by_key(|(i, m)| (m.priority.unwrap_or(i64::MAX), *i));
+    Ok(entries
+        .into_iter()
+        .map(|(_, m)| CodexModel {
+            name: m
+                .display_name
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| m.slug.clone()),
+            context_window: m
+                .context_window
+                .or(m.max_context_window)
+                .filter(|n| *n > 0)
+                .and_then(|n| u32::try_from(n).ok()),
+            id: m.slug,
+        })
+        .collect())
+}
+
 /// The redirect used when no port could be bound: the browser then lands on
 /// a page that does not load, and the user pastes its URL.
 pub(crate) fn fallback_redirect_uri() -> String {
@@ -156,6 +225,32 @@ mod tests {
         assert_eq!(expires_at(&jwt), Some(1_900_000_000));
         assert_eq!(account_id("not-a-jwt"), None);
         assert_eq!(account_id("a.e30.c"), None, "no auth claim");
+    }
+
+    #[test]
+    fn listed_models_come_by_priority_and_hidden_ones_are_dropped() {
+        let body = r#"{"models":[
+            {"slug":"gpt-b","display_name":"GPT B","visibility":"list","priority":5,"context_window":272000},
+            {"slug":"gpt-hidden","visibility":"hide","priority":0},
+            {"slug":"gpt-a","visibility":"list","priority":1,"max_context_window":400000,"extra":{"x":1}},
+            {"slug":"gpt-c"}]}"#;
+        let models = parse_models(body).unwrap();
+        let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["gpt-a", "gpt-b", "gpt-c"]);
+        assert_eq!(models[0].name, "gpt-a");
+        assert_eq!(models[0].context_window, Some(400_000));
+        assert_eq!(models[1].name, "GPT B");
+        assert!(parse_models("<html>").is_err());
+    }
+
+    #[test]
+    fn fallback_models_are_in_the_catalog() {
+        for id in FALLBACK_MODELS {
+            assert!(
+                super::super::catalog::MODELS.iter().any(|m| m.id == *id),
+                "{id}"
+            );
+        }
     }
 
     #[tokio::test]
