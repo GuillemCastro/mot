@@ -177,6 +177,7 @@ web_search_model = "claude-haiku-5-5"      # optional: model for web_search/web_
 
 [providers.openai]
 kind = "openai"                            # API key from OPENAI_API_KEY, or a key or ChatGPT sign-in in the keyring
+# web_search = false                       # optional: disable OpenAI web search and fetch
 
 # OpenAI-compatible servers (Ollama, vLLM, LM Studio, OpenRouter, ...): kind "openai" plus a base_url.
 # `mot login` adds them as "OpenAI-compatible". Models are listed from the server.
@@ -230,12 +231,6 @@ auth = "none"                              # the server takes no key
 | `glob` | `pattern`, `path`, `sort` (`modified` \| `name`), `max_results` (default 200) | Honors `.gitignore` |
 | `web_search` | `query` | Delegated to a provider with native web search |
 | `web_fetch` | `url` | Delegated to a provider with native web fetch |
-
-OpenAI API and ChatGPT sign-ins use native `web_search` with `gpt-6-luna` by default. `web_fetch` uses the same model to open a public URL and returns a model-generated summary when OpenAI confirms opening that URL. Set `web_search_model` under the provider to use a different model that supports these operations.
-
-For an OpenAI-compatible endpoint that supports the native search tool on `/responses`, set both `web_search = true` and `web_search_model = "your-search-model"` under that provider. Search is off by default for custom endpoints.
-
-Web tools try the active provider first, then other configured providers that support the requested tool. A web query may go to a different company than your chat.
 
 </details>
 
