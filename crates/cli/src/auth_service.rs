@@ -27,7 +27,6 @@ pub fn provider_kinds() -> Vec<ProviderKind> {
             oauth: k.supports_oauth(),
             oauth_label: k.oauth_label().to_string(),
             base_url: false,
-            default_model: k.default_model().to_string(),
         })
         .collect();
     kinds.push(ProviderKind {
@@ -36,7 +35,6 @@ pub fn provider_kinds() -> Vec<ProviderKind> {
         oauth: false,
         oauth_label: String::new(),
         base_url: true,
-        default_model: String::new(),
     });
     kinds
 }
@@ -828,11 +826,9 @@ mod tests {
         let ids: Vec<_> = kinds.iter().map(|k| k.id.as_str()).collect();
         assert_eq!(ids, ["anthropic", "openai", "openai-compatible"]);
         assert!(kinds[2].base_url && !kinds[2].oauth);
-        assert!(kinds[2].default_model.is_empty(), "the server decides");
         let openai = &kinds[1];
         assert_eq!(openai.label, "OpenAI");
         assert!(openai.oauth);
         assert_eq!(openai.oauth_label, "ChatGPT Plus/Pro account");
-        assert_eq!(openai.default_model, "gpt-6.2-sol");
     }
 }

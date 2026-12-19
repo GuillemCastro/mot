@@ -138,9 +138,9 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 | Flag / command | Description |
 |---|---|
 | `-p, --prompt <TEXT>` | Run non-interactively and stream the reply to stdout. Must be non-empty. |
-| `-m, --model <MODEL>` | Model to use, as `<provider>/<model>`. Default: the first configured provider with its default model. |
+| `-m, --model <MODEL>` | Model to use, as `<provider>/<model>`. |
 | `--max-turns <N>` | Maximum model requests per run (`N >= 1`). Default: `50`. |
-| `--thinking <LEVEL>` | Reasoning effort: `off`, `low`, `medium`, `high`, `xhigh`, or `max` (providers clamp to what the model supports). Default: `off`. |
+| `--thinking <LEVEL>` | Reasoning effort: `off`, `low`, `medium`, `high`, `xhigh`, or `max` (providers clamp to what the model supports). |
 | `--resume <SESSION_ID>` | Reopen a session in the interactive UI. Conflicts with `--prompt`. |
 | `-V, --version` / `-h, --help` | Version / help. |
 | `mot models` | Print provider, id, name, context window and max output for each model. |
@@ -148,8 +148,6 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 | `mot logout [provider]` | Remove one provider's credentials from the keyring. |
 | `mot logout --all` | Remove every provider's credentials. Conflicts with `provider`. |
 | `mot auth status` | Show each provider's credential source. Never prints secrets. |
-
-Precedence for model, max turns, and thinking level: command line, then config file, then built-in default.
 
 Exit codes: `0` success, `1` failure, `130` cancelled.
 

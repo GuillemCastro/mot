@@ -202,15 +202,6 @@ impl ProviderRegistry {
             .is_some_and(|s| s.kind == Kind::OpenAi && s.base_url.is_some())
     }
 
-    /// The model to start with when none is named: the first provider's
-    /// default, or `None` when nothing is configured.
-    pub fn default_model(&self) -> Option<ModelRef> {
-        lock(&self.specs)
-            .iter()
-            .next()
-            .map(|(name, s)| ModelRef::new(name, s.kind.default_model()))
-    }
-
     /// Environment variables that authenticate `name`, highest priority first.
     pub fn env_vars(&self, name: &str) -> Vec<String> {
         match lock(&self.specs)
@@ -671,14 +662,7 @@ mod tests {
         let (r, store) = registry(&[("work-claude", spec(None, None))], &[]);
         assert_eq!(r.names(), ["work-claude"]);
         let (none, _) = registry(&[], &[]);
-        assert!(none.names().is_empty() && none.default_model().is_none());
-        assert_eq!(
-            r.default_model(),
-            Some(ModelRef::new(
-                "work-claude",
-                Kind::Anthropic.default_model()
-            ))
-        );
+        assert!(none.names().is_empty());
         for bad in ["a/b", "Work", "has space", ""] {
             let err =
                 ProviderRegistry::new([(bad.to_string(), spec(None, None))].into(), store.clone())
@@ -921,25 +905,17 @@ mod tests {
     }
 
     #[test]
-    fn an_openai_provider_starts_on_its_default_model() {
+    fn official_openai_uses_the_openai_api_key_environment_variable() {
         let (r, _) = registry(&[("openai", openai_spec())], &[]);
         assert_eq!(r.kind("openai"), Some(Kind::OpenAi));
-        assert_eq!(
-            r.default_model(),
-            Some(ModelRef::new("openai", Kind::OpenAi.default_model()))
-        );
         assert_eq!(r.env_vars("openai"), ["OPENAI_API_KEY"]);
     }
 
     #[test]
-    fn the_openai_default_models_are_in_the_catalog() {
+    fn the_openai_web_default_is_in_the_catalog() {
         let models = mot_providers::openai::OpenAiProvider::new("k").builtin_models();
-        for id in [
-            Kind::OpenAi.default_model(),
-            Kind::OpenAi.default_web_model(),
-        ] {
-            assert!(models.iter().any(|m| m.id == id), "{id} is not listed");
-        }
+        let id = Kind::OpenAi.default_web_model();
+        assert!(models.iter().any(|m| m.id == id), "{id} is not listed");
     }
 
     #[tokio::test]

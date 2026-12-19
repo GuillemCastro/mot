@@ -16,12 +16,13 @@ use mot_tools_mcp::{McpManager, ServerInfo, ServerStatus};
 use mot_tui::{McpAction, McpEntry, McpStatus, SkillSummary, TuiConfig, UiCommand};
 
 use crate::auth_service::AuthService;
+use crate::runtime_state::RuntimeState;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{RwLock, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
 
 pub struct Options {
-    /// `None` when no provider is configured.
+    /// `None` until a model has been selected.
     pub model: Option<ModelRef>,
     pub max_turns: u32,
     pub thinking: ThinkingLevel,
@@ -72,6 +73,7 @@ pub async fn run(
     providers: Arc<dyn ProviderResolver>,
     active: watch::Sender<ModelRef>,
     opts: Options,
+    runtime_state: RuntimeState,
 ) -> Result<Outcome> {
     // A new session is seeded with the project instructions but writes them
     // to disk only with its first message, so an unused session leaves no file.
@@ -154,6 +156,7 @@ pub async fn run(
         events: event_tx,
         cancel: CancellationToken::new(),
         persisted: 0,
+        runtime_state,
     };
     let backend = tokio::spawn(backend.serve(command_rx));
 
@@ -193,6 +196,7 @@ struct Backend {
     cancel: CancellationToken,
     /// `history` length already written when the current run started.
     persisted: usize,
+    runtime_state: RuntimeState,
 }
 
 type Run = JoinHandle<Vec<Message>>;
@@ -238,7 +242,7 @@ impl Backend {
                     return; // the UI does not send this mid-run
                 }
                 self.append(vec![Message::user(text)]);
-                *run = Some(self.start_run());
+                *run = Some(self.start_run().await);
             }
             UiCommand::ActivateSkill { name, input } => {
                 if run.is_some() {
@@ -253,7 +257,7 @@ impl Backend {
                         }
                         self.append(new);
                         if start {
-                            *run = Some(self.start_run());
+                            *run = Some(self.start_run().await);
                         }
                     }
                     Err(e) => {
@@ -265,7 +269,10 @@ impl Backend {
             }
             UiCommand::Cancel => self.cancel.cancel(),
             UiCommand::SetModel(model) => self.switch_model(model).await,
-            UiCommand::SetThinking(level) => self.agent.update_settings(|s| s.thinking = level),
+            UiCommand::SetThinking(level) => {
+                self.agent.update_settings(|s| s.thinking = level);
+                self.remember(None, Some(level)).await;
+            }
             UiCommand::Clear { reply } => {
                 if let Some(handle) = run.take() {
                     self.cancel.cancel();
@@ -423,12 +430,15 @@ impl Backend {
     }
 
     /// Run the agent over the current history on its own task.
-    fn start_run(&mut self) -> Run {
+    async fn start_run(&mut self) -> Run {
         let agent = self.agent.clone();
         self.cancel = CancellationToken::new();
         let cancel = self.cancel.clone();
         let mut history = std::mem::take(&mut self.history);
         self.persisted = history.len();
+        let settings = self.agent.settings();
+        self.remember(Some(&settings.model), Some(settings.thinking))
+            .await;
         tokio::spawn(async move {
             // Failures are reported through the event stream.
             let _ = agent.run(&mut history, &cancel).await;
@@ -442,9 +452,16 @@ impl Backend {
         match crate::providers::validate_switch(&*self.providers, &model).await {
             Ok(()) => {
                 self.agent.update_settings(|s| s.model = model.clone());
-                self.active.send_replace(model);
+                self.active.send_replace(model.clone());
+                self.remember(Some(&model), None).await;
             }
             Err(e) => self.error(format!("cannot switch to {model}: {e}")),
+        }
+    }
+
+    async fn remember(&mut self, model: Option<&ModelRef>, thinking: Option<ThinkingLevel>) {
+        if let Err(e) = self.runtime_state.remember(model, thinking).await {
+            self.error(format!("cannot save runtime state: {e}"));
         }
     }
 
@@ -711,6 +728,7 @@ mod tests {
             events: event_tx,
             cancel: CancellationToken::new(),
             persisted: 0,
+            runtime_state: RuntimeState::load(Some(dir.path().into())),
         };
         let harness = Harness {
             commands,
@@ -1118,7 +1136,21 @@ mod tests {
         assert_eq!(text_of(&events), "from b");
         assert!(a.seen.lock().unwrap().is_empty());
         assert_eq!(b.seen.lock().unwrap()[0].0, "vendor/m2");
-        h.finish().await;
+        let (_, _, dir) = h.finish().await;
+        assert_eq!(
+            RuntimeState::load(Some(dir.path().into())).last_model(),
+            Some(&ModelRef::new("other", "vendor/m2"))
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_thinking_persists_without_sending_a_prompt() {
+        let h = harness(Fake::new(&[]), None);
+        h.send(UiCommand::SetThinking(ThinkingLevel::High));
+        let (_, _, dir) = h.finish().await;
+        let state = RuntimeState::load(Some(dir.path().into()));
+        assert_eq!(state.thinking(), Some(ThinkingLevel::High));
+        assert_eq!(state.last_model(), None);
     }
 
     #[tokio::test]

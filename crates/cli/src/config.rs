@@ -66,14 +66,6 @@ impl Kind {
         }
     }
 
-    /// Model used when nothing names one.
-    pub fn default_model(self) -> &'static str {
-        match self {
-            Self::Anthropic => "claude-sonnet-5-5",
-            Self::OpenAi => "gpt-6.2-sol",
-        }
-    }
-
     /// Whether this kind has native page fetch.
     pub fn supports_web_fetch(self) -> bool {
         self == Self::Anthropic

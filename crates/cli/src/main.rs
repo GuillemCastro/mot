@@ -11,6 +11,7 @@ mod mcp;
 mod models;
 mod provider_setup;
 mod providers;
+mod runtime_state;
 mod tools;
 mod update;
 mod web;
@@ -23,7 +24,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Parser, Subcommand};
-use mot_core::{CancellationToken, ModelRef, SessionStore, ThinkingLevel};
+use mot_core::{CancellationToken, ModelRef, ProviderResolver, SessionStore, ThinkingLevel};
 use mot_providers::{AuthFlow, CredentialStore};
 
 use auth_service::AuthService;
@@ -47,7 +48,7 @@ struct Cli {
     #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
     prompt: Option<String>,
 
-    /// Model to use, as <provider>/<model> [default: anthropic/claude-sonnet-5-5]
+    /// Model to use, as <provider>/<model>. Otherwise use config or the last-used model
     #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
     model: Option<String>,
 
@@ -55,7 +56,7 @@ struct Cli {
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     max_turns: Option<u32>,
 
-    /// Reasoning effort: off, low, medium, high, xhigh or max [default: off]
+    /// Reasoning effort: off, low, medium, high, xhigh or max. Otherwise use config or the saved level
     #[arg(long, value_name = "LEVEL")]
     thinking: Option<ThinkingLevel>,
 
@@ -236,8 +237,23 @@ fn headless_mode(
 ) -> Result<ExitCode> {
     let mut config = Config::load()?;
     let providers = load_providers(&mut config)?;
-    let (model, max_turns, thinking) = resolve(model, max_turns, thinking, config, &providers)?;
-    let model = model.context(NO_PROVIDERS)?;
+    let mut runtime_state = runtime_state::RuntimeState::load(config::data_dir());
+    let (model, max_turns, thinking) = resolve(
+        model,
+        max_turns,
+        thinking,
+        config,
+        &providers,
+        runtime_state.last_model(),
+        runtime_state.thinking(),
+    )?;
+    let model = model.with_context(|| {
+        if providers.names().is_empty() {
+            NO_PROVIDERS
+        } else {
+            "no model selected. Pass `--model <provider>/<model>` or choose one with `/model` in the TUI"
+        }
+    })?;
     let (_active, active_rx) = tokio::sync::watch::channel(model.clone());
     let web = Arc::new(WebSearch::new(providers.clone(), active_rx));
     let cwd = std::env::current_dir().context("cannot determine working directory")?;
@@ -269,11 +285,11 @@ fn headless_mode(
         }
         let cancel = CancellationToken::new();
         spawn_ctrl_c_handler(cancel.clone());
-        headless::run(
+        let status = headless::run(
             providers,
             Options {
                 prompt,
-                model,
+                model: model.clone(),
                 max_turns,
                 thinking,
                 system: Some(system_prompt(&cwd)),
@@ -284,7 +300,13 @@ fn headless_mode(
             std::io::stdout(),
             std::io::stderr(),
         )
-        .await
+        .await;
+        if status == Status::Ok
+            && let Err(e) = runtime_state.remember(Some(&model), Some(thinking)).await
+        {
+            eprintln!("cannot save runtime state: {e}");
+        }
+        status
     });
     Ok(exit_code(status))
 }
@@ -304,9 +326,18 @@ fn interactive_mode(
     }
     let mut config = Config::load()?;
     let providers = load_providers(&mut config)?;
-    let (model, max_turns, thinking) = resolve(model, max_turns, thinking, config, &providers)?;
-    // With no provider there is no model: the web tools see a name that matches
-    // nothing, and the TUI refuses prompts until one is added.
+    let runtime_state = runtime_state::RuntimeState::load(config::data_dir());
+    let (model, max_turns, thinking) = resolve(
+        model,
+        max_turns,
+        thinking,
+        config,
+        &providers,
+        runtime_state.last_model(),
+        runtime_state.thinking(),
+    )?;
+    // Until a model is chosen, the TUI refuses prompts and the web tools
+    // have no active provider to prioritize.
     let (active, active_rx) = tokio::sync::watch::channel(
         model
             .clone()
@@ -347,6 +378,7 @@ fn interactive_mode(
             auth: Some(auth),
             mcp: Some(mcp),
         },
+        runtime_state,
     ));
     // Don't let a stray background task keep the process alive.
     runtime.shutdown_timeout(Duration::from_millis(500));
@@ -408,14 +440,16 @@ fn load_providers(config: &mut Config) -> Result<Arc<ProviderRegistry>> {
     )?))
 }
 
-/// Precedence: command line, then config file, then built-in defaults. The model
-/// is `None` only when no provider is configured and none was asked for.
+/// Explicit choices win over the remembered model. Ignore stale preferences
+/// for providers that are no longer configured without contacting any provider.
 fn resolve(
     cli_model: Option<String>,
     cli_max_turns: Option<u32>,
     cli_thinking: Option<ThinkingLevel>,
     config: Config,
     providers: &ProviderRegistry,
+    last_model: Option<&ModelRef>,
+    last_thinking: Option<ThinkingLevel>,
 ) -> Result<(Option<ModelRef>, u32, ThinkingLevel)> {
     if config.max_turns == Some(0) {
         bail!("config: max_turns must be at least 1");
@@ -423,15 +457,19 @@ fn resolve(
     let model = match (cli_model, config.model) {
         (Some(model), _) => Some(providers.check_model(&model, "--model")?),
         (None, Some(model)) => Some(providers.check_model(&model, "config.toml model")?),
-        // `None` while nothing is configured: the TUI starts and asks for `/login`.
-        (None, None) => providers.default_model(),
+        (None, None) => last_model
+            .filter(|m| providers.kind(&m.provider).is_some())
+            .cloned(),
     };
     Ok((
         model,
         cli_max_turns
             .or(config.max_turns)
             .unwrap_or(DEFAULT_MAX_TURNS),
-        cli_thinking.or(config.thinking).unwrap_or_default(),
+        cli_thinking
+            .or(config.thinking)
+            .or(last_thinking)
+            .unwrap_or_default(),
     ))
 }
 
@@ -513,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn precedence_is_cli_then_config_then_default() {
+    fn precedence_is_cli_then_config_then_last_used_model() {
         let cfg = || Config {
             model: Some("work/from-config".into()),
             max_turns: Some(9),
@@ -521,13 +559,16 @@ mod tests {
             ..Config::default()
         };
         let p = providers();
+        let remembered = ModelRef::new("work", "from-history");
         assert_eq!(
             resolve(
                 Some("work/from-cli".into()),
                 Some(2),
                 Some(ThinkingLevel::High),
                 cfg(),
-                &p
+                &p,
+                Some(&remembered),
+                Some(ThinkingLevel::Medium),
             )
             .unwrap(),
             (
@@ -537,7 +578,16 @@ mod tests {
             )
         );
         assert_eq!(
-            resolve(None, None, None, cfg(), &p).unwrap(),
+            resolve(
+                None,
+                None,
+                None,
+                cfg(),
+                &p,
+                Some(&remembered),
+                Some(ThinkingLevel::Medium)
+            )
+            .unwrap(),
             (
                 Some(ModelRef::new("work", "from-config")),
                 9,
@@ -545,12 +595,17 @@ mod tests {
             )
         );
         assert_eq!(
-            resolve(None, None, None, Config::default(), &p).unwrap(),
-            (
-                Some(ModelRef::new("work", "claude-sonnet-5-5")),
-                50,
-                ThinkingLevel::Off
+            resolve(
+                None,
+                None,
+                None,
+                Config::default(),
+                &p,
+                Some(&remembered),
+                Some(ThinkingLevel::Medium)
             )
+            .unwrap(),
+            (Some(remembered.clone()), 50, ThinkingLevel::Medium)
         );
     }
 
@@ -563,6 +618,8 @@ mod tests {
             None,
             Config::default(),
             &p,
+            None,
+            None,
         )
         .unwrap_err()
         .to_string();
@@ -576,7 +633,7 @@ mod tests {
             model: Some("claude-sonnet-5-5".into()),
             ..Config::default()
         };
-        let err = resolve(None, None, None, config, &p)
+        let err = resolve(None, None, None, config, &p, None, None)
             .unwrap_err()
             .to_string();
         assert!(
@@ -593,6 +650,8 @@ mod tests {
             None,
             Config::default(),
             &providers(),
+            None,
+            None,
         )
         .unwrap_err()
         .to_string();
@@ -610,8 +669,32 @@ mod tests {
             CredentialStore::with_backend(Arc::new(mot_providers::MemoryBackend::default())),
         )
         .unwrap();
-        let (model, ..) = resolve(None, None, None, Config::default(), &empty).unwrap();
+        let (model, _, thinking) =
+            resolve(None, None, None, Config::default(), &empty, None, None).unwrap();
+        assert_eq!(thinking, ThinkingLevel::Off);
         assert_eq!(model, None);
+    }
+
+    #[test]
+    fn a_fresh_custom_endpoint_does_not_pick_a_chat_model() {
+        let config: Config = toml::from_str(
+            "[providers.local]\nkind = 'openai'\nbase_url = 'http://127.0.0.1:11434/v1'\n",
+        )
+        .unwrap();
+        let providers = ProviderRegistry::new(
+            config.providers.clone(),
+            CredentialStore::with_backend(Arc::new(mot_providers::MemoryBackend::default())),
+        )
+        .unwrap();
+        let removed = ModelRef::new("old-provider", "old-model");
+        for last in [None, Some(&removed)] {
+            let config = Config {
+                providers: config.providers.clone(),
+                ..Config::default()
+            };
+            let (model, ..) = resolve(None, None, None, config, &providers, last, None).unwrap();
+            assert_eq!(model, None);
+        }
     }
 
     #[test]
@@ -627,6 +710,6 @@ mod tests {
             max_turns: Some(0),
             ..Config::default()
         };
-        assert!(resolve(None, None, None, cfg, &providers()).is_err());
+        assert!(resolve(None, None, None, cfg, &providers(), None, None).is_err());
     }
 }

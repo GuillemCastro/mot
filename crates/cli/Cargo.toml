@@ -30,6 +30,4 @@ async-trait.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
 minisign-verify.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
