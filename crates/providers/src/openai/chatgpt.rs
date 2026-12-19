@@ -80,11 +80,10 @@ pub(crate) fn parse_models(body: &str) -> Result<Vec<CodexModel>, String> {
                 .display_name
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| m.slug.clone()),
-            context_window: m
-                .context_window
-                .or(m.max_context_window)
-                .filter(|n| *n > 0)
-                .and_then(|n| u32::try_from(n).ok()),
+            context_window: [m.max_context_window, m.context_window]
+                .into_iter()
+                .flatten()
+                .find_map(|n| u32::try_from(n).ok().filter(|n| *n > 0)),
             id: m.slug,
         })
         .collect())
@@ -241,6 +240,32 @@ mod tests {
         assert_eq!(models[0].context_window, Some(400_000));
         assert_eq!(models[1].name, "GPT B");
         assert!(parse_models("<html>").is_err());
+    }
+
+    #[test]
+    fn context_prefers_the_live_maximum_and_falls_back_to_the_default() {
+        let models = parse_models(
+            r#"{"models":[
+            {"slug":"both","context_window":272000,"max_context_window":1050000},
+            {"slug":"default","context_window":500000},
+            {"slug":"zero","context_window":272000,"max_context_window":0},
+            {"slug":"negative","context_window":272000,"max_context_window":-1},
+            {"slug":"overflow","context_window":272000,"max_context_window":4294967296},
+            {"slug":"unknown","context_window":0}]}"#,
+        )
+        .unwrap();
+        let windows: Vec<_> = models.iter().map(|m| m.context_window).collect();
+        assert_eq!(
+            windows,
+            [
+                Some(1_050_000),
+                Some(500_000),
+                Some(272_000),
+                Some(272_000),
+                Some(272_000),
+                None
+            ]
+        );
     }
 
     #[test]
