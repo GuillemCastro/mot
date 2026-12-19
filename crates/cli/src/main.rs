@@ -7,11 +7,11 @@ mod browser;
 mod config;
 mod headless;
 mod interactive;
-mod last_model;
 mod mcp;
 mod models;
 mod provider_setup;
 mod providers;
+mod runtime_state;
 mod tools;
 mod update;
 mod web;
@@ -237,14 +237,14 @@ fn headless_mode(
 ) -> Result<ExitCode> {
     let mut config = Config::load()?;
     let providers = load_providers(&mut config)?;
-    let mut last_model = last_model::LastModel::load(config::data_dir());
+    let mut runtime_state = runtime_state::RuntimeState::load(config::data_dir());
     let (model, max_turns, thinking) = resolve(
         model,
         max_turns,
         thinking,
         config,
         &providers,
-        last_model.get(),
+        runtime_state.last_model(),
     )?;
     let model = model.with_context(|| {
         if providers.names().is_empty() {
@@ -301,7 +301,7 @@ fn headless_mode(
         )
         .await;
         if status == Status::Ok
-            && let Err(e) = last_model.remember(&model).await
+            && let Err(e) = runtime_state.remember_model(&model).await
         {
             eprintln!("cannot remember the last model: {e}");
         }
@@ -325,14 +325,14 @@ fn interactive_mode(
     }
     let mut config = Config::load()?;
     let providers = load_providers(&mut config)?;
-    let last_model = last_model::LastModel::load(config::data_dir());
+    let runtime_state = runtime_state::RuntimeState::load(config::data_dir());
     let (model, max_turns, thinking) = resolve(
         model,
         max_turns,
         thinking,
         config,
         &providers,
-        last_model.get(),
+        runtime_state.last_model(),
     )?;
     // Until a model is chosen, the TUI refuses prompts and the web tools
     // have no active provider to prioritize.
@@ -376,7 +376,7 @@ fn interactive_mode(
             auth: Some(auth),
             mcp: Some(mcp),
         },
-        last_model,
+        runtime_state,
     ));
     // Don't let a stray background task keep the process alive.
     runtime.shutdown_timeout(Duration::from_millis(500));

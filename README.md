@@ -138,7 +138,7 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 | Flag / command | Description |
 |---|---|
 | `-p, --prompt <TEXT>` | Run non-interactively and stream the reply to stdout. Must be non-empty. |
-| `-m, --model <MODEL>` | Model to use, as `<provider>/<model>`. See model precedence below. |
+| `-m, --model <MODEL>` | Model to use, as `<provider>/<model>`. |
 | `--max-turns <N>` | Maximum model requests per run (`N >= 1`). Default: `50`. |
 | `--thinking <LEVEL>` | Reasoning effort: `off`, `low`, `medium`, `high`, `xhigh`, or `max` (providers clamp to what the model supports). Default: `off`. |
 | `--resume <SESSION_ID>` | Reopen a session in the interactive UI. Conflicts with `--prompt`. |
@@ -148,10 +148,6 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 | `mot logout [provider]` | Remove one provider's credentials from the keyring. |
 | `mot logout --all` | Remove every provider's credentials. Conflicts with `provider`. |
 | `mot auth status` | Show each provider's credential source. Never prints secrets. |
-
-Model precedence: `--model`, then `model` in `config.toml`, then the last-used model on a configured provider. There is no built-in chat model. If none is selected, use `/model` in the TUI or `--model <provider>/<model>` for a non-interactive run.
-
-Max turns and thinking level use the command line, then the config file, then the built-in defaults.
 
 Exit codes: `0` success, `1` failure, `130` cancelled.
 
@@ -215,7 +211,6 @@ auth = "none"                              # the server takes no key
 |---|---|
 | `~/.config/mot/config.toml` | Optional config |
 | `~/.local/share/mot/sessions/<id>.jsonl` | One session per file |
-| `~/.local/share/mot/last-model` | Most recently used chat model |
 
 </details>
 

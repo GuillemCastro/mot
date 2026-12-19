@@ -16,7 +16,7 @@ use mot_tools_mcp::{McpManager, ServerInfo, ServerStatus};
 use mot_tui::{McpAction, McpEntry, McpStatus, SkillSummary, TuiConfig, UiCommand};
 
 use crate::auth_service::AuthService;
-use crate::last_model::LastModel;
+use crate::runtime_state::RuntimeState;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{RwLock, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
@@ -73,7 +73,7 @@ pub async fn run(
     providers: Arc<dyn ProviderResolver>,
     active: watch::Sender<ModelRef>,
     opts: Options,
-    last_model: LastModel,
+    runtime_state: RuntimeState,
 ) -> Result<Outcome> {
     // A new session is seeded with the project instructions but writes them
     // to disk only with its first message, so an unused session leaves no file.
@@ -156,7 +156,7 @@ pub async fn run(
         events: event_tx,
         cancel: CancellationToken::new(),
         persisted: 0,
-        last_model,
+        runtime_state,
     };
     let backend = tokio::spawn(backend.serve(command_rx));
 
@@ -196,7 +196,7 @@ struct Backend {
     cancel: CancellationToken,
     /// `history` length already written when the current run started.
     persisted: usize,
-    last_model: LastModel,
+    runtime_state: RuntimeState,
 }
 
 type Run = JoinHandle<Vec<Message>>;
@@ -456,7 +456,7 @@ impl Backend {
     }
 
     async fn remember_model(&mut self, model: &ModelRef) {
-        if let Err(e) = self.last_model.remember(model).await {
+        if let Err(e) = self.runtime_state.remember_model(model).await {
             self.error(format!("cannot remember the last model: {e}"));
         }
     }
@@ -724,7 +724,7 @@ mod tests {
             events: event_tx,
             cancel: CancellationToken::new(),
             persisted: 0,
-            last_model: LastModel::load(Some(dir.path().into())),
+            runtime_state: RuntimeState::load(Some(dir.path().into())),
         };
         let harness = Harness {
             commands,
@@ -1134,7 +1134,7 @@ mod tests {
         assert_eq!(b.seen.lock().unwrap()[0].0, "vendor/m2");
         let (_, _, dir) = h.finish().await;
         assert_eq!(
-            LastModel::load(Some(dir.path().into())).get(),
+            RuntimeState::load(Some(dir.path().into())).last_model(),
             Some(&ModelRef::new("other", "vendor/m2"))
         );
     }
