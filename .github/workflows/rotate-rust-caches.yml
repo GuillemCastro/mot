@@ -1,0 +1,40 @@
+name: Rotate Rust caches
+
+on:
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  rotate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Keep the newest main cache for each target
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          repo="${GITHUB_REPOSITORY}"
+          caches=$(gh api --paginate "repos/${repo}/actions/caches" \
+            --jq '.actions_caches[] | [.id, .key, .ref, .last_accessed_at] | @tsv')
+
+          declare -A kept
+          while IFS=$'\t' read -r id key ref last_accessed; do
+            [[ "$key" =~ ^v[0-9]+-rust-(.+)-build- ]] || continue
+            target="${BASH_REMATCH[1]}"
+
+            # Keep the most recently used default-branch cache for each target.
+            # Tag caches and older lockfile variants are safe to remove.
+            if [[ "$ref" == "refs/heads/main" && -z "${kept[$target]:-}" ]]; then
+              kept[$target]=1
+              echo "Keeping $key (last used $last_accessed)"
+            else
+              echo "Deleting $key"
+              gh api --method DELETE "repos/${repo}/actions/caches/${id}"
+            fi
+          done < <(printf '%s\n' "$caches" | sort -t $'\t' -k3,3 -k4,4r)
