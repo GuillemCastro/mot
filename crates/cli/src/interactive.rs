@@ -269,7 +269,10 @@ impl Backend {
             }
             UiCommand::Cancel => self.cancel.cancel(),
             UiCommand::SetModel(model) => self.switch_model(model).await,
-            UiCommand::SetThinking(level) => self.agent.update_settings(|s| s.thinking = level),
+            UiCommand::SetThinking(level) => {
+                self.agent.update_settings(|s| s.thinking = level);
+                self.remember(None, Some(level)).await;
+            }
             UiCommand::Clear { reply } => {
                 if let Some(handle) = run.take() {
                     self.cancel.cancel();
@@ -433,8 +436,9 @@ impl Backend {
         let cancel = self.cancel.clone();
         let mut history = std::mem::take(&mut self.history);
         self.persisted = history.len();
-        let model = self.active.borrow().clone();
-        self.remember_model(&model).await;
+        let settings = self.agent.settings();
+        self.remember(Some(&settings.model), Some(settings.thinking))
+            .await;
         tokio::spawn(async move {
             // Failures are reported through the event stream.
             let _ = agent.run(&mut history, &cancel).await;
@@ -449,15 +453,15 @@ impl Backend {
             Ok(()) => {
                 self.agent.update_settings(|s| s.model = model.clone());
                 self.active.send_replace(model.clone());
-                self.remember_model(&model).await;
+                self.remember(Some(&model), None).await;
             }
             Err(e) => self.error(format!("cannot switch to {model}: {e}")),
         }
     }
 
-    async fn remember_model(&mut self, model: &ModelRef) {
-        if let Err(e) = self.runtime_state.remember_model(model).await {
-            self.error(format!("cannot remember the last model: {e}"));
+    async fn remember(&mut self, model: Option<&ModelRef>, thinking: Option<ThinkingLevel>) {
+        if let Err(e) = self.runtime_state.remember(model, thinking).await {
+            self.error(format!("cannot save runtime state: {e}"));
         }
     }
 
@@ -1137,6 +1141,16 @@ mod tests {
             RuntimeState::load(Some(dir.path().into())).last_model(),
             Some(&ModelRef::new("other", "vendor/m2"))
         );
+    }
+
+    #[tokio::test]
+    async fn changing_thinking_persists_without_sending_a_prompt() {
+        let h = harness(Fake::new(&[]), None);
+        h.send(UiCommand::SetThinking(ThinkingLevel::High));
+        let (_, _, dir) = h.finish().await;
+        let state = RuntimeState::load(Some(dir.path().into()));
+        assert_eq!(state.thinking(), Some(ThinkingLevel::High));
+        assert_eq!(state.last_model(), None);
     }
 
     #[tokio::test]

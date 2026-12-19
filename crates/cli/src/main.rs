@@ -56,7 +56,7 @@ struct Cli {
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     max_turns: Option<u32>,
 
-    /// Reasoning effort: off, low, medium, high, xhigh or max [default: off]
+    /// Reasoning effort: off, low, medium, high, xhigh or max. Otherwise use config or the saved level
     #[arg(long, value_name = "LEVEL")]
     thinking: Option<ThinkingLevel>,
 
@@ -245,6 +245,7 @@ fn headless_mode(
         config,
         &providers,
         runtime_state.last_model(),
+        runtime_state.thinking(),
     )?;
     let model = model.with_context(|| {
         if providers.names().is_empty() {
@@ -301,9 +302,9 @@ fn headless_mode(
         )
         .await;
         if status == Status::Ok
-            && let Err(e) = runtime_state.remember_model(&model).await
+            && let Err(e) = runtime_state.remember(Some(&model), Some(thinking)).await
         {
-            eprintln!("cannot remember the last model: {e}");
+            eprintln!("cannot save runtime state: {e}");
         }
         status
     });
@@ -333,6 +334,7 @@ fn interactive_mode(
         config,
         &providers,
         runtime_state.last_model(),
+        runtime_state.thinking(),
     )?;
     // Until a model is chosen, the TUI refuses prompts and the web tools
     // have no active provider to prioritize.
@@ -447,6 +449,7 @@ fn resolve(
     config: Config,
     providers: &ProviderRegistry,
     last_model: Option<&ModelRef>,
+    last_thinking: Option<ThinkingLevel>,
 ) -> Result<(Option<ModelRef>, u32, ThinkingLevel)> {
     if config.max_turns == Some(0) {
         bail!("config: max_turns must be at least 1");
@@ -463,7 +466,10 @@ fn resolve(
         cli_max_turns
             .or(config.max_turns)
             .unwrap_or(DEFAULT_MAX_TURNS),
-        cli_thinking.or(config.thinking).unwrap_or_default(),
+        cli_thinking
+            .or(config.thinking)
+            .or(last_thinking)
+            .unwrap_or_default(),
     ))
 }
 
@@ -562,6 +568,7 @@ mod tests {
                 cfg(),
                 &p,
                 Some(&remembered),
+                Some(ThinkingLevel::Medium),
             )
             .unwrap(),
             (
@@ -571,7 +578,16 @@ mod tests {
             )
         );
         assert_eq!(
-            resolve(None, None, None, cfg(), &p, Some(&remembered)).unwrap(),
+            resolve(
+                None,
+                None,
+                None,
+                cfg(),
+                &p,
+                Some(&remembered),
+                Some(ThinkingLevel::Medium)
+            )
+            .unwrap(),
             (
                 Some(ModelRef::new("work", "from-config")),
                 9,
@@ -579,8 +595,17 @@ mod tests {
             )
         );
         assert_eq!(
-            resolve(None, None, None, Config::default(), &p, Some(&remembered)).unwrap(),
-            (Some(remembered.clone()), 50, ThinkingLevel::Off)
+            resolve(
+                None,
+                None,
+                None,
+                Config::default(),
+                &p,
+                Some(&remembered),
+                Some(ThinkingLevel::Medium)
+            )
+            .unwrap(),
+            (Some(remembered.clone()), 50, ThinkingLevel::Medium)
         );
     }
 
@@ -593,6 +618,7 @@ mod tests {
             None,
             Config::default(),
             &p,
+            None,
             None,
         )
         .unwrap_err()
@@ -607,7 +633,7 @@ mod tests {
             model: Some("claude-sonnet-5-5".into()),
             ..Config::default()
         };
-        let err = resolve(None, None, None, config, &p, None)
+        let err = resolve(None, None, None, config, &p, None, None)
             .unwrap_err()
             .to_string();
         assert!(
@@ -624,6 +650,7 @@ mod tests {
             None,
             Config::default(),
             &providers(),
+            None,
             None,
         )
         .unwrap_err()
@@ -642,7 +669,9 @@ mod tests {
             CredentialStore::with_backend(Arc::new(mot_providers::MemoryBackend::default())),
         )
         .unwrap();
-        let (model, ..) = resolve(None, None, None, Config::default(), &empty, None).unwrap();
+        let (model, _, thinking) =
+            resolve(None, None, None, Config::default(), &empty, None, None).unwrap();
+        assert_eq!(thinking, ThinkingLevel::Off);
         assert_eq!(model, None);
     }
 
@@ -663,7 +692,7 @@ mod tests {
                 providers: config.providers.clone(),
                 ..Config::default()
             };
-            let (model, ..) = resolve(None, None, None, config, &providers, last).unwrap();
+            let (model, ..) = resolve(None, None, None, config, &providers, last, None).unwrap();
             assert_eq!(model, None);
         }
     }
@@ -681,6 +710,6 @@ mod tests {
             max_turns: Some(0),
             ..Config::default()
         };
-        assert!(resolve(None, None, None, cfg, &providers(), None).is_err());
+        assert!(resolve(None, None, None, cfg, &providers(), None, None).is_err());
     }
 }

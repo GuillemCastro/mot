@@ -140,7 +140,7 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 | `-p, --prompt <TEXT>` | Run non-interactively and stream the reply to stdout. Must be non-empty. |
 | `-m, --model <MODEL>` | Model to use, as `<provider>/<model>`. |
 | `--max-turns <N>` | Maximum model requests per run (`N >= 1`). Default: `50`. |
-| `--thinking <LEVEL>` | Reasoning effort: `off`, `low`, `medium`, `high`, `xhigh`, or `max` (providers clamp to what the model supports). Default: `off`. |
+| `--thinking <LEVEL>` | Reasoning effort: `off`, `low`, `medium`, `high`, `xhigh`, or `max` (providers clamp to what the model supports). |
 | `--resume <SESSION_ID>` | Reopen a session in the interactive UI. Conflicts with `--prompt`. |
 | `-V, --version` / `-h, --help` | Version / help. |
 | `mot models` | Print provider, id, name, context window and max output for each model. |
