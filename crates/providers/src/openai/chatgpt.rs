@@ -21,9 +21,9 @@ pub const BACKEND_URL: &str = "https://chatgpt.com/backend-api/codex";
 /// Sent as `originator`, as the backend expects from Codex clients.
 pub(crate) const ORIGINATOR: &str = "codex_cli_rs";
 
-/// The Codex client version the models endpoint is asked as. It hides models
-/// that need a newer client, so this tracks a recent Codex release.
-pub(crate) const CLIENT_VERSION: &str = "0.80.0";
+/// The catalog requires a client version and hides models that need a newer
+/// client. Keep this pinned to a recent stable Codex release.
+pub(crate) const CLIENT_VERSION: &str = "0.179.0";
 
 /// The models a ChatGPT account may use, offered when the live list cannot
 /// be fetched. Ids only: names and limits come from the built-in catalog,
