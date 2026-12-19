@@ -1192,6 +1192,7 @@ mod chatgpt_tests {
         assert_eq!(seen.header("session_id"), Some("sess-9"));
         let body: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
         assert_eq!(body["instructions"], "Be brief.");
+        assert_eq!(body["prompt_cache_key"], "sess-9");
         assert!(body.get("max_output_tokens").is_none());
     }
 
