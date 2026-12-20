@@ -83,18 +83,21 @@ impl ToolContext {
     }
 }
 
+/// A tool-owned readiness condition. Its output is an opaque permit kept
+/// alive for the duration of execution.
+pub type ToolReadiness = std::pin::Pin<Box<dyn std::future::Future<Output = Box<dyn Send>> + Send>>;
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
 
-    /// An optional scheduling key for a mutation. Calls with the same key run
-    /// in model order. Return the resolved target so path aliases share a key.
-    /// A resolution error fails the call without executing it.
-    async fn mutation_key(
+    /// Optionally reserve resources before execution. The loop prepares calls
+    /// in model order, then awaits readiness without occupying execution slots.
+    /// A returned permit is held until the call completes or is cancelled.
+    async fn prepare(
         &self,
         _input: &Value,
-        _cwd: &std::path::Path,
-    ) -> Result<Option<PathBuf>, ToolError> {
+        _ctx: &ToolContext,
+    ) -> Result<Option<ToolReadiness>, ToolError> {
         Ok(None)
     }
 

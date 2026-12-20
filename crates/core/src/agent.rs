@@ -1,6 +1,6 @@
 //! The headless agent loop: stream a response, run requested tools, repeat.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 
@@ -323,8 +323,7 @@ impl AgentLoop {
         Ok(builder.finish())
     }
 
-    /// Queue mutations by target in model order. Only runnable calls count
-    /// toward the concurrency limit. Finish events are live.
+    /// Prepare tools in model order, then run ready calls concurrently.
     async fn run_tools(
         &self,
         calls: Vec<Call>,
@@ -332,59 +331,63 @@ impl AgentLoop {
     ) -> (Vec<ContentBlock>, bool) {
         const MAX_IN_FLIGHT: usize = 8;
 
-        let mut results = Vec::with_capacity(calls.len());
-        let mut ready = VecDeque::new();
-        let mut queues: HashMap<_, VecDeque<_>> = HashMap::new();
+        let pending = FuturesUnordered::new();
         for (index, call) in calls.into_iter().enumerate() {
-            let (tool, key) = tokio::select! {
+            let ctx = ToolContext {
+                call_id: call.id.clone(),
+                cwd: self.config.cwd.clone(),
+                cancel: cancel.clone(),
+                events: self.events.clone(),
+                registry: self.registry.clone(),
+            };
+            let (tool, readiness) = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => (Ok(None), None),
                 prepared = async {
                     let Ok(input) = &call.input else { return (Ok(None), None) };
                     let tool = self.registry.read().await.get(&call.name);
                     match &tool {
-                        Some(t) => match t.mutation_key(input, &self.config.cwd).await {
-                            Ok(key) => (Ok(tool), key),
+                        Some(t) => match t.prepare(input, &ctx).await {
+                            Ok(readiness) => (Ok(tool), readiness),
                             Err(err) => (Err(err), None),
                         },
                         None => (Ok(None), None),
                     }
                 } => prepared,
             };
-            let job = (index, call, tool);
-            if let Some(key) = key {
-                match queues.entry(key.clone()) {
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        entry.get_mut().push_back(job);
-                    }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(VecDeque::new());
-                        ready.push_back((job, Some(key)));
-                    }
+            pending.push(async move {
+                let permit = match readiness {
+                    Some(ready) => tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => None,
+                        permit = ready => Some(permit),
+                    },
+                    None => None,
+                };
+                ReadyCall {
+                    index,
+                    call,
+                    tool,
+                    ctx,
+                    permit,
                 }
-            } else {
-                ready.push_back((job, None));
-            }
+            });
         }
 
-        let mut pending = FuturesUnordered::new();
-        loop {
-            while pending.len() < MAX_IN_FLIGHT {
-                let Some(((index, call, tool), key)) = ready.pop_front() else {
-                    break;
-                };
-                pending.push(async move { (self.run_call(index, call, tool, cancel).await, key) });
-            }
-            let Some((result, key)) = pending.next().await else {
-                break;
-            };
-            results.push(result);
-            if let Some(key) = key
-                && let Some(job) = queues.get_mut(&key).and_then(VecDeque::pop_front)
-            {
-                ready.push_back((job, Some(key)));
-            }
-        }
+        let mut results: Vec<_> = pending
+            .map(|job: ReadyCall| async move {
+                let ReadyCall {
+                    index,
+                    call,
+                    tool,
+                    ctx,
+                    permit: _permit,
+                } = job;
+                self.run_call(index, call, tool, &ctx).await
+            })
+            .buffer_unordered(MAX_IN_FLIGHT)
+            .collect()
+            .await;
         results.sort_unstable_by_key(|(index, _)| *index);
         (
             results.into_iter().map(|(_, block)| block).collect(),
@@ -397,9 +400,9 @@ impl AgentLoop {
         index: usize,
         call: Call,
         tool: Result<Option<Arc<dyn Tool>>, ToolError>,
-        cancel: &CancellationToken,
+        ctx: &ToolContext,
     ) -> (usize, ContentBlock) {
-        let (output, images, is_error) = if cancel.is_cancelled() {
+        let (output, images, is_error) = if ctx.cancel.is_cancelled() {
             ("cancelled".into(), Vec::new(), true)
         } else {
             self.emit(AgentEvent::ToolCallStarted {
@@ -408,7 +411,7 @@ impl AgentLoop {
                 input: call.input.as_ref().cloned().unwrap_or(Value::Null),
             });
             let (output, images, is_error) = match tool {
-                Ok(tool) => self.execute_call(&call, tool, cancel).await,
+                Ok(tool) => self.execute_call(&call, tool, ctx).await,
                 Err(err) => (err.to_string(), Vec::new(), true),
             };
             self.emit(AgentEvent::ToolCallFinished {
@@ -434,7 +437,7 @@ impl AgentLoop {
         &self,
         call: &Call,
         tool: Option<Arc<dyn Tool>>,
-        cancel: &CancellationToken,
+        ctx: &ToolContext,
     ) -> (String, Vec<ImageData>, bool) {
         let input = match &call.input {
             Ok(v) => v.clone(),
@@ -443,22 +446,23 @@ impl AgentLoop {
         let Some(tool) = tool else {
             return (format!("unknown tool: {}", call.name), Vec::new(), true);
         };
-        let ctx = ToolContext {
-            call_id: call.id.clone(),
-            cwd: self.config.cwd.clone(),
-            cancel: cancel.clone(),
-            events: self.events.clone(),
-            registry: self.registry.clone(),
-        };
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => ("cancelled".to_string(), Vec::new(), true),
-            r = tool.execute_rich(input, &ctx) => match r {
+            _ = ctx.cancel.cancelled() => ("cancelled".to_string(), Vec::new(), true),
+            r = tool.execute_rich(input, ctx) => match r {
                 Ok(out) => (out.text, out.images, false),
                 Err(e) => (e.to_string(), Vec::new(), true),
             },
         }
     }
+}
+
+struct ReadyCall {
+    index: usize,
+    call: Call,
+    tool: Result<Option<Arc<dyn Tool>>, ToolError>,
+    ctx: ToolContext,
+    permit: Option<Box<dyn Send>>,
 }
 
 struct Call {
@@ -1218,9 +1222,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_calls_finish_live_but_history_keeps_call_order() {
+    async fn waiting_tools_do_not_block_ready_calls_or_reorder_history() {
         #[derive(Default)]
-        struct Gated(tokio::sync::Notify);
+        struct Gated(Arc<tokio::sync::Notify>);
 
         #[async_trait]
         impl Tool for Gated {
@@ -1232,28 +1236,30 @@ mod tests {
                 }
             }
 
-            async fn mutation_key(
+            async fn prepare(
                 &self,
-                input: &Value,
-                _: &std::path::Path,
-            ) -> Result<Option<PathBuf>, ToolError> {
-                Ok(input["target"].as_str().map(PathBuf::from))
+                _: &Value,
+                _: &ToolContext,
+            ) -> Result<Option<crate::ToolReadiness>, ToolError> {
+                let ready = self.0.clone();
+                Ok(Some(Box::pin(async move {
+                    ready.notified().await;
+                    Box::new(()) as Box<dyn Send>
+                })))
             }
 
             async fn execute(&self, _: Value, ctx: &ToolContext) -> Result<String, ToolError> {
-                if ctx.call_id == "slow" {
-                    self.0.notified().await;
-                }
                 Ok(ctx.call_id.clone())
             }
         }
 
-        let same_target = &[r#"{"target":"a"}"#];
-        let mut turn = tool_use(0, "slow", "gated", same_target);
-        turn.extend(tool_use(1, "second", "gated", same_target));
-        turn.extend(tool_use(2, "third", "gated", same_target));
-        turn.extend(tool_use(3, "different", "gated", &[r#"{"target":"b"}"#]));
-        turn.extend(tool_use(4, "unkeyed", "fail", &[]));
+        let ids: Vec<_> = (0..8).map(|i| format!("waiting-{i}")).collect();
+        let mut turn: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .flat_map(|(i, id)| tool_use(i as u32, id, "gated", &[]))
+            .collect();
+        turn.extend(tool_use(8, "ready", "fail", &[]));
         let provider = Scripted::new(vec![turn, vec![text("done")]]);
         let mut h = harness(provider.clone(), 10);
         let tool = Arc::new(Gated::default());
@@ -1261,67 +1267,33 @@ mod tests {
         let mut history = vec![Message::user("go")];
         let cancel = CancellationToken::new();
         let observe = async {
-            let mut independent_finishes = 0;
             while let Some(event) = h.rx.recv().await {
                 match event {
-                    AgentEvent::ToolCallStarted { id, .. } => {
-                        assert!(
-                            !matches!(id.as_str(), "second" | "third"),
-                            "started {id} before the first mutation finished"
-                        );
-                    }
+                    AgentEvent::ToolCallStarted { id, .. } => assert_eq!(id, "ready"),
                     AgentEvent::ToolCallFinished { id, .. } => {
-                        assert!(matches!(id.as_str(), "different" | "unkeyed"));
-                        independent_finishes += 1;
-                        if independent_finishes == 2 {
-                            assert_eq!(provider.seen.lock().unwrap().len(), 1);
-                            tool.0.notify_one();
-                            return;
-                        }
+                        assert_eq!(id, "ready");
+                        assert_eq!(provider.seen.lock().unwrap().len(), 1);
+                        tool.0.notify_waiters();
+                        return;
                     }
                     _ => {}
                 }
             }
-            panic!("missing independent calls");
+            panic!("missing ready call");
         };
         let (summary, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(h.agent.run(&mut history, &cancel), observe)
         })
         .await
-        .expect("independent calls should finish while the first mutation is blocked");
+        .expect("a ready call should finish even when eight other calls are waiting");
 
         assert_eq!(summary.unwrap().turns, 2);
-        assert_eq!(
-            results(&provider.seen.lock().unwrap()[1][2]),
-            [
-                ("slow", "slow", false),
-                ("second", "second", false),
-                ("third", "third", false),
-                ("different", "different", false),
-                ("unkeyed", "boom", true),
-            ]
-        );
-        let events: Vec<_> = drain(&mut h.rx)
-            .into_iter()
-            .filter_map(|event| match event {
-                AgentEvent::ToolCallStarted { id, .. } => Some((id, "start")),
-                AgentEvent::ToolCallFinished { id, .. } => Some((id, "finish")),
-                _ => None,
-            })
+        let mut expected: Vec<_> = ids
+            .iter()
+            .map(|id| (id.as_str(), id.as_str(), false))
             .collect();
-        assert_eq!(
-            events
-                .iter()
-                .map(|(id, event)| (id.as_str(), *event))
-                .collect::<Vec<_>>(),
-            [
-                ("slow", "finish"),
-                ("second", "start"),
-                ("second", "finish"),
-                ("third", "start"),
-                ("third", "finish"),
-            ]
-        );
+        expected.push(("ready", "boom", true));
+        assert_eq!(results(&provider.seen.lock().unwrap()[1][2]), expected);
     }
 
     #[tokio::test]

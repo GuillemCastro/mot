@@ -163,12 +163,12 @@ fn rejection(shown: &str, buf: &[u8], file_lines: &[Line], problems: &[Problem])
 
 #[async_trait]
 impl Tool for EditTool {
-    async fn mutation_key(
+    async fn prepare(
         &self,
         input: &Value,
-        cwd: &std::path::Path,
-    ) -> Result<Option<std::path::PathBuf>, ToolError> {
-        Workspace::mutation_key(input, cwd, self.config.allow_outside_cwd).await
+        ctx: &ToolContext,
+    ) -> Result<Option<mot_core::ToolReadiness>, ToolError> {
+        crate::mutation_queue::prepare(input, ctx, self.config.allow_outside_cwd).await
     }
     fn spec(&self) -> ToolSpec {
         ToolSpec {

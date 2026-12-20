@@ -13,6 +13,7 @@ mod fsutil;
 mod glob;
 mod grep;
 mod lines;
+mod mutation_queue;
 mod paths;
 mod read;
 mod walk;
