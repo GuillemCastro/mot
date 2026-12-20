@@ -539,12 +539,12 @@ mod tests {
     }
 
     #[test]
-    fn unknown_models_get_no_reasoning_field() {
+    fn unknown_models_get_the_requested_effort() {
         let messages = [user("hi")];
         let mut r = request(&messages, &[]);
-        r.model = "gpt-4.1";
-        r.thinking = ThinkingLevel::High;
-        assert!(body(&r, true).get("reasoning").is_none());
+        r.model = "new-model";
+        r.thinking = ThinkingLevel::Max;
+        assert_eq!(body(&r, true)["reasoning"]["effort"], "max");
     }
 
     #[test]

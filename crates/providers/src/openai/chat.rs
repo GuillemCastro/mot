@@ -242,7 +242,7 @@ pub(super) fn build_body(request: &ChatRequest<'_>, native: bool) -> serde_json:
         reasoning_effort: native
             .then(|| efforts::effort_for(request.model, request.thinking))
             .flatten()
-            .map(efforts::Effort::as_str),
+            .map(crate::effort::Effort::as_str),
         prompt_cache_key: native
             .then_some(request.session_id)
             .flatten()
@@ -552,6 +552,17 @@ mod tests {
         assert_eq!(b["prompt_cache_key"], "sess-1");
         assert_eq!(b["max_completion_tokens"], 100);
         assert!(b.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn reasoning_effort_clamps_known_models_and_passes_through_unknown_models() {
+        let messages = [user("hi")];
+        let mut r = request(&messages, &[]);
+        r.thinking = ThinkingLevel::Max;
+        r.model = "gpt-5.5";
+        assert_eq!(body(&r, true)["reasoning_effort"], "xhigh");
+        r.model = "new-model";
+        assert_eq!(body(&r, true)["reasoning_effort"], "max");
     }
 
     #[test]

@@ -1,80 +1,23 @@
 //! Which `reasoning.effort` values each OpenAI model accepts.
 //!
-//! The API answers an unsupported value with a 400, so requests only carry
-//! values from the generated catalog (`catalog.rs`). Models that are not in it
-//! get no `reasoning` field at all.
+//! Known models use a catalog-supported effort. Uncatalogued models get the
+//! requested value unchanged.
 
 use mot_core::ThinkingLevel;
 
 use super::catalog;
+use crate::effort::{self, Effort};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Effort {
-    None,
-    Low,
-    Medium,
-    High,
-    XHigh,
-    Max,
-}
-
-impl Effort {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::XHigh => "xhigh",
-            Self::Max => "max",
-        }
-    }
-}
-
-use Effort::{High, Low, Max, Medium, None as NoEffort, XHigh};
-
-/// The catalog entry for `model`. Ids match as prefixes on a `-` boundary, so
-/// dated snapshots (`gpt-5.5-2026-04-23`) follow their family. The longest
-/// match wins, which lets `gpt-5.5-pro` override `gpt-5.5`.
 pub(super) fn lookup(model: &str) -> Option<&'static catalog::Model> {
-    catalog::MODELS
-        .iter()
-        .filter(|m| {
-            model
-                .strip_prefix(m.id)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
-        })
-        .max_by_key(|m| m.id.len())
+    effort::lookup(catalog::MODELS, model, |m| m.id)
 }
 
-fn accepted(model: &str) -> Option<&'static [Effort]> {
-    lookup(model)
-        .map(|m| m.efforts)
-        .filter(|efforts| !efforts.is_empty())
-}
-
-/// The effort to request for `level` on `model`, or `None` when the model is
-/// not in the table.
-///
-/// `Off` is `none` where the model accepts it, otherwise its lowest effort.
-/// A level above the model's ceiling clamps down to it, and one below its
-/// floor (`low` on a Pro model) rises to it.
 pub(super) fn effort_for(model: &str, level: ThinkingLevel) -> Option<Effort> {
-    let accepted = accepted(model)?;
-    let wanted = match level {
-        ThinkingLevel::Off => NoEffort,
-        ThinkingLevel::Low => Low,
-        ThinkingLevel::Medium => Medium,
-        ThinkingLevel::High => High,
-        ThinkingLevel::XHigh => XHigh,
-        ThinkingLevel::Max => Max,
-    };
-    accepted
-        .iter()
-        .rev()
-        .find(|e| **e <= wanted)
-        .or(accepted.first())
-        .copied()
+    let wanted = Effort::from(level);
+    match lookup(model) {
+        Some(model) => wanted.clamp_to(model.efforts),
+        None => Some(wanted),
+    }
 }
 
 #[cfg(test)]
@@ -125,13 +68,12 @@ mod tests {
     }
 
     #[test]
-    fn unknown_models_get_no_effort() {
-        assert_eq!(effort("gpt-4.1", T::High), None);
-        assert_eq!(effort("o3", T::High), None);
-        // A prefix only matches on a boundary.
-        assert_eq!(effort("gpt-6-solar", T::High), None);
-        assert_eq!(effort("gpt-5.50", T::High), None);
-        assert_eq!(effort("", T::High), None);
+    fn unknown_models_get_the_requested_effort() {
+        for model in ["gpt-4.1", "o3", "gpt-6-solar", "gpt-5.50"] {
+            assert!(lookup(model).is_none());
+            assert_eq!(effort(model, T::Max), Some("max"));
+            assert_eq!(effort(model, T::Off), Some("none"));
+        }
     }
 
     #[test]
