@@ -109,6 +109,20 @@ class Render(unittest.TestCase):
         self.assertIn("efforts: &[E::None, E::High],", text)
         self.assertIn("listed: true,", text)
 
+    def test_anthropic_fallback_uses_model_metadata_not_efforts(self):
+        p = catalog.PROVIDERS["anthropic"]
+        models = catalog.models_for(p, {"anthropic": {"models": {
+            "claude-current": entry("Claude Current", "2026-01-01", ["unknown"]),
+            "claude-retired": entry("Claude Retired", "2025-01-01", status="deprecated"),
+        }}})
+        text = p.render(p, models)
+        self.assertIn('id: "claude-current",', text)
+        self.assertIn('name: "Claude Current",', text)
+        self.assertIn("context: 1000,", text)
+        self.assertIn("max_output: 100,", text)
+        self.assertNotIn("claude-retired", text)
+        self.assertNotIn("efforts:", text)
+
     def test_the_real_openai_provider_knows_every_effort_the_code_does(self):
         self.assertEqual(
             catalog.PROVIDERS["openai"].efforts,
