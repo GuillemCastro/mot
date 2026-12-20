@@ -336,9 +336,7 @@ fn interactive_mode(
                 .with_context(|| format!("cannot resume session {id}"))
         })
         .transpose()?;
-    let session_model = resume
-        .as_ref()
-        .and_then(|(session, _)| session.model.as_ref());
+    let session_model = resume.as_ref().map(|(session, _)| &session.model);
     let (model, max_turns, thinking) = resolve(
         model,
         max_turns,

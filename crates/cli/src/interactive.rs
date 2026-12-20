@@ -493,6 +493,15 @@ impl Backend {
     }
 
     fn save(&mut self, messages: &[Message]) {
+        let settings = self.agent.settings();
+        if settings.model.provider == "none" && settings.model.model == "none" {
+            // Keep pending messages in memory until a model is selected.
+            return;
+        }
+        if let Err(e) = self.writer.remember_model(&settings.model) {
+            self.error(format!("cannot save the session model: {e}"));
+            return;
+        }
         for message in messages {
             match self.writer.append(message) {
                 Ok(()) => self.saved += 1,
@@ -683,6 +692,10 @@ mod tests {
         let store = SessionStore::new(dir.path().join("sessions"));
         let session_id = SessionId::new();
         let mut writer = store.create(&session_id, dir.path()).unwrap();
+        let model = ModelRef::new("fake", "model-a");
+        if resume_messages.is_some() {
+            writer.remember_model(&model).unwrap();
+        }
         let mut history: Vec<Message> = if resume_messages.is_none() {
             context.iter().cloned().collect() // fresh session: seeded, not yet saved
         } else {
@@ -700,7 +713,6 @@ mod tests {
         let mut config = AgentConfig::new();
         config.max_turns = 5;
         config.cwd = dir.path().to_path_buf();
-        let model = ModelRef::new("fake", "model-a");
         let (active, active_rx) = watch::channel(model.clone());
         let agent = Arc::new(AgentLoop::new(
             session_id.clone(),
@@ -811,7 +823,7 @@ mod tests {
         let (_, store, _dir) = h.finish().await;
         assert_eq!(
             store.load(&id).unwrap().model,
-            Some(ModelRef::new("fake", "model-b"))
+            ModelRef::new("fake", "model-b")
         );
 
         let seen = provider.seen.lock().unwrap();
