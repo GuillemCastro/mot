@@ -1,6 +1,6 @@
 //! Append-only JSONL session files: `<data_dir>/sessions/<id>.jsonl`.
 //!
-//! Line 1 is a header record, every further line one message. Each record is
+//! Line 1 is a header record, followed by message and model records. Each record is
 //! written with a single `write_all`, newline included, so a crash can only
 //! leave an unterminated tail; readers ignore it and `resume` truncates it.
 //! Writes are tiny page-cache appends and are deliberately synchronous.
@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::message::Message;
+use crate::{Message, ModelRef};
 
 const FORMAT_VERSION: u32 = 1;
 
@@ -27,6 +27,8 @@ pub enum SessionError {
     },
     #[error("session file has no header record")]
     MissingHeader,
+    #[error("session file has no saved model and cannot be resumed")]
+    MissingModel,
     #[error("unexpected header record on line {0}")]
     UnexpectedHeader(usize),
     #[error("invalid session id {0:?}")]
@@ -104,6 +106,8 @@ pub struct SessionHeader {
 pub struct Session {
     pub header: SessionHeader,
     pub messages: Vec<Message>,
+    /// Last model selected in this session.
+    pub model: ModelRef,
 }
 
 #[derive(Deserialize)]
@@ -111,6 +115,7 @@ pub struct Session {
 enum Record {
     Header(SessionHeader),
     Message(Message),
+    Model(ModelRef),
 }
 
 /// Borrowing twin of `Record` with the same wire format, to avoid cloning on write.
@@ -119,6 +124,7 @@ enum Record {
 enum RecordRef<'a> {
     Header(&'a SessionHeader),
     Message(&'a Message),
+    Model(&'a ModelRef),
 }
 
 pub struct SessionStore {
@@ -166,7 +172,7 @@ impl SessionStore {
             created_at,
             cwd: cwd.to_string_lossy().into_owned(),
         };
-        let mut writer = SessionWriter { file };
+        let mut writer = SessionWriter { file, model: None };
         writer.write_record(&RecordRef::Header(&header))?;
         Ok(writer)
     }
@@ -185,7 +191,11 @@ impl SessionStore {
         if valid_len < text.len() {
             file.set_len(valid_len as u64)?;
         }
-        Ok((session, SessionWriter { file }))
+        let writer = SessionWriter {
+            file,
+            model: Some(session.model.clone()),
+        };
+        Ok((session, writer))
     }
 
     /// Remove a session file. A file that is already gone is not an error.
@@ -219,11 +229,24 @@ impl SessionStore {
 /// the caller picks the `SessionId` when it calls `SessionStore::create`.
 pub struct SessionWriter {
     file: File,
+    model: Option<ModelRef>,
 }
 
 impl SessionWriter {
     pub fn append(&mut self, message: &Message) -> Result<(), SessionError> {
+        if self.model.is_none() {
+            return Err(SessionError::MissingModel);
+        }
         self.write_record(&RecordRef::Message(message))
+    }
+
+    /// Append the model selection only when it changes.
+    pub fn remember_model(&mut self, model: &ModelRef) -> Result<(), SessionError> {
+        if self.model.as_ref() != Some(model) {
+            self.write_record(&RecordRef::Model(model))?;
+            self.model = Some(model.clone());
+        }
+        Ok(())
     }
 
     fn write_record(&mut self, record: &RecordRef<'_>) -> Result<(), SessionError> {
@@ -239,6 +262,7 @@ impl SessionWriter {
 fn parse(text: &str) -> Result<(Session, usize), SessionError> {
     let mut header: Option<SessionHeader> = None;
     let mut messages = Vec::new();
+    let mut model = None;
     let mut valid_len = 0;
     for (i, line) in text.split_inclusive('\n').enumerate() {
         if !line.ends_with('\n') {
@@ -263,10 +287,24 @@ fn parse(text: &str) -> Result<(Session, usize), SessionError> {
                 }
                 messages.push(m);
             }
+            Record::Model(m) => {
+                if header.is_none() {
+                    return Err(SessionError::MissingHeader);
+                }
+                model = Some(m);
+            }
         }
     }
     let header = header.ok_or(SessionError::MissingHeader)?;
-    Ok((Session { header, messages }, valid_len))
+    let model = model.ok_or(SessionError::MissingModel)?;
+    Ok((
+        Session {
+            header,
+            messages,
+            model,
+        },
+        valid_len,
+    ))
 }
 
 #[cfg(test)]
@@ -310,6 +348,7 @@ mod tests {
         let store = SessionStore::new(dir.path().join("sessions"));
         let id = SessionId::new();
         let mut w = store.create(&id, Path::new("/work/proj")).unwrap();
+        w.remember_model(&ModelRef::new("test", "model")).unwrap();
         let msgs = sample();
         for m in &msgs {
             w.append(m).unwrap();
@@ -321,10 +360,26 @@ mod tests {
         assert_eq!(s.header.cwd, "/work/proj");
         assert_eq!(s.header.version, FORMAT_VERSION);
 
-        // One JSON object per line: header + messages.
+        // One JSON object per line: header, model, then messages.
         let raw = fs::read_to_string(store.dir().join(format!("{id}.jsonl"))).unwrap();
-        assert_eq!(raw.lines().count(), 1 + msgs.len());
+        assert_eq!(raw.lines().count(), 2 + msgs.len());
         assert!(raw.ends_with('\n'));
+    }
+
+    #[test]
+    fn sessions_without_a_model_cannot_be_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        let id = SessionId::new();
+        let mut writer = store.create(&id, Path::new("/p")).unwrap();
+        let message = Message::user("old message");
+        assert!(matches!(
+            writer.append(&message),
+            Err(SessionError::MissingModel)
+        ));
+        writer.write_record(&RecordRef::Message(&message)).unwrap();
+        drop(writer);
+        assert!(matches!(store.resume(&id), Err(SessionError::MissingModel)));
     }
 
     #[test]
@@ -333,6 +388,7 @@ mod tests {
         let store = SessionStore::new(dir.path());
         let id = SessionId::new();
         let mut w = store.create(&id, Path::new("/p")).unwrap();
+        w.remember_model(&ModelRef::new("test", "model")).unwrap();
         w.append(&Message::user("one")).unwrap();
         drop(w);
 
@@ -352,6 +408,7 @@ mod tests {
         let store = SessionStore::new(dir.path());
         let id = SessionId::new();
         let mut w = store.create(&id, Path::new("/p")).unwrap();
+        w.remember_model(&ModelRef::new("test", "model")).unwrap();
         w.append(&Message::user("kept")).unwrap();
         drop(w);
         let path = store.dir().join(format!("{id}.jsonl"));
@@ -375,6 +432,7 @@ mod tests {
         let store = SessionStore::new(dir.path());
         let id = SessionId::new();
         let mut w = store.create(&id, Path::new("/p")).unwrap();
+        w.remember_model(&ModelRef::new("test", "model")).unwrap();
         w.append(&Message::user("a")).unwrap();
         drop(w);
         let path = store.dir().join(format!("{id}.jsonl"));
@@ -386,7 +444,7 @@ mod tests {
 
         assert!(matches!(
             store.load(&id),
-            Err(SessionError::Corrupt { line: 3, .. })
+            Err(SessionError::Corrupt { line: 4, .. })
         ));
     }
 

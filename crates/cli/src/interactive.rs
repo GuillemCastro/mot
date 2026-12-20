@@ -34,7 +34,7 @@ pub struct Options {
     pub registry: ToolRegistry,
     pub store: SessionStore,
     /// Session to continue instead of starting a new one.
-    pub resume: Option<String>,
+    pub resume: Option<(mot_core::Session, SessionWriter)>,
     pub cwd: PathBuf,
     /// Serves `/login` and `/logout`; `None` when credentials are not managed here.
     pub auth: Option<Arc<AuthService>>,
@@ -77,15 +77,10 @@ pub async fn run(
 ) -> Result<Outcome> {
     // A new session is seeded with the project instructions but writes them
     // to disk only with its first message, so an unused session leaves no file.
-    let (session_id, history, writer, saved) = match &opts.resume {
-        Some(id) => {
-            let id = SessionId::parse(id).with_context(|| format!("invalid session id {id}"))?;
-            let (session, writer) = opts
-                .store
-                .resume(&id)
-                .with_context(|| format!("cannot resume session {id}"))?;
+    let (session_id, history, writer, saved) = match opts.resume {
+        Some((session, writer)) => {
             let saved = session.messages.len();
-            (id, session.messages, writer, saved)
+            (session.header.id, session.messages, writer, saved)
         }
         None => {
             let id = SessionId::new();
@@ -460,6 +455,11 @@ impl Backend {
     }
 
     async fn remember(&mut self, model: Option<&ModelRef>, thinking: Option<ThinkingLevel>) {
+        if let Some(model) = model
+            && let Err(e) = self.writer.remember_model(model)
+        {
+            self.error(format!("cannot save the session model: {e}"));
+        }
         if let Err(e) = self.runtime_state.remember(model, thinking).await {
             self.error(format!("cannot save runtime state: {e}"));
         }
@@ -493,6 +493,15 @@ impl Backend {
     }
 
     fn save(&mut self, messages: &[Message]) {
+        let settings = self.agent.settings();
+        if settings.model.provider == "none" && settings.model.model == "none" {
+            // Keep pending messages in memory until a model is selected.
+            return;
+        }
+        if let Err(e) = self.writer.remember_model(&settings.model) {
+            self.error(format!("cannot save the session model: {e}"));
+            return;
+        }
         for message in messages {
             match self.writer.append(message) {
                 Ok(()) => self.saved += 1,
@@ -683,6 +692,10 @@ mod tests {
         let store = SessionStore::new(dir.path().join("sessions"));
         let session_id = SessionId::new();
         let mut writer = store.create(&session_id, dir.path()).unwrap();
+        let model = ModelRef::new("fake", "model-a");
+        if resume_messages.is_some() {
+            writer.remember_model(&model).unwrap();
+        }
         let mut history: Vec<Message> = if resume_messages.is_none() {
             context.iter().cloned().collect() // fresh session: seeded, not yet saved
         } else {
@@ -700,7 +713,6 @@ mod tests {
         let mut config = AgentConfig::new();
         config.max_turns = 5;
         config.cwd = dir.path().to_path_buf();
-        let model = ModelRef::new("fake", "model-a");
         let (active, active_rx) = watch::channel(model.clone());
         let agent = Arc::new(AgentLoop::new(
             session_id.clone(),
@@ -807,7 +819,12 @@ mod tests {
         h.send(UiCommand::SetModel(ModelRef::new("fake", "model-b")));
         h.send(UiCommand::Submit("second".into()));
         h.until_finished().await;
-        h.finish().await;
+        let id = SessionId::parse(&h.session_id).unwrap();
+        let (_, store, _dir) = h.finish().await;
+        assert_eq!(
+            store.load(&id).unwrap().model,
+            ModelRef::new("fake", "model-b")
+        );
 
         let seen = provider.seen.lock().unwrap();
         assert_eq!(seen[0].0, "model-a");
