@@ -480,13 +480,52 @@ mod tests {
     }
 
     #[test]
+    fn resumed_session_replays_only_its_tagged_thinking() {
+        use mot_core::{ModelRef, SessionId, SessionStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let id = SessionId::new();
+        let mut writer = store.create(&id, dir.path()).unwrap();
+        writer
+            .remember_model(&ModelRef::new("anthropic", "claude-sonnet-5-5"))
+            .unwrap();
+        writer.append(&Message::user("first turn")).unwrap();
+        let mut blocks: Vec<_> = ["anthropic:anthropic:TAGGED", "BARE", "anthropic:work:OTHER"]
+            .into_iter()
+            .map(|signature| ContentBlock::Thinking {
+                thinking: "reasoning".into(),
+                signature: Some(signature.into()),
+            })
+            .collect();
+        blocks.push(ContentBlock::Text {
+            text: "answer".into(),
+        });
+        writer.append(&Message::assistant(blocks)).unwrap();
+        drop(writer);
+
+        let (mut session, _) = store.resume(&id).unwrap();
+        assert_eq!(session.messages[1].content.len(), 4);
+        session.messages.push(Message::user("follow-up"));
+        let b = body(req(&session.messages, &[]));
+        assert_eq!(
+            b["messages"][1]["content"],
+            json!([
+                {"type":"thinking","thinking":"reasoning","signature":"TAGGED"},
+                {"type":"text","text":"answer"}
+            ])
+        );
+        assert_eq!(b["messages"][2]["content"][0]["text"], "follow-up");
+    }
+
+    #[test]
     fn thinking_round_trips_with_signature_and_unsigned_is_dropped() {
         let msgs = [
             Message::user("q"),
             Message::assistant(vec![
                 ContentBlock::Thinking {
                     thinking: "hmm".into(),
-                    signature: Some("SIG".into()),
+                    signature: Some("anthropic:anthropic:SIG".into()),
                 },
                 ContentBlock::Thinking {
                     thinking: "no sig".into(),
@@ -545,11 +584,7 @@ mod tests {
             None,
         ];
         assert_eq!(replayed_thinking("work", &stored), ["MINE"]);
-        // Untagged signatures from before tagging belong to the built-in provider.
-        assert_eq!(
-            replayed_thinking("anthropic", &stored),
-            ["BUILTIN", "LEGACY"]
-        );
+        assert_eq!(replayed_thinking("anthropic", &stored), ["BUILTIN"]);
         assert_eq!(replayed_thinking("other", &stored), ["THEIRS"]);
     }
 
