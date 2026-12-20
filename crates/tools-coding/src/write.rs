@@ -4,13 +4,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use memchr::memchr_iter;
-use mot_core::{Tool, ToolContext, ToolError, ToolSpec};
+use mot_core::{Access, Tool, ToolContext, ToolError, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::CodingConfig;
 use crate::fsutil::{atomic_write, io_error};
-use crate::paths::Workspace;
+use crate::paths::{self, Workspace};
 
 pub struct WriteTool {
     config: Arc<CodingConfig>,
@@ -30,13 +30,6 @@ struct Input {
 
 #[async_trait]
 impl Tool for WriteTool {
-    async fn prepare(
-        &self,
-        input: &Value,
-        ctx: &ToolContext,
-    ) -> Result<Option<mot_core::ToolReadiness>, ToolError> {
-        crate::mutation_queue::prepare(input, ctx, self.config.allow_outside_cwd).await
-    }
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "write".into(),
@@ -53,6 +46,14 @@ impl Tool for WriteTool {
                 "required": ["path", "content"]
             }),
         }
+    }
+
+    async fn access(&self, input: &Value, ctx: &ToolContext) -> Result<Vec<Access>, ToolError> {
+        let input: Input = crate::parse_input(input.clone())?;
+        let target =
+            paths::path_resource(ctx, self.config.allow_outside_cwd, Some(&input.path), None)
+                .await?;
+        Ok(vec![Access::Write(target)])
     }
 
     async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {

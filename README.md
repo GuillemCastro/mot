@@ -162,6 +162,7 @@ Everything is optional. `mot` reads `$XDG_CONFIG_HOME/mot/config.toml`, else `~/
 ```toml
 model = "anthropic/claude-sonnet-5-5"   # default model, as <provider>/<model>
 max_turns = 50                # max model requests per run (>= 1)
+max_parallel_tools = 8        # max tool calls from one response running at once (>= 1)
 thinking = "off"              # reasoning effort: off, low, medium, high, xhigh, or max
 
 # Named providers. None exist until you add one: `mot login` creates the entry for you. The name is the <provider>

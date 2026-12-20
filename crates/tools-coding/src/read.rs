@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use memchr::memchr_iter;
-use mot_core::{Tool, ToolContext, ToolError, ToolSpec};
+use mot_core::{Access, Tool, ToolContext, ToolError, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::fs::File;
@@ -12,7 +12,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::fsutil::{BINARY_PROBE_BYTES, io_error, looks_binary};
 use crate::lines::{push_anchored, spans};
-use crate::paths::Workspace;
+use crate::paths::{self, Workspace};
 use crate::{CodingConfig, MAX_RESULT_BYTES};
 
 const DEFAULT_LIMIT: usize = 500;
@@ -59,6 +59,18 @@ impl Tool for ReadTool {
                 "required": ["path"]
             }),
         }
+    }
+
+    async fn access(&self, input: &Value, ctx: &ToolContext) -> Result<Vec<Access>, ToolError> {
+        let input: Input = crate::parse_input(input.clone())?;
+        let target = paths::path_resource(
+            ctx,
+            self.config.allow_outside_cwd,
+            Some(&input.path),
+            Some(&self.config.read_roots),
+        )
+        .await?;
+        Ok(vec![Access::Read(target)])
     }
 
     async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {

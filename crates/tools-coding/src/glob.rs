@@ -6,11 +6,11 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use ignore::WalkState;
-use mot_core::{Tool, ToolContext, ToolError, ToolSpec};
+use mot_core::{Access, Tool, ToolContext, ToolError, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::paths::Workspace;
+use crate::paths::{self, Workspace};
 use crate::walk;
 use crate::{CodingConfig, MAX_RESULT_BYTES};
 
@@ -61,6 +61,18 @@ impl Tool for GlobTool {
                 "required": ["pattern"]
             }),
         }
+    }
+
+    async fn access(&self, input: &Value, ctx: &ToolContext) -> Result<Vec<Access>, ToolError> {
+        let input: Input = crate::parse_input(input.clone())?;
+        let target = paths::path_resource(
+            ctx,
+            self.config.allow_outside_cwd,
+            input.path.as_deref(),
+            None,
+        )
+        .await?;
+        Ok(vec![Access::Read(target)])
     }
 
     async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {

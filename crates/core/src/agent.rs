@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 
+use futures_util::future::{FutureExt, Shared, join_all};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::event::{AgentEvent, ContextSizes, EventSender};
@@ -19,7 +20,7 @@ use crate::provider::{
 use crate::prune::{PrunePolicy, prune_stale_results};
 use crate::registry::ToolRegistry;
 use crate::session::SessionId;
-use crate::tool::{Tool, ToolContext, ToolError, ToolSpec};
+use crate::tool::{Access, Tool, ToolContext, ToolError, ToolSpec};
 
 /// Fixed for the agent's lifetime.
 #[derive(Debug, Clone)]
@@ -32,6 +33,9 @@ pub struct AgentConfig {
     pub cwd: PathBuf,
     /// When old tool results are elided from the history sent to the model.
     pub prune: PrunePolicy,
+    /// Tool calls from one response that may execute at once. Calls waiting
+    /// on a conflicting call don't count. Zero is treated as one.
+    pub max_parallel_tools: usize,
 }
 
 impl AgentConfig {
@@ -42,6 +46,7 @@ impl AgentConfig {
             max_turns: 50,
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             prune: PrunePolicy::default(),
+            max_parallel_tools: 8,
         }
     }
 }
@@ -323,15 +328,17 @@ impl AgentLoop {
         Ok(builder.finish())
     }
 
-    /// Prepare tools in model order, then run ready calls concurrently.
+    /// Run the calls of one response concurrently. A call waits for every
+    /// earlier call whose declared access conflicts with its own, so
+    /// conflicting calls keep model order. Waiting calls hold no execution slot.
     async fn run_tools(
         &self,
         calls: Vec<Call>,
         cancel: &CancellationToken,
     ) -> (Vec<ContentBlock>, bool) {
-        const MAX_IN_FLIGHT: usize = 8;
-
         let pending = FuturesUnordered::new();
+        // Access and completion signal of every call so far, in model order.
+        let mut earlier: Vec<(Vec<Access>, Shared<oneshot::Receiver<()>>)> = Vec::new();
         for (index, call) in calls.into_iter().enumerate() {
             let ctx = ToolContext {
                 call_id: call.id.clone(),
@@ -340,36 +347,42 @@ impl AgentLoop {
                 events: self.events.clone(),
                 registry: self.registry.clone(),
             };
-            let (tool, readiness) = tokio::select! {
+            let (tool, access) = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => (Ok(None), None),
-                prepared = async {
-                    let Ok(input) = &call.input else { return (Ok(None), None) };
+                _ = cancel.cancelled() => (Ok(None), Vec::new()),
+                declared = async {
+                    let Ok(input) = &call.input else { return (Ok(None), Vec::new()) };
                     let tool = self.registry.read().await.get(&call.name);
                     match &tool {
-                        Some(t) => match t.prepare(input, &ctx).await {
-                            Ok(readiness) => (Ok(tool), readiness),
-                            Err(err) => (Err(err), None),
+                        Some(t) => match t.access(input, &ctx).await {
+                            Ok(access) => (Ok(tool), access),
+                            Err(err) => (Err(err), Vec::new()),
                         },
-                        None => (Ok(None), None),
+                        None => (Ok(None), Vec::new()),
                     }
-                } => prepared,
+                } => declared,
             };
+            let deps: Vec<_> = earlier
+                .iter()
+                .filter(|(prev, _)| prev.iter().any(|p| access.iter().any(|a| a.conflicts(p))))
+                .map(|(_, done)| done.clone())
+                .collect();
+            // Dropping the sender, when the call finishes or is dropped,
+            // releases the calls that wait on it.
+            let (finished, done) = oneshot::channel();
+            earlier.push((access, done.shared()));
             pending.push(async move {
-                let permit = match readiness {
-                    Some(ready) => tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => None,
-                        permit = ready => Some(permit),
-                    },
-                    None => None,
-                };
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {}
+                    _ = join_all(deps) => {}
+                }
                 ReadyCall {
                     index,
                     call,
                     tool,
                     ctx,
-                    permit,
+                    finished,
                 }
             });
         }
@@ -381,11 +394,11 @@ impl AgentLoop {
                     call,
                     tool,
                     ctx,
-                    permit: _permit,
+                    finished: _finished,
                 } = job;
                 self.run_call(index, call, tool, &ctx).await
             })
-            .buffer_unordered(MAX_IN_FLIGHT)
+            .buffer_unordered(self.config.max_parallel_tools.max(1))
             .collect()
             .await;
         results.sort_unstable_by_key(|(index, _)| *index);
@@ -462,7 +475,8 @@ struct ReadyCall {
     call: Call,
     tool: Result<Option<Arc<dyn Tool>>, ToolError>,
     ctx: ToolContext,
-    permit: Option<Box<dyn Send>>,
+    /// Dropped when the call ends, releasing calls that wait on it.
+    finished: oneshot::Sender<()>,
 }
 
 struct Call {
@@ -1221,59 +1235,77 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn waiting_tools_do_not_block_ready_calls_or_reorder_history() {
-        #[derive(Default)]
-        struct Gated(Arc<tokio::sync::Notify>);
+    /// A test tool declaring one access on resource `x`. `hold` calls block
+    /// until the shared gate opens.
+    struct OnX {
+        name: &'static str,
+        write: bool,
+        gate: Option<Arc<tokio::sync::Notify>>,
+    }
 
-        #[async_trait]
-        impl Tool for Gated {
-            fn spec(&self) -> ToolSpec {
-                ToolSpec {
-                    name: "gated".into(),
-                    description: String::new(),
-                    input_schema: json!({"type":"object"}),
-                }
-            }
-
-            async fn prepare(
-                &self,
-                _: &Value,
-                _: &ToolContext,
-            ) -> Result<Option<crate::ToolReadiness>, ToolError> {
-                let ready = self.0.clone();
-                Ok(Some(Box::pin(async move {
-                    ready.notified().await;
-                    Box::new(()) as Box<dyn Send>
-                })))
-            }
-
-            async fn execute(&self, _: Value, ctx: &ToolContext) -> Result<String, ToolError> {
-                Ok(ctx.call_id.clone())
+    #[async_trait]
+    impl Tool for OnX {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.into(),
+                description: String::new(),
+                input_schema: json!({"type":"object"}),
             }
         }
 
+        async fn access(&self, _: &Value, _: &ToolContext) -> Result<Vec<Access>, ToolError> {
+            let x = crate::Resource::new(["x"]);
+            Ok(vec![if self.write {
+                Access::Write(x)
+            } else {
+                Access::Read(x)
+            }])
+        }
+
+        async fn execute(&self, _: Value, ctx: &ToolContext) -> Result<String, ToolError> {
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            }
+            Ok(ctx.call_id.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_tools_do_not_block_ready_calls_or_reorder_history() {
+        let gate = Arc::new(tokio::sync::Notify::new());
         let ids: Vec<_> = (0..8).map(|i| format!("waiting-{i}")).collect();
-        let mut turn: Vec<_> = ids
-            .iter()
-            .enumerate()
-            .flat_map(|(i, id)| tool_use(i as u32, id, "gated", &[]))
-            .collect();
-        turn.extend(tool_use(8, "ready", "fail", &[]));
+        let mut turn = tool_use(0, "hold", "hold", &[]);
+        for (i, id) in ids.iter().enumerate() {
+            turn.extend(tool_use(i as u32 + 1, id, "reader", &[]));
+        }
+        turn.extend(tool_use(9, "ready", "fail", &[]));
         let provider = Scripted::new(vec![turn, vec![text("done")]]);
         let mut h = harness(provider.clone(), 10);
-        let tool = Arc::new(Gated::default());
-        h.agent.registry.write().await.register(tool.clone());
+        {
+            let mut registry = h.agent.registry.write().await;
+            registry.register(Arc::new(OnX {
+                name: "hold",
+                write: true,
+                gate: Some(gate.clone()),
+            }));
+            registry.register(Arc::new(OnX {
+                name: "reader",
+                write: false,
+                gate: None,
+            }));
+        }
         let mut history = vec![Message::user("go")];
         let cancel = CancellationToken::new();
         let observe = async {
             while let Some(event) = h.rx.recv().await {
                 match event {
-                    AgentEvent::ToolCallStarted { id, .. } => assert_eq!(id, "ready"),
+                    AgentEvent::ToolCallStarted { id, .. } => {
+                        assert!(id == "hold" || id == "ready", "{id} started too early")
+                    }
                     AgentEvent::ToolCallFinished { id, .. } => {
                         assert_eq!(id, "ready");
                         assert_eq!(provider.seen.lock().unwrap().len(), 1);
-                        tool.0.notify_waiters();
+                        gate.notify_one();
                         return;
                     }
                     _ => {}
@@ -1288,10 +1320,8 @@ mod tests {
         .expect("a ready call should finish even when eight other calls are waiting");
 
         assert_eq!(summary.unwrap().turns, 2);
-        let mut expected: Vec<_> = ids
-            .iter()
-            .map(|id| (id.as_str(), id.as_str(), false))
-            .collect();
+        let mut expected = vec![("hold", "hold", false)];
+        expected.extend(ids.iter().map(|id| (id.as_str(), id.as_str(), false)));
         expected.push(("ready", "boom", true));
         assert_eq!(results(&provider.seen.lock().unwrap()[1][2]), expected);
     }

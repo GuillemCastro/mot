@@ -8,14 +8,14 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mot_core::{Tool, ToolContext, ToolError, ToolSpec};
+use mot_core::{Access, Tool, ToolContext, ToolError, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::CodingConfig;
 use crate::fsutil::{BINARY_PROBE_BYTES, atomic_write, io_error, looks_binary};
 use crate::lines::{self, Line, detect_eol, display, push_anchored, spans};
-use crate::paths::Workspace;
+use crate::paths::{self, Workspace};
 
 /// Context lines shown around a stale anchor and around a diff hunk.
 const STALE_CONTEXT: usize = 3;
@@ -163,13 +163,6 @@ fn rejection(shown: &str, buf: &[u8], file_lines: &[Line], problems: &[Problem])
 
 #[async_trait]
 impl Tool for EditTool {
-    async fn prepare(
-        &self,
-        input: &Value,
-        ctx: &ToolContext,
-    ) -> Result<Option<mot_core::ToolReadiness>, ToolError> {
-        crate::mutation_queue::prepare(input, ctx, self.config.allow_outside_cwd).await
-    }
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "edit".into(),
@@ -194,6 +187,14 @@ impl Tool for EditTool {
                 "required": ["path", "start_anchor", "replacement"]
             }),
         }
+    }
+
+    async fn access(&self, input: &Value, ctx: &ToolContext) -> Result<Vec<Access>, ToolError> {
+        let input: Input = crate::parse_input(input.clone())?;
+        let target =
+            paths::path_resource(ctx, self.config.allow_outside_cwd, Some(&input.path), None)
+                .await?;
+        Ok(vec![Access::Write(target)])
     }
 
     async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {

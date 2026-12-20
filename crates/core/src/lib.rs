@@ -25,4 +25,4 @@ pub use prune::PrunePolicy;
 pub use registry::ToolRegistry;
 pub use session::{Session, SessionError, SessionHeader, SessionId, SessionStore, SessionWriter};
 pub use tokio_util::sync::CancellationToken;
-pub use tool::{Tool, ToolContext, ToolError, ToolOutput, ToolReadiness, ToolSpec};
+pub use tool::{Access, Resource, Tool, ToolContext, ToolError, ToolOutput, ToolSpec};

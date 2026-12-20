@@ -19,6 +19,7 @@ pub struct Options {
     pub prompt: String,
     pub model: ModelRef,
     pub max_turns: u32,
+    pub max_parallel_tools: usize,
     pub thinking: ThinkingLevel,
     pub system: Option<String>,
     /// Project instructions, sent before the prompt.
@@ -61,6 +62,7 @@ where
 
     let mut config = AgentConfig::new();
     config.max_turns = opts.max_turns;
+    config.max_parallel_tools = opts.max_parallel_tools;
     config.system = opts.system;
     let mut settings = RuntimeSettings::new(opts.model);
     settings.thinking = opts.thinking;
@@ -296,6 +298,7 @@ mod tests {
             prompt: "hi".into(),
             model: ModelRef::new("test", "m"),
             max_turns: 5,
+            max_parallel_tools: 8,
             thinking: ThinkingLevel::Off,
             system: None,
             context: None,

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mot_core::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
+use mot_core::{Access, Resource, Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
 use serde_json::{Value, json};
 
 use crate::client::{Client, McpError, RemoteTool};
@@ -31,6 +31,7 @@ pub fn tool_name(server: &str, tool: &str) -> String {
 
 pub(crate) struct McpTool {
     name: String,
+    server: String,
     remote: RemoteTool,
     client: Arc<Client>,
     timeout: Duration,
@@ -45,6 +46,7 @@ impl McpTool {
     ) -> Self {
         Self {
             name: tool_name(server, &remote.name),
+            server: server.to_string(),
             remote,
             client,
             timeout,
@@ -64,6 +66,22 @@ impl Tool for McpTool {
                 .clone()
                 .unwrap_or_else(|| json!({"type": "object"})),
         }
+    }
+
+    /// The server is the resource. Tools marked read-only share it, and any
+    /// other call runs alone on it, in model order.
+    async fn access(&self, _: &Value, _: &ToolContext) -> Result<Vec<Access>, ToolError> {
+        let server = Resource::new(["mcp", self.server.as_str()]);
+        let read_only = self
+            .remote
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.read_only);
+        Ok(vec![if read_only {
+            Access::Read(server)
+        } else {
+            Access::Write(server)
+        }])
     }
 
     async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {
