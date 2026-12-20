@@ -244,7 +244,7 @@ fn headless_mode(
         thinking,
         config,
         &providers,
-        runtime_state.last_model(),
+        (None, runtime_state.last_model()),
         runtime_state.thinking(),
     )?;
     let model = model.with_context(|| {
@@ -327,13 +327,25 @@ fn interactive_mode(
     let mut config = Config::load()?;
     let providers = load_providers(&mut config)?;
     let runtime_state = runtime_state::RuntimeState::load(config::data_dir());
+    let store = SessionStore::default_location().context("cannot locate the session directory")?;
+    let resume = resume
+        .map(|id| {
+            let id = mot_core::SessionId::parse(&id)?;
+            store
+                .resume(&id)
+                .with_context(|| format!("cannot resume session {id}"))
+        })
+        .transpose()?;
+    let session_model = resume
+        .as_ref()
+        .and_then(|(session, _)| session.model.as_ref());
     let (model, max_turns, thinking) = resolve(
         model,
         max_turns,
         thinking,
         config,
         &providers,
-        runtime_state.last_model(),
+        (session_model, runtime_state.last_model()),
         runtime_state.thinking(),
     )?;
     // Until a model is chosen, the TUI refuses prompts and the web tools
@@ -353,7 +365,6 @@ fn interactive_mode(
         config::default_path(),
     ));
     let mcp = mcp::load()?;
-    let store = SessionStore::default_location().context("cannot locate the session directory")?;
 
     // Two workers keep rendering responsive while the backend parses streams.
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -448,18 +459,24 @@ fn resolve(
     cli_thinking: Option<ThinkingLevel>,
     config: Config,
     providers: &ProviderRegistry,
-    last_model: Option<&ModelRef>,
+    (session_model, last_model): (Option<&ModelRef>, Option<&ModelRef>),
     last_thinking: Option<ThinkingLevel>,
 ) -> Result<(Option<ModelRef>, u32, ThinkingLevel)> {
     if config.max_turns == Some(0) {
         bail!("config: max_turns must be at least 1");
     }
-    let model = match (cli_model, config.model) {
-        (Some(model), _) => Some(providers.check_model(&model, "--model")?),
-        (None, Some(model)) => Some(providers.check_model(&model, "config.toml model")?),
-        (None, None) => last_model
+    let model = if let Some(model) = cli_model {
+        Some(providers.check_model(&model, "--model")?)
+    } else if let Some(model) = session_model {
+        Some(providers.check_model(&model.to_string(), "saved session model").with_context(|| {
+            format!("cannot use saved session model {model}. Pass --model <provider>/<model> to override it")
+        })?)
+    } else if let Some(model) = config.model {
+        Some(providers.check_model(&model, "config.toml model")?)
+    } else {
+        last_model
             .filter(|m| providers.kind(&m.provider).is_some())
-            .cloned(),
+            .cloned()
     };
     Ok((
         model,
@@ -567,7 +584,10 @@ mod tests {
                 Some(ThinkingLevel::High),
                 cfg(),
                 &p,
-                Some(&remembered),
+                (
+                    Some(&ModelRef::new("work", "from-session")),
+                    Some(&remembered)
+                ),
                 Some(ThinkingLevel::Medium),
             )
             .unwrap(),
@@ -584,7 +604,7 @@ mod tests {
                 None,
                 cfg(),
                 &p,
-                Some(&remembered),
+                (None, Some(&remembered)),
                 Some(ThinkingLevel::Medium)
             )
             .unwrap(),
@@ -601,12 +621,47 @@ mod tests {
                 None,
                 Config::default(),
                 &p,
-                Some(&remembered),
+                (None, Some(&remembered)),
                 Some(ThinkingLevel::Medium)
             )
             .unwrap(),
             (Some(remembered.clone()), 50, ThinkingLevel::Medium)
         );
+    }
+
+    #[test]
+    fn resumed_session_model_beats_config_and_global_state() {
+        let session = ModelRef::new("work", "from-session");
+        let global = ModelRef::new("work", "from-state");
+        let config = || Config {
+            model: Some("work/from-config".into()),
+            ..Config::default()
+        };
+        let p = providers();
+        let (model, ..) = resolve(
+            None,
+            None,
+            None,
+            config(),
+            &p,
+            (Some(&session), Some(&global)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(model.as_ref(), Some(&session));
+
+        let removed = ModelRef::new("removed", "from-session");
+        let err = resolve(
+            None,
+            None,
+            None,
+            config(),
+            &p,
+            (Some(&removed), Some(&global)),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Pass --model"));
     }
 
     #[test]
@@ -618,7 +673,7 @@ mod tests {
             None,
             Config::default(),
             &p,
-            None,
+            (None, None),
             None,
         )
         .unwrap_err()
@@ -633,7 +688,7 @@ mod tests {
             model: Some("claude-sonnet-5-5".into()),
             ..Config::default()
         };
-        let err = resolve(None, None, None, config, &p, None, None)
+        let err = resolve(None, None, None, config, &p, (None, None), None)
             .unwrap_err()
             .to_string();
         assert!(
@@ -650,7 +705,7 @@ mod tests {
             None,
             Config::default(),
             &providers(),
-            None,
+            (None, None),
             None,
         )
         .unwrap_err()
@@ -669,8 +724,16 @@ mod tests {
             CredentialStore::with_backend(Arc::new(mot_providers::MemoryBackend::default())),
         )
         .unwrap();
-        let (model, _, thinking) =
-            resolve(None, None, None, Config::default(), &empty, None, None).unwrap();
+        let (model, _, thinking) = resolve(
+            None,
+            None,
+            None,
+            Config::default(),
+            &empty,
+            (None, None),
+            None,
+        )
+        .unwrap();
         assert_eq!(thinking, ThinkingLevel::Off);
         assert_eq!(model, None);
     }
@@ -692,7 +755,8 @@ mod tests {
                 providers: config.providers.clone(),
                 ..Config::default()
             };
-            let (model, ..) = resolve(None, None, None, config, &providers, last, None).unwrap();
+            let (model, ..) =
+                resolve(None, None, None, config, &providers, (None, last), None).unwrap();
             assert_eq!(model, None);
         }
     }
@@ -710,6 +774,6 @@ mod tests {
             max_turns: Some(0),
             ..Config::default()
         };
-        assert!(resolve(None, None, None, cfg, &providers(), None, None).is_err());
+        assert!(resolve(None, None, None, cfg, &providers(), (None, None), None).is_err());
     }
 }

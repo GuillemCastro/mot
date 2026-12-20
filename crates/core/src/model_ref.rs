@@ -8,7 +8,7 @@ use std::str::FromStr;
 /// Only the first `/` separates the two, because model ids may contain slashes
 /// (`openrouter/anthropic/claude-sonnet-4` is provider `openrouter`, model
 /// `anthropic/claude-sonnet-4`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ModelRef {
     pub provider: String,
     pub model: String,

@@ -1,6 +1,6 @@
 //! Append-only JSONL session files: `<data_dir>/sessions/<id>.jsonl`.
 //!
-//! Line 1 is a header record, every further line one message. Each record is
+//! Line 1 is a header record, followed by message and model records. Each record is
 //! written with a single `write_all`, newline included, so a crash can only
 //! leave an unterminated tail; readers ignore it and `resume` truncates it.
 //! Writes are tiny page-cache appends and are deliberately synchronous.
@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::message::Message;
+use crate::{Message, ModelRef};
 
 const FORMAT_VERSION: u32 = 1;
 
@@ -104,6 +104,8 @@ pub struct SessionHeader {
 pub struct Session {
     pub header: SessionHeader,
     pub messages: Vec<Message>,
+    /// Last model selected in this session, if recorded.
+    pub model: Option<ModelRef>,
 }
 
 #[derive(Deserialize)]
@@ -111,6 +113,7 @@ pub struct Session {
 enum Record {
     Header(SessionHeader),
     Message(Message),
+    Model(ModelRef),
 }
 
 /// Borrowing twin of `Record` with the same wire format, to avoid cloning on write.
@@ -119,6 +122,7 @@ enum Record {
 enum RecordRef<'a> {
     Header(&'a SessionHeader),
     Message(&'a Message),
+    Model(&'a ModelRef),
 }
 
 pub struct SessionStore {
@@ -166,7 +170,7 @@ impl SessionStore {
             created_at,
             cwd: cwd.to_string_lossy().into_owned(),
         };
-        let mut writer = SessionWriter { file };
+        let mut writer = SessionWriter { file, model: None };
         writer.write_record(&RecordRef::Header(&header))?;
         Ok(writer)
     }
@@ -185,7 +189,11 @@ impl SessionStore {
         if valid_len < text.len() {
             file.set_len(valid_len as u64)?;
         }
-        Ok((session, SessionWriter { file }))
+        let writer = SessionWriter {
+            file,
+            model: session.model.clone(),
+        };
+        Ok((session, writer))
     }
 
     /// Remove a session file. A file that is already gone is not an error.
@@ -219,11 +227,21 @@ impl SessionStore {
 /// the caller picks the `SessionId` when it calls `SessionStore::create`.
 pub struct SessionWriter {
     file: File,
+    model: Option<ModelRef>,
 }
 
 impl SessionWriter {
     pub fn append(&mut self, message: &Message) -> Result<(), SessionError> {
         self.write_record(&RecordRef::Message(message))
+    }
+
+    /// Append the model selection only when it changes.
+    pub fn remember_model(&mut self, model: &ModelRef) -> Result<(), SessionError> {
+        if self.model.as_ref() != Some(model) {
+            self.write_record(&RecordRef::Model(model))?;
+            self.model = Some(model.clone());
+        }
+        Ok(())
     }
 
     fn write_record(&mut self, record: &RecordRef<'_>) -> Result<(), SessionError> {
@@ -239,6 +257,7 @@ impl SessionWriter {
 fn parse(text: &str) -> Result<(Session, usize), SessionError> {
     let mut header: Option<SessionHeader> = None;
     let mut messages = Vec::new();
+    let mut model = None;
     let mut valid_len = 0;
     for (i, line) in text.split_inclusive('\n').enumerate() {
         if !line.ends_with('\n') {
@@ -263,10 +282,23 @@ fn parse(text: &str) -> Result<(Session, usize), SessionError> {
                 }
                 messages.push(m);
             }
+            Record::Model(m) => {
+                if header.is_none() {
+                    return Err(SessionError::MissingHeader);
+                }
+                model = Some(m);
+            }
         }
     }
     let header = header.ok_or(SessionError::MissingHeader)?;
-    Ok((Session { header, messages }, valid_len))
+    Ok((
+        Session {
+            header,
+            messages,
+            model,
+        },
+        valid_len,
+    ))
 }
 
 #[cfg(test)]
