@@ -200,22 +200,15 @@ fn thinking_budget(level: ThinkingLevel) -> u32 {
     }
 }
 
-/// Claude 4.6 and later take `thinking: adaptive` plus an effort level, and
-/// treat budgeted thinking as optional (they often skip it). Older models need
-/// the budget. The version is read from ids like `claude-opus-4-6`,
-/// `claude-sonnet-5-5` or `claude-3-7-sonnet-20250219`; anything unrecognized
-/// (aliases, proxies) gets the budgeted form.
-fn supports_adaptive_thinking(model: &str) -> bool {
-    let mut version = model
-        .strip_prefix("claude-")
-        .into_iter()
-        .flat_map(|m| m.split('-'))
-        // Version parts are short numbers; dates are 8 digits.
-        .filter(|p| !p.is_empty() && p.len() <= 2 && p.bytes().all(|b| b.is_ascii_digit()))
-        .filter_map(|p| p.parse::<u32>().ok());
-    match (version.next(), version.next()) {
-        (Some(major), minor) => (major, minor.unwrap_or(0)) >= (4, 6),
-        _ => false,
+/// An empty effort list uses legacy budgeted thinking. For uncatalogued
+/// models, forward the requested effort without trying to infer support.
+fn adaptive_effort(model: &str, level: ThinkingLevel) -> Option<crate::effort::Effort> {
+    use crate::effort::{self, Effort};
+
+    let wanted = Effort::from(level);
+    match effort::lookup(super::catalog::MODELS, model, |m| m.id) {
+        Some(model) => wanted.clamp_to(model.efforts),
+        None => Some(wanted),
     }
 }
 
@@ -294,18 +287,15 @@ pub(super) fn build_body(
 
     let (thinking, output_config, max_tokens) = if request.thinking == ThinkingLevel::Off {
         (None, None, request.max_tokens.unwrap_or(default_max_tokens))
-    } else if supports_adaptive_thinking(request.model) {
-        let effort = match request.thinking {
-            ThinkingLevel::Low => "low",
-            ThinkingLevel::Medium => "medium",
-            _ => "high",
-        };
+    } else if let Some(effort) = adaptive_effort(request.model, request.thinking) {
         (
             Some(Thinking::Adaptive {
                 // Without this, newer models return thinking blocks with no text.
                 display: "summarized",
             }),
-            Some(OutputConfig { effort }),
+            Some(OutputConfig {
+                effort: effort.as_str(),
+            }),
             request.max_tokens.unwrap_or(default_max_tokens),
         )
     } else {
@@ -393,6 +383,7 @@ mod tests {
     fn thinking_levels_set_a_budget_and_leave_room_for_the_answer() {
         let msgs = [Message::user("hi")];
         let mut r = req(&msgs, &[]);
+        r.model = "claude-haiku-4-5";
         r.thinking = ThinkingLevel::Medium;
         let b = body(r);
         assert_eq!(
@@ -410,6 +401,7 @@ mod tests {
     fn thinking_budget_stays_below_an_explicit_max_tokens_or_is_dropped() {
         let msgs = [Message::user("hi")];
         let mut r = req(&msgs, &[]);
+        r.model = "claude-haiku-4-5";
         r.thinking = ThinkingLevel::High;
         r.max_tokens = Some(2000);
         let b = body(r);
@@ -447,39 +439,21 @@ mod tests {
     }
 
     #[test]
-    fn levels_above_high_are_sent_as_high() {
+    fn adaptive_effort_clamps_known_models_and_passes_through_unknown_models() {
         let msgs = [Message::user("hi")];
-        for model in ["claude-opus-4-7", "claude-haiku-4-5"] {
-            let mut r = req(&msgs, &[]);
-            r.model = model;
-            r.thinking = ThinkingLevel::High;
-            let high = body(r);
-            for level in [ThinkingLevel::XHigh, ThinkingLevel::Max] {
-                r.thinking = level;
-                assert_eq!(body(r), high, "{model} at {level}");
-            }
-        }
-    }
-
-    #[test]
-    fn older_and_unrecognized_models_keep_budgeted_thinking() {
-        let msgs = [Message::user("hi")];
-        for model in [
-            "claude-sonnet-4-5-20250929",
-            "claude-haiku-4-5",
-            "claude-3-7-sonnet-20250219",
-            "my-proxy-model",
+        for (model, level, want) in [
+            ("claude-sonnet-5-5", ThinkingLevel::XHigh, "xhigh"),
+            ("claude-sonnet-4-6-20260101", ThinkingLevel::XHigh, "high"),
+            ("claude-sonnet-4-6", ThinkingLevel::Max, "max"),
+            ("my-proxy-model", ThinkingLevel::XHigh, "xhigh"),
+            ("my-proxy-model", ThinkingLevel::Max, "max"),
         ] {
             let mut r = req(&msgs, &[]);
             r.model = model;
-            r.thinking = ThinkingLevel::Low;
+            r.thinking = level;
             let b = body(r);
-            assert_eq!(
-                b["thinking"],
-                json!({"type":"enabled","budget_tokens":1024}),
-                "{model}"
-            );
-            assert!(b.get("output_config").is_none(), "{model}");
+            assert_eq!(b["thinking"]["type"], "adaptive", "{model}");
+            assert_eq!(b["output_config"]["effort"], want, "{model}");
         }
     }
 

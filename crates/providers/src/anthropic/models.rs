@@ -55,6 +55,7 @@ pub(super) fn parse_page(body: &str) -> Result<ParsedPage, ProviderError> {
 pub(super) fn fallback_models() -> Vec<ModelInfo> {
     super::catalog::MODELS
         .iter()
+        .filter(|m| m.listed)
         .map(|m| ModelInfo {
             id: m.id.to_string(),
             display_name: m.name.to_string(),
