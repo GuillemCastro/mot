@@ -73,7 +73,7 @@ jobs:
         with:
           toolchain: stable
 
-      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         if: github.event_name == 'workflow_dispatch'
         with:
           tool: cargo-release,git-cliff
@@ -224,7 +224,7 @@ jobs:
           ref: refs/tags/${{ needs.prepare.outputs.tag }}
           fetch-depth: 0
 
-      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: git-cliff
 
