@@ -149,8 +149,6 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 | `mot logout --all` | Remove every provider's credentials. Conflicts with `provider`. |
 | `mot auth status` | Show each provider's credential source. Never prints secrets. |
 
-When resuming, `--model` overrides the session's last selected model. Sessions without a recorded model use the same defaults as new sessions: `config.toml` first, then the global last-used model from `state.json`.
-
 Exit codes: `0` success, `1` failure, `130` cancelled.
 
 </details>
