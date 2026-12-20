@@ -34,7 +34,6 @@ use providers::{NO_PROVIDERS, ProviderRegistry};
 use web::WebSearch;
 
 const DEFAULT_MAX_TURNS: u32 = 50;
-const DEFAULT_MAX_PARALLEL_TOOLS: usize = 8;
 
 /// mot: a fast, lightweight AI agent harness.
 ///
@@ -239,9 +238,7 @@ fn headless_mode(
     let mut config = Config::load()?;
     let providers = load_providers(&mut config)?;
     let mut runtime_state = runtime_state::RuntimeState::load(config::data_dir());
-    let max_parallel_tools = config
-        .max_parallel_tools
-        .unwrap_or(DEFAULT_MAX_PARALLEL_TOOLS);
+    let max_parallel_tools = config.max_parallel_tools;
     let (model, max_turns, thinking) = resolve(
         model,
         max_turns,
@@ -342,9 +339,7 @@ fn interactive_mode(
         })
         .transpose()?;
     let session_model = resume.as_ref().map(|(session, _)| &session.model);
-    let max_parallel_tools = config
-        .max_parallel_tools
-        .unwrap_or(DEFAULT_MAX_PARALLEL_TOOLS);
+    let max_parallel_tools = config.max_parallel_tools;
     let (model, max_turns, thinking) = resolve(
         model,
         max_turns,
@@ -471,9 +466,6 @@ fn resolve(
 ) -> Result<(Option<ModelRef>, u32, ThinkingLevel)> {
     if config.max_turns == Some(0) {
         bail!("config: max_turns must be at least 1");
-    }
-    if config.max_parallel_tools == Some(0) {
-        bail!("config: max_parallel_tools must be at least 1");
     }
     let model = if let Some(model) = cli_model {
         Some(providers.check_model(&model, "--model")?)
@@ -782,15 +774,6 @@ mod tests {
     fn zero_max_turns_in_config_is_rejected() {
         let cfg = Config {
             max_turns: Some(0),
-            ..Config::default()
-        };
-        assert!(resolve(None, None, None, cfg, &providers(), (None, None), None).is_err());
-    }
-
-    #[test]
-    fn zero_max_parallel_tools_in_config_is_rejected() {
-        let cfg = Config {
-            max_parallel_tools: Some(0),
             ..Config::default()
         };
         assert!(resolve(None, None, None, cfg, &providers(), (None, None), None).is_err());

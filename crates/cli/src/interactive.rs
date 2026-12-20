@@ -25,7 +25,7 @@ pub struct Options {
     /// `None` until a model has been selected.
     pub model: Option<ModelRef>,
     pub max_turns: u32,
-    pub max_parallel_tools: usize,
+    pub max_parallel_tools: std::num::NonZeroUsize,
     pub thinking: ThinkingLevel,
     pub system: Option<String>,
     /// Project instructions seeding every new session, right after the system prompt.

@@ -1,6 +1,7 @@
 //! The headless agent loop: stream a response, run requested tools, repeat.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 
@@ -22,6 +23,9 @@ use crate::registry::ToolRegistry;
 use crate::session::SessionId;
 use crate::tool::{Access, Tool, ToolContext, ToolError, ToolSpec};
 
+/// Default for [`AgentConfig::max_parallel_tools`].
+pub const DEFAULT_MAX_PARALLEL_TOOLS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+
 /// Fixed for the agent's lifetime.
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -34,8 +38,8 @@ pub struct AgentConfig {
     /// When old tool results are elided from the history sent to the model.
     pub prune: PrunePolicy,
     /// Tool calls from one response that may execute at once. Calls waiting
-    /// on a conflicting call don't count. Zero is treated as one.
-    pub max_parallel_tools: usize,
+    /// on a conflicting call don't count.
+    pub max_parallel_tools: NonZeroUsize,
 }
 
 impl AgentConfig {
@@ -46,7 +50,7 @@ impl AgentConfig {
             max_turns: 50,
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             prune: PrunePolicy::default(),
-            max_parallel_tools: 8,
+            max_parallel_tools: DEFAULT_MAX_PARALLEL_TOOLS,
         }
     }
 }
@@ -398,7 +402,7 @@ impl AgentLoop {
                 } = job;
                 self.run_call(index, call, tool, &ctx).await
             })
-            .buffer_unordered(self.config.max_parallel_tools.max(1))
+            .buffer_unordered(self.config.max_parallel_tools.get())
             .collect()
             .await;
         results.sort_unstable_by_key(|(index, _)| *index);

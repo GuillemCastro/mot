@@ -19,7 +19,7 @@ pub struct Options {
     pub prompt: String,
     pub model: ModelRef,
     pub max_turns: u32,
-    pub max_parallel_tools: usize,
+    pub max_parallel_tools: std::num::NonZeroUsize,
     pub thinking: ThinkingLevel,
     pub system: Option<String>,
     /// Project instructions, sent before the prompt.
@@ -298,7 +298,7 @@ mod tests {
             prompt: "hi".into(),
             model: ModelRef::new("test", "m"),
             max_turns: 5,
-            max_parallel_tools: 8,
+            max_parallel_tools: mot_core::DEFAULT_MAX_PARALLEL_TOOLS,
             thinking: ThinkingLevel::Off,
             system: None,
             context: None,
