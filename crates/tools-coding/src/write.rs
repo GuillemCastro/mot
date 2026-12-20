@@ -30,6 +30,13 @@ struct Input {
 
 #[async_trait]
 impl Tool for WriteTool {
+    async fn mutation_key(
+        &self,
+        input: &Value,
+        cwd: &std::path::Path,
+    ) -> Result<Option<std::path::PathBuf>, ToolError> {
+        Workspace::mutation_key(input, cwd, self.config.allow_outside_cwd).await
+    }
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "write".into(),

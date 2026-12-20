@@ -13,6 +13,21 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    pub(crate) async fn mutation_key(
+        input: &serde_json::Value,
+        cwd: &Path,
+        allow_outside: bool,
+    ) -> Result<Option<PathBuf>, ToolError> {
+        let Some(path) = input.get("path").and_then(serde_json::Value::as_str) else {
+            // The tool's argument parser will reject the missing or invalid path.
+            return Ok(None);
+        };
+        Self::new(cwd, allow_outside)
+            .await?
+            .resolve(path)
+            .await
+            .map(Some)
+    }
     pub async fn new(cwd: &Path, allow_outside: bool) -> Result<Self, ToolError> {
         let root = tokio::fs::canonicalize(cwd).await.map_err(|e| {
             ToolError::Failed(format!(
@@ -133,6 +148,35 @@ mod tests {
 
     async fn ws(dir: &Path, allow: bool) -> Workspace {
         Workspace::new(dir, allow).await.unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_and_write_share_a_key_for_aliases_of_a_new_file() {
+        use mot_core::Tool;
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("real")).unwrap();
+        std::os::unix::fs::symlink("real", dir.path().join("alias")).unwrap();
+        let config = Arc::new(crate::CodingConfig::default());
+        let edit = crate::edit::EditTool::new(config.clone());
+        let write = crate::write::WriteTool::new(config);
+        let write_key = write
+            .mutation_key(&json!({"path": "./real/new.txt"}), dir.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            write_key,
+            Some(ws(dir.path(), false).await.root().join("real/new.txt"))
+        );
+        assert_eq!(
+            edit.mutation_key(&json!({"path": "alias/new.txt"}), dir.path())
+                .await
+                .unwrap(),
+            write_key,
+        );
     }
 
     #[tokio::test]

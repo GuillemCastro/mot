@@ -87,9 +87,21 @@ impl ToolContext {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
 
+    /// An optional scheduling key for a mutation. Calls with the same key run
+    /// in model order. Return the resolved target so path aliases share a key.
+    /// A resolution error fails the call without executing it.
+    async fn mutation_key(
+        &self,
+        _input: &Value,
+        _cwd: &std::path::Path,
+    ) -> Result<Option<PathBuf>, ToolError> {
+        Ok(None)
+    }
+
     /// Run the tool. `Ok` text and `Err` display text are both returned to the
-    /// model; only `Err` is flagged `is_error`. Implementations should honor
-    /// `ctx.cancel`; the loop also drops the future on cancellation.
+    /// model; only `Err` is flagged `is_error`. Calls may overlap, including
+    /// calls to the same instance. Implementations should honor `ctx.cancel`.
+    /// The loop also drops the future on cancellation.
     async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError>;
 
     /// Like [`Tool::execute`], for tools that can return images. The agent
