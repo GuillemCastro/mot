@@ -1,6 +1,7 @@
 //! Anthropic Messages API (`/v1/messages`, SSE streaming).
 
 pub(crate) mod auth;
+mod catalog;
 mod models;
 // The login half is used by `auth_flow`, which needs both features.
 #[cfg_attr(not(feature = "openai"), allow(dead_code))]

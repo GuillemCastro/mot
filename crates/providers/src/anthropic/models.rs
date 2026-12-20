@@ -52,33 +52,15 @@ pub(super) fn parse_page(body: &str) -> Result<ParsedPage, ProviderError> {
     Ok(ParsedPage { models, next })
 }
 
-/// Curated list used when the live endpoint cannot be reached or is rejected.
-/// Taken from the live listing; update when new model families ship.
-/// `(id, display name, context window, max output)`
-const FALLBACK: [(&str, &str, u32, u32); 7] = [
-    ("claude-fable-5-2", "Claude Fable 5.2", 1_000_000, 128_000),
-    ("claude-opus-5-5", "Claude Opus 5.5", 1_000_000, 128_000),
-    ("claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000, 128_000),
-    ("claude-haiku-5-5", "Claude Haiku 5.5", 1_000_000, 128_000),
-    ("claude-opus-4-8", "Claude Opus 4.8", 1_000_000, 128_000),
-    ("claude-sonnet-4-6", "Claude Sonnet 4.6", 1_000_000, 128_000),
-    (
-        "claude-haiku-4-5-20251001",
-        "Claude Haiku 4.5",
-        200_000,
-        64_000,
-    ),
-];
-
 pub(super) fn fallback_models() -> Vec<ModelInfo> {
-    FALLBACK
+    super::catalog::MODELS
         .iter()
-        .map(|&(id, name, ctx, out)| ModelInfo {
-            id: id.to_string(),
-            display_name: name.to_string(),
+        .map(|m| ModelInfo {
+            id: m.id.to_string(),
+            display_name: m.name.to_string(),
             provider: PROVIDER.to_string(),
-            context_window: Some(ctx),
-            max_output_tokens: Some(out),
+            context_window: Some(m.context),
+            max_output_tokens: Some(m.max_output),
         })
         .collect()
 }
