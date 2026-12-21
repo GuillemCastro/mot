@@ -54,12 +54,16 @@ pub fn spinner(frame: usize) -> &'static str {
     SPINNER[frame % SPINNER.len()]
 }
 
-/// Entries that sit directly under each other without a blank row between.
+/// Whether an entry can sit flush against a neighbor that can too. Two
+/// adjacent entries get a blank row between them unless both are compact, so
+/// an entry that is not compact (an answer, thinking, a titled output box)
+/// gets a blank row on both sides.
 fn compact(entry: &Entry) -> bool {
-    matches!(
-        entry.kind,
-        Kind::Tool(_) | Kind::Thinking(_) | Kind::Notice { .. }
-    )
+    match &entry.kind {
+        Kind::Tool(t) => box_title(t).is_none(),
+        Kind::Notice { .. } => true,
+        _ => false,
+    }
 }
 
 /// Still changing: a streaming answer or thinking block, or a running tool.
@@ -139,7 +143,8 @@ fn block(
     }
     let lines = &cache.entries[&entry.id].lines;
     let mut out = Vec::with_capacity(lines.len() + 1);
-    if idx > 0 && !(compact(&state.entries[idx - 1]) && compact(entry)) {
+    let prev = idx.checked_sub(1).map(|i| &state.entries[i]);
+    if prev.is_some_and(|p| !(compact(p) && compact(entry))) {
         out.push(Line::default());
     }
     out.extend(lines.iter().cloned());
@@ -990,6 +995,37 @@ mod tests {
         s.apply(AgentEvent::ThinkingDelta(String::new()));
         let lines = entry_lines(&s.entries[0], 40, 0, false);
         assert_eq!(text(&lines), ["✻ thinking"]);
+    }
+
+    #[test]
+    fn thinking_is_spaced_from_tool_calls() {
+        let mut s = state();
+        tool_done(&mut s, "a", "read", json!({"path": "x"}), "", false);
+        s.apply(AgentEvent::ThinkingDelta("hmm".into()));
+        tool_done(&mut s, "b", "read", json!({"path": "y"}), "", false);
+        let t = full(&s);
+        assert_eq!(t[1], "", "{t:?}");
+        assert!(t[2].ends_with("thinking"), "{t:?}");
+        assert_eq!(t[t.len() - 2], "", "{t:?}");
+    }
+
+    #[test]
+    fn titled_boxes_get_a_blank_row_on_both_sides() {
+        let mut s = state();
+        tool_done(&mut s, "a", "bash", json!({"command": "ls"}), "x", false);
+        let input = json!({"command": "ls", "description": "List files"});
+        tool_done(&mut s, "b", "bash", input, "x", false);
+        s.apply(AgentEvent::ThinkingDelta("hmm".into()));
+        let t = full(&s);
+        // Header, blank, titled box, blank, thinking. Untitled boxes stay compact.
+        assert!(t[1].starts_with("  ╭──"), "{t:?}");
+        let second = t.iter().rposition(|l| l.contains("[bash]")).unwrap();
+        assert_eq!(t[second - 1], "", "{t:?}");
+        assert_eq!(t[second + 1], "", "{t:?}");
+        assert!(t[second + 2].starts_with("  ╭─ List files"), "{t:?}");
+        let think = t.iter().position(|l| l.ends_with("thinking")).unwrap();
+        assert_eq!(t[think - 1], "", "{t:?}");
+        assert!(t[think - 2].starts_with("  ╰"), "{t:?}");
     }
 
     /// Rows of a boxed preview, without the indent and border characters.
