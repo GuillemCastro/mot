@@ -22,7 +22,6 @@ pub fn dim() -> Style {
 }
 
 /// Render `text` into lines no wider than `width` columns.
-#[cfg(test)]
 pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     render_held(text, width).0
 }
@@ -457,8 +456,12 @@ pub fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
                 lit.extend(std::iter::repeat_n('`', ticks));
                 i += ticks;
             }
-            '*' if chars.get(i + 1) == Some(&'*') => {
-                if let Some(end) = find_pair(&chars, i + 2, "**") {
+            '*' | '_' if chars.get(i + 1) == Some(&c) => {
+                // `__` inside words (snake__case) is not emphasis.
+                let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
+                let next = chars.get(i + 2).copied();
+                let opens = !(c == '_' && prev_alnum) && next.is_some_and(|n| !n.is_whitespace());
+                if opens && let Some(end) = find_double_closer(&chars, i + 2, c) {
                     flush(&mut lit, &mut spans);
                     let body: String = chars[i + 2..end].iter().collect();
                     // Bold gets its own color, unless the context (a heading)
@@ -472,7 +475,8 @@ pub fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
                     i = end + 2;
                     continue;
                 }
-                lit.push_str("**");
+                lit.push(c);
+                lit.push(c);
                 i += 2;
             }
             '*' | '_' => {
@@ -533,10 +537,28 @@ fn find_run(chars: &[char], from: usize, ch: char, n: usize) -> Option<usize> {
     None
 }
 
-/// Index of the closing `pat` with non-empty content before it.
-fn find_pair(chars: &[char], from: usize, pat: &str) -> Option<usize> {
-    let p: Vec<char> = pat.chars().collect();
-    (from + 1..chars.len().saturating_sub(p.len() - 1)).find(|&i| chars[i..i + p.len()] == p[..])
+/// Closing `**`/`__` with non-empty content before it, not preceded by
+/// whitespace. In a longer run (`***`) the last two markers close, so
+/// `***text***` is bold around italic. A closing `__` must not be followed by
+/// an alphanumeric.
+fn find_double_closer(chars: &[char], from: usize, marker: char) -> Option<usize> {
+    let mut i = from + 1;
+    while i < chars.len() {
+        if chars[i] != marker {
+            i += 1;
+            continue;
+        }
+        let run = chars[i..].iter().take_while(|&&x| x == marker).count();
+        let end = i + run;
+        let ok = run >= 2
+            && !chars[i - 1].is_whitespace()
+            && !(marker == '_' && chars.get(end).is_some_and(|n| n.is_alphanumeric()));
+        if ok {
+            return Some(end - 2);
+        }
+        i = end;
+    }
+    None
 }
 
 /// Closing single-char emphasis marker: not preceded by whitespace and, for
@@ -749,6 +771,25 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::BOLD)
         );
+    }
+
+    #[test]
+    fn underscores_and_triple_markers_follow_standard_markdown() {
+        let m = |lines: &[Line<'static>], s: &str| style_of(lines, s).add_modifier;
+        let lines = render("__strong__ and _it_ and ***both*** and ___also___", 80);
+        assert!(m(&lines, "strong").contains(Modifier::BOLD));
+        assert!(m(&lines, "it").contains(Modifier::ITALIC));
+        for s in ["both", "also"] {
+            assert!(
+                m(&lines, s).contains(Modifier::BOLD | Modifier::ITALIC),
+                "{s}"
+            );
+        }
+        assert_eq!(plain(&lines)[0], "strong and it and both and also");
+
+        // Intraword double underscores stay literal.
+        let lines = render("call __init__ or snake__case__name", 80);
+        assert_eq!(plain(&lines)[0], "call init or snake__case__name");
     }
 
     #[test]
