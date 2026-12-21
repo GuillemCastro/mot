@@ -448,6 +448,8 @@ fn boxed(
     let top = match title.filter(|t| !t.is_empty()) {
         // `╭─ title ──╮`: the title takes the rule's place, keeping the width.
         Some(t) if box_w >= 8 => {
+            // A blank line keeps the title from crowding the tool header.
+            out.push(Line::default());
             let t = truncate(t, box_w - 6);
             let fill = (box_w - 5).saturating_sub(t.width());
             vec![
@@ -578,29 +580,33 @@ fn tool_lines(t: &ToolEntry, width: usize, frame: usize) -> Vec<Line<'static>> {
                 DIFF_PREVIEW,
                 None,
             ),
-            "bash" | "grep" if !output.is_empty() => {
-                let arg = |k: &str| t.input.get(k).and_then(|c| c.as_str());
-                // The model's stated description, else the script the command runs.
-                let title = (t.name == "bash")
-                    .then(|| {
-                        arg("description")
-                            .map(|i| i.lines().next().unwrap_or("").trim())
-                            .filter(|i| !i.is_empty())
-                            .or_else(|| arg("command").and_then(executed_file))
-                    })
-                    .flatten();
-                boxed(
-                    &mut out,
-                    &styled_lines(output, &|_| dim()),
-                    width,
-                    OUTPUT_PREVIEW,
-                    title,
-                )
-            }
+            "bash" | "grep" if !output.is_empty() => boxed(
+                &mut out,
+                &styled_lines(output, &|_| dim()),
+                width,
+                OUTPUT_PREVIEW,
+                box_title(t),
+            ),
             _ => {}
         },
     }
     out
+}
+
+/// The title of a finished `bash` call's output box: the model's stated
+/// description, else the script the command runs.
+fn box_title(t: &ToolEntry) -> Option<&str> {
+    if t.name != "bash"
+        || t.status != ToolStatus::Ok
+        || t.output.as_deref().unwrap_or("").is_empty()
+    {
+        return None;
+    }
+    let arg = |k: &str| t.input.get(k).and_then(|c| c.as_str());
+    arg("description")
+        .map(|d| d.lines().next().unwrap_or("").trim())
+        .filter(|d| !d.is_empty())
+        .or_else(|| arg("command").and_then(executed_file))
 }
 
 /// Interpreters whose first non-flag argument is the script they run.
@@ -1008,7 +1014,12 @@ mod tests {
             .iter()
             .position(|l| l.starts_with("  ╰"))
             .expect("bottom border");
-        assert_eq!(top, 1, "the box sits right under the header: {t:?}");
+        // Right under the header, or one blank line below it when titled.
+        let gap = t[top].starts_with("  ╭─ ");
+        assert_eq!(top, 1 + gap as usize, "box placement: {t:?}");
+        if gap {
+            assert!(t[1].is_empty(), "{t:?}");
+        }
         assert_eq!(bottom, t.len() - 1);
         for row in &t[top..=bottom] {
             assert_eq!(row.chars().count(), width, "uniform width: {row:?}");
@@ -1144,7 +1155,7 @@ mod tests {
         );
         let t = text(&entry_lines(&s.entries[0], 40, 0, false));
         assert_boxed(&t, 40);
-        assert!(t[1].starts_with("  ╭─ tools/gen.py ─"), "{t:?}");
+        assert!(t[2].starts_with("  ╭─ tools/gen.py ─"), "{t:?}");
 
         let mut s = state();
         tool_done(
@@ -1165,7 +1176,7 @@ mod tests {
         let t = text(&entry_lines(&s.entries[0], 40, 0, false));
         assert_boxed(&t, 40);
         assert!(t[0].contains("[bash] ./ci.sh"), "{t:?}");
-        assert!(t[1].starts_with("  ╭─ Run the CI checks ─"), "{t:?}");
+        assert!(t[2].starts_with("  ╭─ Run the CI checks ─"), "{t:?}");
     }
 
     #[test]
