@@ -411,7 +411,13 @@ fn output_meta(output: &str) -> String {
 /// Tool output in a rounded box, indented under the tool header so it reads
 /// as part of the call rather than the conversation. At most `max` content
 /// rows, then a dim `… +K more lines` for the source lines that did not fit.
-fn boxed(out: &mut Vec<Line<'static>>, source: &[(String, Style)], width: usize, max: usize) {
+fn boxed(
+    out: &mut Vec<Line<'static>>,
+    source: &[(String, Style)],
+    width: usize,
+    max: usize,
+    title: Option<&str>,
+) {
     if source.is_empty() {
         return;
     }
@@ -439,10 +445,21 @@ fn boxed(out: &mut Vec<Line<'static>>, source: &[(String, Style)], width: usize,
 
     let border = dim();
     let rule = "─".repeat(box_w - 2);
-    out.push(Line::from(vec![
-        Span::raw(indent),
-        Span::styled(format!("╭{rule}╮"), border),
-    ]));
+    let top = match title.filter(|t| !t.is_empty()) {
+        // `╭─ title ──╮`: the title takes the rule's place, keeping the width.
+        Some(t) if box_w >= 8 => {
+            let t = truncate(t, box_w - 6);
+            let fill = (box_w - 5).saturating_sub(t.width());
+            vec![
+                Span::raw(indent),
+                Span::styled("╭─ ", border),
+                Span::styled(t, Style::new().fg(Color::Cyan)),
+                Span::styled(format!(" {}╮", "─".repeat(fill)), border),
+            ]
+        }
+        _ => vec![Span::raw(indent), Span::styled(format!("╭{rule}╮"), border)],
+    };
+    out.push(Line::from(top));
     for (text, style) in rows {
         let pad = inner.saturating_sub(text.width());
         out.push(Line::from(vec![
@@ -549,21 +566,85 @@ fn tool_lines(t: &ToolEntry, width: usize, frame: usize) -> Vec<Line<'static>> {
             &styled_lines(output, &|_| Style::new().fg(Color::Red)),
             width,
             ERROR_PREVIEW,
+            None,
         ),
         ToolStatus::Error => {}
         ToolStatus::Ok => match t.name.as_str() {
-            "edit" => boxed(&mut out, &edit_hunk(output), width, DIFF_PREVIEW),
-            "write" => boxed(&mut out, &written_content(&t.input), width, DIFF_PREVIEW),
-            "bash" | "grep" if !output.is_empty() => boxed(
+            "edit" => boxed(&mut out, &edit_hunk(output), width, DIFF_PREVIEW, None),
+            "write" => boxed(
                 &mut out,
-                &styled_lines(output, &|_| dim()),
+                &written_content(&t.input),
                 width,
-                OUTPUT_PREVIEW,
+                DIFF_PREVIEW,
+                None,
             ),
+            "bash" | "grep" if !output.is_empty() => {
+                let arg = |k: &str| t.input.get(k).and_then(|c| c.as_str());
+                // The model's stated description, else the script the command runs.
+                let title = (t.name == "bash")
+                    .then(|| {
+                        arg("description")
+                            .map(|i| i.lines().next().unwrap_or("").trim())
+                            .filter(|i| !i.is_empty())
+                            .or_else(|| arg("command").and_then(executed_file))
+                    })
+                    .flatten();
+                boxed(
+                    &mut out,
+                    &styled_lines(output, &|_| dim()),
+                    width,
+                    OUTPUT_PREVIEW,
+                    title,
+                )
+            }
             _ => {}
         },
     }
     out
+}
+
+/// Interpreters whose first non-flag argument is the script they run.
+const INTERPRETERS: &[&str] = &[
+    "python", "python3", "node", "deno", "bun", "bash", "sh", "zsh", "fish", "ruby", "perl", "php",
+    "lua", "Rscript", "pwsh", "tsx", "ts-node",
+];
+
+/// The script file a shell command executes, if it runs one: `./build.sh`,
+/// `python3 tools/gen.py --fast`, `FOO=1 node app.js`. `None` for other commands.
+fn executed_file(command: &str) -> Option<&str> {
+    let first = command.lines().next()?;
+    let mut words = first
+        .split_whitespace()
+        .skip_while(|w| w.contains('=') && !w.starts_with('-'));
+    let head = words.next()?;
+    let looks_like_file = |w: &str| {
+        !w.starts_with('-')
+            && !w.contains(['|', '&', ';', '>', '<', '$', '`', '\'', '"'])
+            && w.rsplit('/').next().is_some_and(|base| base.contains('.'))
+    };
+    // A relative path is a script by itself. An absolute one may be an
+    // interpreter (`/usr/bin/python3 x.py`), so only stop on a script name.
+    if head.starts_with("./") || head.starts_with("../") {
+        return Some(head);
+    }
+    if head.starts_with('/') && looks_like_file(head) {
+        return Some(head);
+    }
+    let interp = head.rsplit('/').next()?;
+    let interp = interp.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if !INTERPRETERS.contains(&interp) && !INTERPRETERS.contains(&head) {
+        return None;
+    }
+    // `python -m foo` and `bash -c '...'` run no file.
+    for w in words {
+        if w == "-m" || w == "-c" || w == "-e" {
+            return None;
+        }
+        if !w.starts_with('-') {
+            return looks_like_file(w).then_some(w);
+        }
+    }
+    None
 }
 
 fn name_style_len(name: &str) -> usize {
@@ -1048,6 +1129,59 @@ mod tests {
         let mut s = state();
         tool_done(&mut s, "a", "bash", json!({"command": "true"}), "", false);
         assert_eq!(entry_lines(&s.entries[0], 40, 0, false).len(), 1);
+    }
+
+    #[test]
+    fn executed_scripts_title_the_output_box() {
+        let mut s = state();
+        tool_done(
+            &mut s,
+            "a",
+            "bash",
+            json!({"command": "python3 tools/gen.py --fast"}),
+            "ok",
+            false,
+        );
+        let t = text(&entry_lines(&s.entries[0], 40, 0, false));
+        assert_boxed(&t, 40);
+        assert!(t[1].starts_with("  ╭─ tools/gen.py ─"), "{t:?}");
+
+        let mut s = state();
+        tool_done(
+            &mut s,
+            "a",
+            "bash",
+            json!({"command": "ls -la"}),
+            "ok",
+            false,
+        );
+        let t = text(&entry_lines(&s.entries[0], 40, 0, false));
+        assert!(t[1].starts_with("  ╭──"), "{t:?}");
+
+        // The stated description wins over the script name.
+        let mut s = state();
+        let input = json!({"command": "./ci.sh", "description": "Run the CI checks"});
+        tool_done(&mut s, "a", "bash", input, "ok", false);
+        let t = text(&entry_lines(&s.entries[0], 40, 0, false));
+        assert_boxed(&t, 40);
+        assert!(t[0].contains("[bash] ./ci.sh"), "{t:?}");
+        assert!(t[1].starts_with("  ╭─ Run the CI checks ─"), "{t:?}");
+    }
+
+    #[test]
+    fn executed_file_finds_the_script_a_command_runs() {
+        for (cmd, want) in [
+            ("./build.sh --release", Some("./build.sh")),
+            ("FOO=1 node app.js", Some("app.js")),
+            ("/usr/bin/python3 -u x.py", Some("x.py")),
+            ("bash scripts/ci.sh", Some("scripts/ci.sh")),
+            ("python -m pytest", None),
+            ("bash -c 'echo hi'", None),
+            ("cargo test", None),
+            ("ls src", None),
+        ] {
+            assert_eq!(executed_file(cmd), want, "{cmd}");
+        }
     }
 
     #[test]
