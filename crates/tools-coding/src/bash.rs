@@ -68,6 +68,7 @@ impl Tool for BashTool {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Shell command to run"},
+                    "description": {"type": "string", "description": "What the command is for, in a few words (e.g. \"Run unit tests\"). Shown to the user as the title of the output"},
                     "timeout_secs": {"type": "integer", "minimum": 1, "description": "Timeout in seconds"}
                 },
                 "required": ["command"]
