@@ -18,7 +18,6 @@ mod read;
 mod walk;
 mod write;
 
-#[cfg(unix)]
 mod bash;
 
 #[cfg(test)]
@@ -32,7 +31,6 @@ use mot_core::{ToolError, ToolRegistry};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-#[cfg(unix)]
 pub use bash::BashTool;
 pub use edit::EditTool;
 pub use glob::GlobTool;
@@ -87,7 +85,6 @@ pub fn register_coding_tools_with(registry: &mut ToolRegistry, config: CodingCon
     registry.register(Arc::new(WriteTool::new(config.clone())));
     registry.register(Arc::new(GrepTool::new(config.clone())));
     registry.register(Arc::new(GlobTool::new(config.clone())));
-    #[cfg(unix)]
     registry.register(Arc::new(BashTool::new(config)));
 }
 

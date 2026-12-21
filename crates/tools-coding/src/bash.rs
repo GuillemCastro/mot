@@ -1,12 +1,13 @@
 //! `bash`: run a shell command in its own process group.
 //!
+//! On Unix the command runs under `/bin/sh -c`. On Windows it runs under
+//! Windows PowerShell (`powershell.exe -NoProfile -NonInteractive -Command`).
+//!
 //! stdout and stderr share one pipe, so output arrives interleaved in the
 //! order the command produced it. On timeout, cancellation, or if the
-//! tool call is dropped mid-run, the whole process group is killed.
+//! tool call is dropped mid-run, the whole process group (process tree on
+//! Windows) is killed.
 
-use std::fs::File;
-use std::os::fd::OwnedFd;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
@@ -17,9 +18,7 @@ use async_trait::async_trait;
 use mot_core::{Tool, ToolContext, ToolError, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::unix::pipe::Receiver;
-use tokio::process::Command;
+use tokio::io::AsyncWriteExt;
 
 use crate::CodingConfig;
 
@@ -52,10 +51,11 @@ impl Tool for BashTool {
             description: format!(
                 "Run programs: builds, tests, git, package managers. NOT for reading, searching, \
                  listing or editing files; use read/grep/glob/edit/write instead of \
-                 cat/head/tail/sed/awk/ls/find/grep and redirects. Runs `/bin/sh -c` in the \
+                 cat/head/tail/sed/awk/ls/find/grep and redirects. Runs `{}` in the \
                  working directory; stdout and stderr are combined in order. Non-zero exit, \
                  timeout (default {}s) and cancellation are reported as errors; the whole \
                  process group is killed on timeout. Very long output keeps only its last part{}.",
+                SHELL_DESCRIPTION,
                 self.config.bash_timeout.as_secs(),
                 if self.config.bash_spill_dir.is_some() {
                     " and the full output is saved to the file named in the truncation notice \
@@ -92,14 +92,11 @@ impl Tool for BashTool {
         let spawn_err = |e: std::io::Error| ToolError::Failed(format!("cannot start shell: {e}"));
         let (reader, writer) = std::io::pipe().map_err(spawn_err)?;
         let writer_err = writer.try_clone().map_err(spawn_err)?;
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(&input.command)
-            .current_dir(&ctx.cwd)
+        let mut cmd = shell_command(&input.command);
+        cmd.current_dir(&ctx.cwd)
             .stdin(Stdio::null())
             .stdout(writer)
             .stderr(writer_err)
-            .process_group(0)
             .kill_on_drop(true);
         let mut child = cmd.spawn().map_err(spawn_err)?;
         // `cmd` owns our copies of the pipe's write end; without this the
@@ -108,7 +105,7 @@ impl Tool for BashTool {
         // Declared after `child` so it drops first, while the shell is still
         // unreaped and its pid still names the group.
         let mut guard = GroupGuard(child.id());
-        let mut rx = Receiver::from_file(File::from(OwnedFd::from(reader))).map_err(spawn_err)?;
+        let mut rx = OutputPipe::new(reader).map_err(spawn_err)?;
 
         let mut capture = Capture::new(
             self.config.bash_max_output,
@@ -177,14 +174,6 @@ enum End {
     Cancelled,
 }
 
-fn exit_trailer(status: ExitStatus) -> String {
-    match (status.code(), status.signal()) {
-        (Some(code), _) => format!("[exit code {code}]"),
-        (None, Some(sig)) => format!("[killed by signal {sig}]"),
-        _ => "[exited abnormally]".into(),
-    }
-}
-
 fn with_trailer(mut output: String, trailer: &str) -> String {
     if !output.is_empty() && !output.ends_with('\n') {
         output.push('\n');
@@ -195,7 +184,7 @@ fn with_trailer(mut output: String, trailer: &str) -> String {
 
 /// Collect what is still buffered in the pipe, stopping at EOF or after
 /// `DRAIN_IDLE` without data (a background child may hold the pipe open).
-async fn drain(rx: &mut Receiver, capture: &mut Capture, buf: &mut [u8]) {
+async fn drain(rx: &mut OutputPipe, capture: &mut Capture, buf: &mut [u8]) {
     while let Ok(Ok(n)) = tokio::time::timeout(DRAIN_IDLE, rx.read(buf)).await {
         if n == 0 {
             break;
@@ -225,11 +214,161 @@ impl Drop for GroupGuard {
     }
 }
 
-fn kill_group(pgid: u32) {
-    // SAFETY: plain syscall; the group was created by `process_group(0)` so
-    // `pgid` is the shell's pid, which is still unreaped (hence not reused).
-    unsafe {
-        libc::kill(-(pgid as libc::pid_t), libc::SIGKILL);
+#[cfg(unix)]
+use unix::*;
+#[cfg(windows)]
+use windows::*;
+
+#[cfg(unix)]
+mod unix {
+    use std::fs::File;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    use tokio::io::AsyncReadExt;
+    use tokio::net::unix::pipe::Receiver;
+    use tokio::process::Command;
+
+    pub(super) const SHELL_DESCRIPTION: &str = "/bin/sh -c";
+
+    /// The shell, leading its own process group so it can be killed whole.
+    pub(super) fn shell_command(command: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(command).process_group(0);
+        cmd
+    }
+
+    /// Async read side of the combined stdout/stderr pipe.
+    pub(super) struct OutputPipe(Receiver);
+
+    impl OutputPipe {
+        pub(super) fn new(reader: std::io::PipeReader) -> std::io::Result<Self> {
+            Receiver::from_file(File::from(OwnedFd::from(reader))).map(Self)
+        }
+
+        /// Cancel-safe: no data is lost if the future is dropped.
+        pub(super) async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf).await
+        }
+    }
+
+    pub(super) fn exit_trailer(status: ExitStatus) -> String {
+        match (status.code(), status.signal()) {
+            (Some(code), _) => format!("[exit code {code}]"),
+            (None, Some(sig)) => format!("[killed by signal {sig}]"),
+            _ => "[exited abnormally]".into(),
+        }
+    }
+
+    pub(super) fn kill_group(pgid: u32) {
+        // SAFETY: plain syscall; the group was created by `process_group(0)` so
+        // `pgid` is the shell's pid, which is still unreaped (hence not reused).
+        unsafe {
+            libc::kill(-(pgid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::io::Read;
+    use std::process::ExitStatus;
+
+    use tokio::process::Command;
+    use tokio::sync::mpsc;
+
+    pub(super) const SHELL_DESCRIPTION: &str = "powershell.exe -NoProfile -NonInteractive -Command";
+
+    /// Keeps the shell (and `taskkill`) from opening a console window.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    pub(super) fn shell_command(command: &str) -> Command {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+        ])
+        .arg(command)
+        .creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+
+    /// Read side of the combined pipe. Anonymous pipes cannot be polled on
+    /// Windows, so a plain thread reads them and forwards chunks.
+    pub(super) struct OutputPipe {
+        rx: mpsc::Receiver<Vec<u8>>,
+        pending: Vec<u8>,
+        offset: usize,
+    }
+
+    impl OutputPipe {
+        pub(super) fn new(mut reader: std::io::PipeReader) -> std::io::Result<Self> {
+            let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
+            // A thread, not `spawn_blocking`: a background child holding the
+            // pipe open must not keep the runtime from shutting down.
+            std::thread::Builder::new()
+                .name("mot-bash-reader".into())
+                .spawn(move || {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    loop {
+                        match reader.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                })?;
+            Ok(Self {
+                rx,
+                pending: Vec::new(),
+                offset: 0,
+            })
+        }
+
+        /// Cancel-safe: `recv` is, and leftovers stay in `pending`.
+        pub(super) async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.offset >= self.pending.len() {
+                match self.rx.recv().await {
+                    Some(chunk) => {
+                        self.pending = chunk;
+                        self.offset = 0;
+                    }
+                    None => return Ok(0),
+                }
+            }
+            let n = buf.len().min(self.pending.len() - self.offset);
+            buf[..n].copy_from_slice(&self.pending[self.offset..self.offset + n]);
+            self.offset += n;
+            Ok(n)
+        }
+    }
+
+    pub(super) fn exit_trailer(status: ExitStatus) -> String {
+        match status.code() {
+            Some(code) => format!("[exit code {code}]"),
+            None => "[exited abnormally]".into(),
+        }
+    }
+
+    /// Kill the shell and every process it started. The shell is unreaped
+    /// while we hold its handle, so its pid is not reused.
+    pub(super) fn kill_group(pid: u32) {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
     }
 }
 
@@ -372,12 +511,11 @@ async fn create_spill(dir: &Path) -> std::io::Result<Spill> {
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
     let path = dir.join(name);
-    let file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .await?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(&path).await?;
     Ok(Spill {
         file,
         path,

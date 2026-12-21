@@ -2,6 +2,8 @@
 
 #[cfg(unix)]
 mod bash;
+#[cfg(windows)]
+mod bash_windows;
 mod edit;
 mod glob;
 mod grep;
@@ -35,7 +37,6 @@ pub(crate) fn err_text(r: Result<String, ToolError>) -> String {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn register_coding_tools_registers_exactly_the_six_builtin_names() {
     let mut registry = ToolRegistry::new();
