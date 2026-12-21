@@ -83,18 +83,96 @@ impl ToolContext {
     }
 }
 
+/// Something a tool call touches, as a path of segments, e.g.
+/// `["file", "home", "me", "a.rs"]` or `["mcp", "linear"]`. Core never
+/// interprets segments. A resource contains every resource it is a prefix of,
+/// so a directory overlaps the files inside it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Resource(Vec<String>);
+
+impl Resource {
+    pub fn new<I, S>(segments: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self(segments.into_iter().map(Into::into).collect())
+    }
+
+    /// True when one resource contains the other.
+    pub fn overlaps(&self, other: &Resource) -> bool {
+        let n = self.0.len().min(other.0.len());
+        self.0[..n] == other.0[..n]
+    }
+}
+
+/// How a call uses a [`Resource`]. Reads of a resource may overlap. A write
+/// waits for every earlier call on it and blocks every later one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Access {
+    Read(Resource),
+    Write(Resource),
+}
+
+impl Access {
+    pub fn resource(&self) -> &Resource {
+        match self {
+            Access::Read(r) | Access::Write(r) => r,
+        }
+    }
+
+    /// True when the two accesses must not run at the same time.
+    pub fn conflicts(&self, other: &Access) -> bool {
+        let reads = matches!((self, other), (Access::Read(_), Access::Read(_)));
+        !reads && self.resource().overlaps(other.resource())
+    }
+}
+
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
 
+    /// Resources this call touches. Conflicting calls in one model response
+    /// run in model order, and the rest run concurrently. Keep it cheap and
+    /// free of side effects. An error fails the call without executing it.
+    async fn access(&self, _input: &Value, _ctx: &ToolContext) -> Result<Vec<Access>, ToolError> {
+        Ok(Vec::new())
+    }
+
     /// Run the tool. `Ok` text and `Err` display text are both returned to the
-    /// model; only `Err` is flagged `is_error`. Implementations should honor
-    /// `ctx.cancel`; the loop also drops the future on cancellation.
+    /// model; only `Err` is flagged `is_error`. Calls may overlap, including
+    /// calls to the same instance. Implementations should honor `ctx.cancel`.
+    /// The loop also drops the future on cancellation.
     async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError>;
 
     /// Like [`Tool::execute`], for tools that can return images. The agent
     /// loop calls this one; the default wraps `execute`.
     async fn execute_rich(&self, input: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         self.execute(input, ctx).await.map(ToolOutput::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(path: &str) -> Resource {
+        Resource::new(path.split('/'))
+    }
+
+    #[test]
+    fn reads_share_and_writes_exclude_overlapping_resources() {
+        let (rd, wr) = (Access::Read, Access::Write);
+        assert!(!rd(r("file/a")).conflicts(&rd(r("file/a"))));
+        assert!(rd(r("file/a")).conflicts(&wr(r("file/a"))));
+        assert!(wr(r("file/a")).conflicts(&rd(r("file/a"))));
+        assert!(wr(r("file/a")).conflicts(&wr(r("file/a"))));
+        assert!(!wr(r("file/a")).conflicts(&wr(r("file/b"))));
+        // A directory contains its files, in either order.
+        assert!(rd(r("file/src")).conflicts(&wr(r("file/src/a.rs"))));
+        assert!(wr(r("file/src/a.rs")).conflicts(&rd(r("file/src"))));
+        // Prefixes compare whole segments, not characters.
+        assert!(!wr(r("file/src")).conflicts(&wr(r("file/src2"))));
+        assert!(!wr(r("mcp/linear")).conflicts(&wr(r("mcp/github"))));
     }
 }

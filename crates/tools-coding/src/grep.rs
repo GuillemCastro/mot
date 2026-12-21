@@ -9,12 +9,12 @@ use async_trait::async_trait;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
 use ignore::WalkState;
-use mot_core::{CancellationToken, Tool, ToolContext, ToolError, ToolSpec};
+use mot_core::{Access, CancellationToken, Tool, ToolContext, ToolError, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::lines::{self, display, strip_eol};
-use crate::paths::Workspace;
+use crate::paths::{self, Workspace};
 use crate::walk;
 use crate::{CodingConfig, MAX_RESULT_BYTES};
 
@@ -105,6 +105,18 @@ impl Tool for GrepTool {
                 "required": ["pattern"]
             }),
         }
+    }
+
+    async fn access(&self, input: &Value, ctx: &ToolContext) -> Result<Vec<Access>, ToolError> {
+        let input: Input = crate::parse_input(input.clone())?;
+        let target = paths::path_resource(
+            ctx,
+            self.config.allow_outside_cwd,
+            input.path.as_deref(),
+            Some(&self.config.read_roots),
+        )
+        .await?;
+        Ok(vec![Access::Read(target)])
     }
 
     async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {

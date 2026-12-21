@@ -1,12 +1,14 @@
 //! The headless agent loop: stream a response, run requested tools, repeat.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 
-use futures_util::StreamExt;
+use futures_util::future::{FutureExt, Shared, join_all};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::event::{AgentEvent, ContextSizes, EventSender};
@@ -19,7 +21,10 @@ use crate::provider::{
 use crate::prune::{PrunePolicy, prune_stale_results};
 use crate::registry::ToolRegistry;
 use crate::session::SessionId;
-use crate::tool::{ToolContext, ToolSpec};
+use crate::tool::{Access, Tool, ToolContext, ToolError, ToolSpec};
+
+/// Default for [`AgentConfig::max_parallel_tools`].
+pub const DEFAULT_MAX_PARALLEL_TOOLS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 
 /// Fixed for the agent's lifetime.
 #[derive(Debug, Clone)]
@@ -32,6 +37,9 @@ pub struct AgentConfig {
     pub cwd: PathBuf,
     /// When old tool results are elided from the history sent to the model.
     pub prune: PrunePolicy,
+    /// Tool calls from one response that may execute at once. Calls waiting
+    /// on a conflicting call don't count.
+    pub max_parallel_tools: NonZeroUsize,
 }
 
 impl AgentConfig {
@@ -42,6 +50,7 @@ impl AgentConfig {
             max_turns: 50,
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             prune: PrunePolicy::default(),
+            max_parallel_tools: DEFAULT_MAX_PARALLEL_TOOLS,
         }
     }
 }
@@ -323,79 +332,155 @@ impl AgentLoop {
         Ok(builder.finish())
     }
 
-    /// Execute calls in order. Returns the result blocks and whether the run
-    /// was cancelled (remaining calls then get an error result, unexecuted).
+    /// Run the calls of one response concurrently. A call waits for every
+    /// earlier call whose declared access conflicts with its own, so
+    /// conflicting calls keep model order. Waiting calls hold no execution slot.
     async fn run_tools(
         &self,
         calls: Vec<Call>,
         cancel: &CancellationToken,
     ) -> (Vec<ContentBlock>, bool) {
-        let mut results = Vec::with_capacity(calls.len());
-        let mut cancelled = false;
-        for call in calls {
-            if cancelled || cancel.is_cancelled() {
-                cancelled = true;
-                results.push(ContentBlock::ToolResult {
-                    tool_use_id: call.id,
-                    output: "cancelled".into(),
-                    is_error: true,
-                    images: Vec::new(),
-                });
-                continue;
-            }
+        let pending = FuturesUnordered::new();
+        // Access and completion signal of every call so far, in model order.
+        let mut earlier: Vec<(Vec<Access>, Shared<oneshot::Receiver<()>>)> = Vec::new();
+        for (index, call) in calls.into_iter().enumerate() {
+            let ctx = ToolContext {
+                call_id: call.id.clone(),
+                cwd: self.config.cwd.clone(),
+                cancel: cancel.clone(),
+                events: self.events.clone(),
+                registry: self.registry.clone(),
+            };
+            let (tool, access) = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => (Ok(None), Vec::new()),
+                declared = async {
+                    let Ok(input) = &call.input else { return (Ok(None), Vec::new()) };
+                    let tool = self.registry.read().await.get(&call.name);
+                    match &tool {
+                        Some(t) => match t.access(input, &ctx).await {
+                            Ok(access) => (Ok(tool), access),
+                            Err(err) => (Err(err), Vec::new()),
+                        },
+                        None => (Ok(None), Vec::new()),
+                    }
+                } => declared,
+            };
+            let deps: Vec<_> = earlier
+                .iter()
+                .filter(|(prev, _)| prev.iter().any(|p| access.iter().any(|a| a.conflicts(p))))
+                .map(|(_, done)| done.clone())
+                .collect();
+            // Dropping the sender, when the call finishes or is dropped,
+            // releases the calls that wait on it.
+            let (finished, done) = oneshot::channel();
+            earlier.push((access, done.shared()));
+            pending.push(async move {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {}
+                    _ = join_all(deps) => {}
+                }
+                ReadyCall {
+                    index,
+                    call,
+                    tool,
+                    ctx,
+                    finished,
+                }
+            });
+        }
+
+        let mut results: Vec<_> = pending
+            .map(|job: ReadyCall| async move {
+                let ReadyCall {
+                    index,
+                    call,
+                    tool,
+                    ctx,
+                    finished: _finished,
+                } = job;
+                self.run_call(index, call, tool, &ctx).await
+            })
+            .buffer_unordered(self.config.max_parallel_tools.get())
+            .collect()
+            .await;
+        results.sort_unstable_by_key(|(index, _)| *index);
+        (
+            results.into_iter().map(|(_, block)| block).collect(),
+            cancel.is_cancelled(),
+        )
+    }
+
+    async fn run_call(
+        &self,
+        index: usize,
+        call: Call,
+        tool: Result<Option<Arc<dyn Tool>>, ToolError>,
+        ctx: &ToolContext,
+    ) -> (usize, ContentBlock) {
+        let (output, images, is_error) = if ctx.cancel.is_cancelled() {
+            ("cancelled".into(), Vec::new(), true)
+        } else {
             self.emit(AgentEvent::ToolCallStarted {
                 id: call.id.clone(),
                 name: call.name.clone(),
                 input: call.input.as_ref().cloned().unwrap_or(Value::Null),
             });
-            let (output, images, is_error) = self.execute_call(&call, cancel).await;
+            let (output, images, is_error) = match tool {
+                Ok(tool) => self.execute_call(&call, tool, ctx).await,
+                Err(err) => (err.to_string(), Vec::new(), true),
+            };
             self.emit(AgentEvent::ToolCallFinished {
                 id: call.id.clone(),
                 output: output.clone(),
                 is_error,
             });
-            cancelled = cancel.is_cancelled();
-            results.push(ContentBlock::ToolResult {
+            (output, images, is_error)
+        };
+        (
+            index,
+            ContentBlock::ToolResult {
                 tool_use_id: call.id,
                 output,
                 is_error,
                 images,
-            });
-        }
-        (results, cancelled)
+            },
+        )
     }
 
     /// Never fails: every problem becomes an error result for the model.
     async fn execute_call(
         &self,
         call: &Call,
-        cancel: &CancellationToken,
+        tool: Option<Arc<dyn Tool>>,
+        ctx: &ToolContext,
     ) -> (String, Vec<ImageData>, bool) {
         let input = match &call.input {
             Ok(v) => v.clone(),
             Err(e) => return (format!("invalid tool arguments: {e}"), Vec::new(), true),
         };
-        // Release the lock before executing; tools may write to the registry.
-        let tool = self.registry.read().await.get(&call.name);
         let Some(tool) = tool else {
             return (format!("unknown tool: {}", call.name), Vec::new(), true);
         };
-        let ctx = ToolContext {
-            call_id: call.id.clone(),
-            cwd: self.config.cwd.clone(),
-            cancel: cancel.clone(),
-            events: self.events.clone(),
-            registry: self.registry.clone(),
-        };
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => ("cancelled".to_string(), Vec::new(), true),
-            r = tool.execute_rich(input, &ctx) => match r {
+            _ = ctx.cancel.cancelled() => ("cancelled".to_string(), Vec::new(), true),
+            r = tool.execute_rich(input, ctx) => match r {
                 Ok(out) => (out.text, out.images, false),
                 Err(e) => (e.to_string(), Vec::new(), true),
             },
         }
     }
+}
+
+struct ReadyCall {
+    index: usize,
+    call: Call,
+    tool: Result<Option<Arc<dyn Tool>>, ToolError>,
+    ctx: ToolContext,
+    /// Dropped when the call ends, releasing calls that wait on it.
+    finished: oneshot::Sender<()>,
 }
 
 struct Call {
@@ -1154,6 +1239,97 @@ mod tests {
         }
     }
 
+    /// A test tool declaring one access on resource `x`. `hold` calls block
+    /// until the shared gate opens.
+    struct OnX {
+        name: &'static str,
+        write: bool,
+        gate: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    #[async_trait]
+    impl Tool for OnX {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.into(),
+                description: String::new(),
+                input_schema: json!({"type":"object"}),
+            }
+        }
+
+        async fn access(&self, _: &Value, _: &ToolContext) -> Result<Vec<Access>, ToolError> {
+            let x = crate::Resource::new(["x"]);
+            Ok(vec![if self.write {
+                Access::Write(x)
+            } else {
+                Access::Read(x)
+            }])
+        }
+
+        async fn execute(&self, _: Value, ctx: &ToolContext) -> Result<String, ToolError> {
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            }
+            Ok(ctx.call_id.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_tools_do_not_block_ready_calls_or_reorder_history() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let ids: Vec<_> = (0..8).map(|i| format!("waiting-{i}")).collect();
+        let mut turn = tool_use(0, "hold", "hold", &[]);
+        for (i, id) in ids.iter().enumerate() {
+            turn.extend(tool_use(i as u32 + 1, id, "reader", &[]));
+        }
+        turn.extend(tool_use(9, "ready", "fail", &[]));
+        let provider = Scripted::new(vec![turn, vec![text("done")]]);
+        let mut h = harness(provider.clone(), 10);
+        {
+            let mut registry = h.agent.registry.write().await;
+            registry.register(Arc::new(OnX {
+                name: "hold",
+                write: true,
+                gate: Some(gate.clone()),
+            }));
+            registry.register(Arc::new(OnX {
+                name: "reader",
+                write: false,
+                gate: None,
+            }));
+        }
+        let mut history = vec![Message::user("go")];
+        let cancel = CancellationToken::new();
+        let observe = async {
+            while let Some(event) = h.rx.recv().await {
+                match event {
+                    AgentEvent::ToolCallStarted { id, .. } => {
+                        assert!(id == "hold" || id == "ready", "{id} started too early")
+                    }
+                    AgentEvent::ToolCallFinished { id, .. } => {
+                        assert_eq!(id, "ready");
+                        assert_eq!(provider.seen.lock().unwrap().len(), 1);
+                        gate.notify_one();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            panic!("missing ready call");
+        };
+        let (summary, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(h.agent.run(&mut history, &cancel), observe)
+        })
+        .await
+        .expect("a ready call should finish even when eight other calls are waiting");
+
+        assert_eq!(summary.unwrap().turns, 2);
+        let mut expected = vec![("hold", "hold", false)];
+        expected.extend(ids.iter().map(|id| (id.as_str(), id.as_str(), false)));
+        expected.push(("ready", "boom", true));
+        assert_eq!(results(&provider.seen.lock().unwrap()[1][2]), expected);
+    }
+
     #[tokio::test]
     async fn assembles_split_and_interleaved_json_fragments() {
         let turn1 = vec![
@@ -1306,29 +1482,64 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_during_tools_leaves_history_replayable() {
-        let mut turn1 = tool_use(0, "h1", "hang", &[]);
-        turn1.extend(tool_use(1, "h2", "hang", &[]));
-        let provider = Scripted::new(vec![turn1]);
+        let ids: Vec<_> = (0..10).map(|i| format!("h{i}")).collect();
+        let turn = ids
+            .iter()
+            .enumerate()
+            .flat_map(|(i, id)| tool_use(i as u32, id, "hang", &[]))
+            .collect();
+        let provider = Scripted::new(vec![turn]);
         let mut h = harness(provider, 10);
         let mut history = vec![Message::user("go")];
         let cancel = CancellationToken::new();
 
         let canceller = async {
+            let mut started = Vec::new();
             while let Some(e) = h.rx.recv().await {
-                if matches!(e, AgentEvent::ToolCallStarted { .. }) {
-                    cancel.cancel();
-                    break;
+                if let AgentEvent::ToolCallStarted { id, .. } = e {
+                    started.push(id);
+                    if started.len() == 8 {
+                        cancel.cancel();
+                        return started;
+                    }
                 }
             }
+            panic!("missing tool starts");
         };
-        let (res, _) = tokio::join!(h.agent.run(&mut history, &cancel), canceller);
+        let (res, mut started) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(h.agent.run(&mut history, &cancel), canceller)
+        })
+        .await
+        .expect("the batch should start up to eight calls and cancel promptly");
 
         assert!(matches!(res, Err(AgentError::Cancelled)));
         assert_eq!(history.len(), 3);
         assert_eq!(
             results(&history[2]),
-            [("h1", "cancelled", true), ("h2", "cancelled", true)]
+            ids.iter()
+                .map(|id| (id.as_str(), "cancelled", true))
+                .collect::<Vec<_>>()
         );
+        let mut finished: Vec<_> = drain(&mut h.rx)
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::ToolCallStarted { id, .. } => panic!("started {id} after cancellation"),
+                AgentEvent::ToolCallFinished {
+                    id,
+                    output,
+                    is_error,
+                } => {
+                    assert!(is_error);
+                    assert_eq!(output, "cancelled");
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+        started.sort_unstable();
+        finished.sort_unstable();
+        assert_eq!(started, ids[..8]);
+        assert_eq!(finished, started);
     }
 
     #[tokio::test]

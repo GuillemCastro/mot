@@ -143,6 +143,16 @@ pub struct RemoteTool {
     pub description: Option<String>,
     #[serde(default, rename = "inputSchema")]
     pub input_schema: Option<Value>,
+    #[serde(default)]
+    pub annotations: Option<ToolAnnotations>,
+}
+
+/// Behavior hints a server may attach to a tool. Untrusted, so they only
+/// affect scheduling.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct ToolAnnotations {
+    #[serde(default, rename = "readOnlyHint")]
+    pub read_only: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]

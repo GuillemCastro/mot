@@ -13,7 +13,9 @@ pub mod registry;
 pub mod session;
 pub mod tool;
 
-pub use agent::{AgentConfig, AgentError, AgentLoop, RunSummary, RuntimeSettings};
+pub use agent::{
+    AgentConfig, AgentError, AgentLoop, DEFAULT_MAX_PARALLEL_TOOLS, RunSummary, RuntimeSettings,
+};
 pub use event::{AgentEvent, ContextSizes, EventSender};
 pub use message::{ContentBlock, ImageData, Message, ProjectContextInfo, Role};
 pub use model_ref::{ModelRef, ModelRefError};
@@ -25,4 +27,4 @@ pub use prune::PrunePolicy;
 pub use registry::ToolRegistry;
 pub use session::{Session, SessionError, SessionHeader, SessionId, SessionStore, SessionWriter};
 pub use tokio_util::sync::CancellationToken;
-pub use tool::{Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
+pub use tool::{Access, Resource, Tool, ToolContext, ToolError, ToolOutput, ToolSpec};

@@ -19,6 +19,7 @@ pub struct Options {
     pub prompt: String,
     pub model: ModelRef,
     pub max_turns: u32,
+    pub max_parallel_tools: std::num::NonZeroUsize,
     pub thinking: ThinkingLevel,
     pub system: Option<String>,
     /// Project instructions, sent before the prompt.
@@ -61,6 +62,7 @@ where
 
     let mut config = AgentConfig::new();
     config.max_turns = opts.max_turns;
+    config.max_parallel_tools = opts.max_parallel_tools;
     config.system = opts.system;
     let mut settings = RuntimeSettings::new(opts.model);
     settings.thinking = opts.thinking;
@@ -110,7 +112,7 @@ fn consume<O: Write, E: Write>(
     // A `[thinking]` line on stderr is still open.
     let mut thinking = false;
     let mut broken = false;
-    let mut started: HashMap<String, Instant> = HashMap::new();
+    let mut started = HashMap::new();
     while let Some(event) = rx.blocking_recv() {
         // Status and error lines go to stderr; first end any partial reply
         // line on stdout so the two streams don't interleave mid-line.
@@ -143,23 +145,24 @@ fn consume<O: Write, E: Write>(
             }
             AgentEvent::ToolCallStarted { id, name, input } if !broken => {
                 break_line(&mut out, &mut mid_line);
-                let _ = writeln!(err, "[{name}] {}", describe_call(&name, &input));
-                started.insert(id, Instant::now());
+                let label = format!("[{name}] {}", describe_call(&name, &input));
+                let _ = writeln!(err, "{label}");
+                started.insert(id, (label, Instant::now()));
             }
             AgentEvent::ToolCallFinished {
                 id,
                 output,
                 is_error,
             } if !broken => {
-                let took = started
+                let (label, took) = started
                     .remove(&id)
-                    .map(|t| format!(" ({})", format_duration(t.elapsed())))
-                    .unwrap_or_default();
+                    .map(|(label, t)| (label, format!(" ({})", format_duration(t.elapsed()))))
+                    .unwrap_or((id, String::new()));
                 if is_error {
                     let first = output.lines().next().unwrap_or("");
-                    let _ = writeln!(err, "  -> error: {}{took}", truncate(first, 120));
+                    let _ = writeln!(err, "{label} -> error: {}{took}", truncate(first, 120));
                 } else {
-                    let _ = writeln!(err, "  -> ok{took}");
+                    let _ = writeln!(err, "{label} -> ok{took}");
                 }
             }
             AgentEvent::Error(message) if !broken => {
@@ -295,6 +298,7 @@ mod tests {
             prompt: "hi".into(),
             model: ModelRef::new("test", "m"),
             max_turns: 5,
+            max_parallel_tools: mot_core::DEFAULT_MAX_PARALLEL_TOOLS,
             thinking: ThinkingLevel::Off,
             system: None,
             context: None,
@@ -488,12 +492,6 @@ mod tests {
             input: serde_json::json!({"pattern": "ToolRegistry", "path": "crates"}),
         })
         .unwrap();
-        tx.send(AgentEvent::ToolCallFinished {
-            id: "a".into(),
-            output: "x".into(),
-            is_error: false,
-        })
-        .unwrap();
         tx.send(AgentEvent::ToolCallStarted {
             id: "b".into(),
             name: "read".into(),
@@ -504,6 +502,12 @@ mod tests {
             id: "b".into(),
             output: "Edit rejected\nsecond line".into(),
             is_error: true,
+        })
+        .unwrap();
+        tx.send(AgentEvent::ToolCallFinished {
+            id: "a".into(),
+            output: "x".into(),
+            is_error: false,
         })
         .unwrap();
         tx.send(AgentEvent::TokenDelta("Found it.\n".into()))
@@ -517,7 +521,7 @@ mod tests {
         assert!(!c.mid_line);
         assert_eq!(
             untimed(&err.text()),
-            "[grep] ToolRegistry in crates\n  -> ok\n[read] crates/core/src/lib.rs\n  -> error: Edit rejected"
+            "[grep] ToolRegistry in crates\n[read] crates/core/src/lib.rs\n[read] crates/core/src/lib.rs -> error: Edit rejected\n[grep] ToolRegistry in crates -> ok"
         );
     }
 
@@ -639,7 +643,7 @@ mod tests {
         assert_eq!(out.text(), "Looking.\nDone.\n");
         let stderr = untimed(&err.text());
         assert!(
-            stderr.starts_with("[read] Cargo.toml\n  -> ok\n"),
+            stderr.starts_with("[read] Cargo.toml\n[read] Cargo.toml -> ok\n"),
             "{stderr}"
         );
 

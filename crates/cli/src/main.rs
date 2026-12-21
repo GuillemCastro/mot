@@ -238,6 +238,7 @@ fn headless_mode(
     let mut config = Config::load()?;
     let providers = load_providers(&mut config)?;
     let mut runtime_state = runtime_state::RuntimeState::load(config::data_dir());
+    let max_parallel_tools = config.max_parallel_tools;
     let (model, max_turns, thinking) = resolve(
         model,
         max_turns,
@@ -291,6 +292,7 @@ fn headless_mode(
                 prompt,
                 model: model.clone(),
                 max_turns,
+                max_parallel_tools,
                 thinking,
                 system: Some(system_prompt(&cwd)),
                 context: project.message,
@@ -337,6 +339,7 @@ fn interactive_mode(
         })
         .transpose()?;
     let session_model = resume.as_ref().map(|(session, _)| &session.model);
+    let max_parallel_tools = config.max_parallel_tools;
     let (model, max_turns, thinking) = resolve(
         model,
         max_turns,
@@ -376,6 +379,7 @@ fn interactive_mode(
         interactive::Options {
             model,
             max_turns,
+            max_parallel_tools,
             thinking,
             system: Some(system_prompt(&cwd)),
             context: project.message,

@@ -25,6 +25,7 @@ pub struct Options {
     /// `None` until a model has been selected.
     pub model: Option<ModelRef>,
     pub max_turns: u32,
+    pub max_parallel_tools: std::num::NonZeroUsize,
     pub thinking: ThinkingLevel,
     pub system: Option<String>,
     /// Project instructions seeding every new session, right after the system prompt.
@@ -122,6 +123,7 @@ pub async fn run(
     }
     let mut config = AgentConfig::new();
     config.max_turns = opts.max_turns;
+    config.max_parallel_tools = opts.max_parallel_tools;
     config.system = opts.system;
     config.cwd = opts.cwd;
     let mut settings = RuntimeSettings::new(opts.model.unwrap_or_else(|| active.borrow().clone()));

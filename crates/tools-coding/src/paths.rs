@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use mot_core::ToolError;
+use mot_core::{Resource, ToolContext, ToolError};
 
 /// The directory tools operate in, canonicalized once per call.
 pub struct Workspace {
@@ -127,6 +127,34 @@ async fn canonicalize_lenient(p: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// The scheduling resource for a resolved path. Path components become
+/// segments, so a directory overlaps every file inside it.
+pub fn resource(path: &Path) -> Resource {
+    let parts = path
+        .components()
+        .filter(|c| !matches!(c, Component::RootDir))
+        .map(|c| c.as_os_str().to_string_lossy().into_owned());
+    Resource::new(std::iter::once("file".to_string()).chain(parts))
+}
+
+/// Resolve a tool's `path` argument the way `execute` will and return its
+/// resource. `None` means the workspace root. With `read_roots` the path may
+/// also lie in a read-only root.
+pub async fn path_resource(
+    ctx: &ToolContext,
+    allow_outside: bool,
+    raw: Option<&str>,
+    read_roots: Option<&[PathBuf]>,
+) -> Result<Resource, ToolError> {
+    let ws = Workspace::new(&ctx.cwd, allow_outside).await?;
+    let path = match (raw, read_roots) {
+        (None, _) => ws.root().to_path_buf(),
+        (Some(p), Some(roots)) => ws.resolve_for_read(p, roots).await?,
+        (Some(p), None) => ws.resolve(p).await?,
+    };
+    Ok(resource(&path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,6 +210,26 @@ mod tests {
         assert!(w.resolve("link/secret").await.is_err());
         // Creating a file through the link would also land outside.
         assert!(w.resolve("link/new.txt").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn aliases_of_one_file_share_a_resource_inside_their_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("src/a.rs", dir.path().join("link.rs")).unwrap();
+        let ws = ws(dir.path(), false).await;
+        let at = |p: &'static str| {
+            let ws = &ws;
+            async move { resource(&ws.resolve(p).await.unwrap()) }
+        };
+        let file = at("src/a.rs").await;
+        assert_eq!(at("./src/../src/a.rs").await, file);
+        #[cfg(unix)]
+        assert_eq!(at("link.rs").await, file);
+        assert!(at("src").await.overlaps(&file));
+        assert!(!at("src/b.rs").await.overlaps(&file));
     }
 
     #[tokio::test]

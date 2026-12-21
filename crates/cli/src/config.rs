@@ -4,9 +4,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 use anyhow::{Context, Result};
-use mot_core::ThinkingLevel;
+use mot_core::{DEFAULT_MAX_PARALLEL_TOOLS, ThinkingLevel};
 use serde::Deserialize;
 
 /// Provider implementation a `[providers.<name>]` table uses.
@@ -163,17 +164,36 @@ impl ProviderConfig {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// `<provider>/<model>`.
     pub model: Option<String>,
     pub max_turns: Option<u32>,
+    /// Tool calls from one response that may run at once.
+    #[serde(default = "default_max_parallel_tools")]
+    pub max_parallel_tools: NonZeroUsize,
     /// Reasoning effort: `off`, `low`, `medium`, `high`, `xhigh` or `max`.
     pub thinking: Option<ThinkingLevel>,
     /// Named providers, alphabetical by name. There are no built-in ones.
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderConfig>,
+}
+
+fn default_max_parallel_tools() -> NonZeroUsize {
+    DEFAULT_MAX_PARALLEL_TOOLS
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            model: None,
+            max_turns: None,
+            max_parallel_tools: DEFAULT_MAX_PARALLEL_TOOLS,
+            thinking: None,
+            providers: BTreeMap::new(),
+        }
+    }
 }
 
 impl Config {
@@ -248,6 +268,18 @@ mod tests {
                 ..Config::default()
             }
         );
+    }
+
+    #[test]
+    fn max_parallel_tools_defaults_and_rejects_zero() {
+        let c: Config = toml::from_str("max_parallel_tools = 2").unwrap();
+        assert_eq!(c.max_parallel_tools.get(), 2);
+        assert_eq!(
+            toml::from_str::<Config>("").unwrap().max_parallel_tools,
+            DEFAULT_MAX_PARALLEL_TOOLS
+        );
+        assert!(toml::from_str::<Config>("max_parallel_tools = 0").is_err());
+        assert!(toml::from_str::<Config>("max_parallel_tools = -1").is_err());
     }
 
     #[test]
