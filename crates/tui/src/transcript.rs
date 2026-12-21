@@ -267,20 +267,13 @@ fn entry_lines(entry: &Entry, width: usize, frame: usize, streaming: bool) -> Ve
     match &entry.kind {
         Kind::User(text) => {
             let bar = Span::styled("▎ ", Style::new().fg(Color::Cyan));
-            let mut out = Vec::new();
-            for raw in text.split('\n') {
-                let spans = vec![Span::styled(
-                    raw.to_string(),
-                    Style::new().add_modifier(Modifier::BOLD),
-                )];
-                out.extend(wrap(
-                    spans,
-                    width,
-                    std::slice::from_ref(&bar),
-                    std::slice::from_ref(&bar),
-                ));
-            }
-            out
+            markdown::render(text, width.saturating_sub(2))
+                .into_iter()
+                .map(|mut l| {
+                    l.spans.insert(0, bar.clone());
+                    l
+                })
+                .collect()
         }
         Kind::Assistant(text) => assistant_view(text, width).0,
         Kind::Thinking(text) => {
