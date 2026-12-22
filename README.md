@@ -96,7 +96,7 @@ mot              # opens the terminal UI in the current directory
 mot                                  # interactive UI
 mot --resume <SESSION_ID>            # reopen a saved session in the UI
 mot -p "explain crates/core/src/agent.rs"
-mot -p "add a --verbose flag" -m anthropic/claude-sonnet-5-5 --max-turns 20
+mot -p "add a --verbose flag" -m anthropic/claude-sonnet-5-5
 mot models                           # list available models
 mot auth status                      # where each credential comes from (never prints secrets)
 mot update                           # install the latest release over this binary
@@ -139,7 +139,6 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 |---|---|
 | `-p, --prompt <TEXT>` | Run non-interactively and stream the reply to stdout. Must be non-empty. |
 | `-m, --model <MODEL>` | Model to use, as `<provider>/<model>`. |
-| `--max-turns <N>` | Maximum model requests per run (`N >= 1`). Default: `50`. |
 | `--thinking <LEVEL>` | Reasoning effort: `off`, `low`, `medium`, `high`, `xhigh`, or `max` (providers clamp to what the model supports). |
 | `--resume <SESSION_ID>` | Reopen a session in the interactive UI. Conflicts with `--prompt`. |
 | `-V, --version` / `-h, --help` | Version / help. |
@@ -161,7 +160,6 @@ Everything is optional. `mot` reads `$XDG_CONFIG_HOME/mot/config.toml`, else `~/
 
 ```toml
 model = "anthropic/claude-sonnet-5-5"   # default model, as <provider>/<model>
-max_turns = 50                # max model requests per run (>= 1)
 max_parallel_tools = 8        # max tool calls from one response running at once (>= 1)
 thinking = "off"              # reasoning effort: off, low, medium, high, xhigh, or max
 

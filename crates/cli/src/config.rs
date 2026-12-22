@@ -169,7 +169,6 @@ impl ProviderConfig {
 pub struct Config {
     /// `<provider>/<model>`.
     pub model: Option<String>,
-    pub max_turns: Option<u32>,
     /// Tool calls from one response that may run at once.
     #[serde(default = "default_max_parallel_tools")]
     pub max_parallel_tools: NonZeroUsize,
@@ -188,7 +187,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             model: None,
-            max_turns: None,
             max_parallel_tools: DEFAULT_MAX_PARALLEL_TOOLS,
             thinking: None,
             providers: BTreeMap::new(),
@@ -259,12 +257,13 @@ mod tests {
 
     #[test]
     fn parses_known_keys() {
-        let c: Config = toml::from_str("model = \"claude-opus-4-1\"\nmax_turns = 7\n").unwrap();
+        let c: Config =
+            toml::from_str("model = \"claude-opus-4-1\"\nthinking = \"low\"\n").unwrap();
         assert_eq!(
             c,
             Config {
                 model: Some("claude-opus-4-1".into()),
-                max_turns: Some(7),
+                thinking: Some(ThinkingLevel::Low),
                 ..Config::default()
             }
         );
@@ -375,7 +374,7 @@ mod tests {
         assert_eq!(Config::load_from(&missing).unwrap(), Config::default());
 
         let bad = dir.path().join("config.toml");
-        std::fs::write(&bad, "max_turns = \"many\"").unwrap();
+        std::fs::write(&bad, "max_parallel_tools = \"many\"").unwrap();
         let err = format!("{:#}", Config::load_from(&bad).unwrap_err());
         assert!(err.contains("config.toml"), "{err}");
     }

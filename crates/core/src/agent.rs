@@ -31,8 +31,6 @@ pub const DEFAULT_MAX_PARALLEL_TOOLS: NonZeroUsize = NonZeroUsize::new(8).unwrap
 pub struct AgentConfig {
     pub system: Option<String>,
     pub max_tokens: Option<u32>,
-    /// Maximum model requests per `run`. Hitting it yields `AgentError::MaxTurns`.
-    pub max_turns: u32,
     /// Working directory handed to tools.
     pub cwd: PathBuf,
     /// When old tool results are elided from the history sent to the model.
@@ -47,7 +45,6 @@ impl AgentConfig {
         Self {
             system: None,
             max_tokens: None,
-            max_turns: 50,
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             prune: PrunePolicy::default(),
             max_parallel_tools: DEFAULT_MAX_PARALLEL_TOOLS,
@@ -83,8 +80,6 @@ impl RuntimeSettings {
 pub enum AgentError {
     #[error(transparent)]
     Provider(#[from] ProviderError),
-    #[error("reached the maximum of {0} turns")]
-    MaxTurns(u32),
     #[error("cancelled")]
     Cancelled,
 }
@@ -237,9 +232,6 @@ impl AgentLoop {
         loop {
             if cancel.is_cancelled() {
                 return Err(AgentError::Cancelled);
-            }
-            if turns >= self.config.max_turns {
-                return Err(AgentError::MaxTurns(self.config.max_turns));
             }
             turns += 1;
             let turn_began = std::time::Instant::now();
@@ -653,10 +645,9 @@ mod tests {
     use std::sync::Mutex;
     use tokio::sync::mpsc;
 
-    /// Replays scripted responses; once exhausted, repeats `fallback` if set.
+    /// Replays scripted responses; once exhausted, requests fail.
     struct Scripted {
         turns: Mutex<VecDeque<Vec<StreamChunk>>>,
-        fallback: Option<Vec<StreamChunk>>,
         /// History snapshot seen by each request.
         seen: Mutex<Vec<Vec<Message>>>,
         /// `session_id` seen by each request.
@@ -671,17 +662,6 @@ mod tests {
         fn new(turns: Vec<Vec<StreamChunk>>) -> Arc<Self> {
             Arc::new(Self {
                 turns: Mutex::new(turns.into()),
-                fallback: None,
-                seen: Mutex::default(),
-                sessions: Mutex::default(),
-                models: Mutex::default(),
-                thinking: Mutex::default(),
-            })
-        }
-        fn looping(chunks: Vec<StreamChunk>) -> Arc<Self> {
-            Arc::new(Self {
-                turns: Mutex::default(),
-                fallback: Some(chunks),
                 seen: Mutex::default(),
                 sessions: Mutex::default(),
                 models: Mutex::default(),
@@ -704,9 +684,7 @@ mod tests {
                 .unwrap()
                 .push(request.session_id.map(str::to_string));
             let next = self.turns.lock().unwrap().pop_front();
-            let chunks = next
-                .or_else(|| self.fallback.clone())
-                .ok_or_else(|| ProviderError::Request("script exhausted".into()))?;
+            let chunks = next.ok_or_else(|| ProviderError::Request("script exhausted".into()))?;
             Ok(Box::pin(futures_util::stream::iter(
                 chunks.into_iter().map(Ok),
             )))
@@ -817,20 +795,18 @@ mod tests {
         rx: mpsc::UnboundedReceiver<AgentEvent>,
     }
 
-    fn harness(provider: Arc<Scripted>, max_turns: u32) -> Harness {
+    fn harness(provider: Arc<Scripted>) -> Harness {
         let mut registry = ToolRegistry::new();
         registry.register(Arc::new(Echo));
         registry.register(Arc::new(Fail));
         registry.register(Arc::new(Hang));
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut config = AgentConfig::new();
-        config.max_turns = max_turns;
         let agent = AgentLoop::new(
             SessionId::new(),
             Arc::new(Fixed::default().with("test", provider)),
             Arc::new(RwLock::new(registry)),
             tx,
-            config,
+            AgentConfig::new(),
             RuntimeSettings::new(model("test", "test-model")),
         );
         Harness { agent, rx }
@@ -870,7 +846,7 @@ mod tests {
             tool_use(0, "t1", "echo", &[r#"{"text":"x"}"#]),
             vec![text("done")],
         ]);
-        let h = harness(provider.clone(), 10);
+        let h = harness(provider.clone());
         let mut history = vec![Message::user("go")];
         h.agent
             .run(&mut history, &CancellationToken::new())
@@ -912,7 +888,7 @@ mod tests {
     #[tokio::test]
     async fn updated_settings_apply_from_the_next_request() {
         let provider = Scripted::new(vec![vec![text("a")], vec![text("b")]]);
-        let h = harness(provider.clone(), 10);
+        let h = harness(provider.clone());
         let mut history = vec![Message::user("go")];
         h.agent
             .run(&mut history, &CancellationToken::new())
@@ -1090,7 +1066,7 @@ mod tests {
             StreamChunk::ThinkingSignatureDelta("s2".into()),
             text("done"),
         ];
-        let h = harness(Scripted::new(vec![turn1]), 10);
+        let h = harness(Scripted::new(vec![turn1]));
         let mut history = vec![Message::user("go")];
 
         h.agent
@@ -1155,7 +1131,7 @@ mod tests {
             StreamChunk::StopReason(StopReason::EndTurn),
         ];
         let provider = Scripted::new(vec![turn1, turn2]);
-        let mut h = harness(provider.clone(), 10);
+        let mut h = harness(provider.clone());
         let mut history = vec![Message::user("go")];
 
         let summary = h
@@ -1285,7 +1261,7 @@ mod tests {
         }
         turn.extend(tool_use(9, "ready", "fail", &[]));
         let provider = Scripted::new(vec![turn, vec![text("done")]]);
-        let mut h = harness(provider.clone(), 10);
+        let mut h = harness(provider.clone());
         {
             let mut registry = h.agent.registry.write().await;
             registry.register(Arc::new(OnX {
@@ -1368,7 +1344,7 @@ mod tests {
             StreamChunk::ToolUseEnd { index: 1 },
         ];
         let provider = Scripted::new(vec![turn1, vec![text("ok")]]);
-        let h = harness(provider, 10);
+        let h = harness(provider);
         let mut history = vec![Message::user("go")];
 
         h.agent
@@ -1407,7 +1383,7 @@ mod tests {
         ];
         turn1.push(StreamChunk::StopReason(StopReason::MaxTokens));
         let provider = Scripted::new(vec![turn1, vec![text("ok")]]);
-        let h = harness(provider, 10);
+        let h = harness(provider);
         let mut history = vec![Message::user("go")];
 
         h.agent
@@ -1428,7 +1404,7 @@ mod tests {
         turn1.extend(tool_use(1, "f", "fail", &[]));
         turn1.extend(tool_use(2, "e", "echo", &[r#"{"text":"still runs"}"#]));
         let provider = Scripted::new(vec![turn1, vec![text("recovered")]]);
-        let mut h = harness(provider, 10);
+        let mut h = harness(provider);
         let mut history = vec![Message::user("go")];
 
         let summary = h
@@ -1458,30 +1434,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn max_turns_cuts_off_runaway_tool_loop() {
-        let provider = Scripted::looping(tool_use(0, "c", "echo", &[r#"{"text":"again"}"#]));
-        let mut h = harness(provider.clone(), 3);
-        let mut history = vec![Message::user("go")];
-
-        let err = h
-            .agent
-            .run(&mut history, &CancellationToken::new())
-            .await
-            .unwrap_err();
-
-        assert!(matches!(err, AgentError::MaxTurns(3)), "{err:?}");
-        assert_eq!(provider.seen.lock().unwrap().len(), 3);
-        // user + 3 * (assistant, tool): ends on a tool result, so it is replayable.
-        assert_eq!(history.len(), 7);
-        assert_eq!(history.last().unwrap().role, Role::Tool);
-        let events = drain(&mut h.rx);
-        assert!(matches!(
-            events.as_slice(),
-            [.., AgentEvent::Error(m), AgentEvent::RunFinished] if m.contains("3 turns")
-        ));
-    }
-
-    #[tokio::test]
     async fn cancellation_during_tools_leaves_history_replayable() {
         let ids: Vec<_> = (0..10).map(|i| format!("h{i}")).collect();
         let turn = ids
@@ -1490,7 +1442,7 @@ mod tests {
             .flat_map(|(i, id)| tool_use(i as u32, id, "hang", &[]))
             .collect();
         let provider = Scripted::new(vec![turn]);
-        let mut h = harness(provider, 10);
+        let mut h = harness(provider);
         let mut history = vec![Message::user("go")];
         let cancel = CancellationToken::new();
 
@@ -1546,7 +1498,7 @@ mod tests {
     #[tokio::test]
     async fn provider_error_is_reported_and_history_untouched() {
         let provider = Scripted::new(vec![]);
-        let mut h = harness(provider, 10);
+        let mut h = harness(provider);
         let mut history = vec![Message::user("go")];
 
         let err = h
@@ -1605,7 +1557,7 @@ mod tests {
             chunks
         };
         let provider = Scripted::new(vec![call(1), call(2), call(3), vec![text("done")]]);
-        let mut h = harness(provider.clone(), 10);
+        let mut h = harness(provider.clone());
         h.agent.config.prune = PrunePolicy {
             protect_bytes: 1500,
             min_savings_bytes: 1000,

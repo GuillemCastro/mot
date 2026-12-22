@@ -164,13 +164,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let original =
-            "# my settings\nmax_turns = 7   # keep\n\n[providers.a]\nkind = \"anthropic\"";
+            "# my settings\nmax_parallel_tools = 7   # keep\n\n[providers.a]\nkind = \"anthropic\"";
         std::fs::write(&path, original).unwrap();
         append_provider(&path, "b.c", &NewProvider::of(Kind::Anthropic)).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with(original), "{text}");
         let config = Config::load_from(&path).unwrap();
-        assert_eq!(config.max_turns, Some(7));
+        assert_eq!(config.max_parallel_tools.get(), 7);
         assert!(config.providers.contains_key("a") && config.providers.contains_key("b.c"));
     }
 

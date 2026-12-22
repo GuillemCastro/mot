@@ -69,7 +69,7 @@ pub enum AgentEvent {
     TurnCompleted {
         usage: Usage,
     },
-    /// The run ended abnormally (provider failure, `max_turns`, cancellation),
+    /// The run ended abnormally (provider failure, cancellation),
     /// or a request outside a run failed (for example a refused model switch).
     Error(String),
     /// `AgentLoop::run` returned. Always the last event of a run, whether it

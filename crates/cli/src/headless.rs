@@ -18,7 +18,6 @@ use tokio::sync::{RwLock, mpsc::UnboundedReceiver};
 pub struct Options {
     pub prompt: String,
     pub model: ModelRef,
-    pub max_turns: u32,
     pub max_parallel_tools: std::num::NonZeroUsize,
     pub thinking: ThinkingLevel,
     pub system: Option<String>,
@@ -63,7 +62,6 @@ where
     };
 
     let mut config = AgentConfig::new();
-    config.max_turns = opts.max_turns;
     config.max_parallel_tools = opts.max_parallel_tools;
     config.system = opts.system;
     let mut settings = RuntimeSettings::new(opts.model);
@@ -304,7 +302,6 @@ mod tests {
         Options {
             prompt: "hi".into(),
             model: ModelRef::new("test", "m"),
-            max_turns: 5,
             max_parallel_tools: mot_core::DEFAULT_MAX_PARALLEL_TOOLS,
             thinking: ThinkingLevel::Off,
             system: None,

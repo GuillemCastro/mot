@@ -1090,7 +1090,7 @@ mod tests {
     async fn adding_a_provider_asks_the_name_until_valid_and_free_then_appends_the_table() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "# mine\nmax_turns = 3\n").unwrap();
+        std::fs::write(&path, "# mine\nmax_parallel_tools = 3\n").unwrap();
         let flow = flow();
         // new provider, type 1, then: taken, invalid, valid, then the API key method.
         let mut p = Script::new(&["4", "1", "", "Bad/Name", "team-claude", "2"], &["k"]);
@@ -1111,7 +1111,10 @@ mod tests {
         assert!(out.contains("\"anthropic\" is already set up"), "{out}");
         assert!(out.contains("Invalid name"), "{out}");
         let written = std::fs::read_to_string(&path).unwrap();
-        assert!(written.starts_with("# mine\nmax_turns = 3\n"), "{written}");
+        assert!(
+            written.starts_with("# mine\nmax_parallel_tools = 3\n"),
+            "{written}"
+        );
         assert!(written.contains("[providers.team-claude]\nkind = \"anthropic\""));
         assert!(flow.store().get("team-claude").unwrap().is_some());
         assert_eq!(flow.store().get("anthropic").unwrap(), None);
