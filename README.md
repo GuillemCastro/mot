@@ -120,9 +120,9 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 
 | Command | Description |
 |---|---|
-| `/model [filter]` | switch the active model |
+| `/model [filter]` | switch the active model (`/switch` also works) |
 | `/thinking [level]` | pick or set the thinking level (`off`, `low`, `medium`, `high`, `xhigh`, `max`) |
-| `/clear` | clear the conversation and start a new session |
+| `/clear` | clear the conversation and start a new session (`/new` also works) |
 | `/tools` | list the registered tools |
 | `/stats` | show TTFT, tokens/s, token counts, cache hit rate and prompt burn by source |
 | `/login` | sign in to a provider, or add a new one (same steps as `mot login`) |
