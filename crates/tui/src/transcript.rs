@@ -194,6 +194,9 @@ pub fn plan(
     let mut lens: Vec<usize> = Vec::new();
     // Tail index where a table that is still streaming starts, if any.
     let mut open_table: Option<usize> = None;
+    // Tail index where the first running tool starts, if any. An open table
+    // is always in the last entry, so it never comes before this.
+    let mut running_tool: Option<usize> = None;
     for i in state.flushed..n {
         let skip = if i == state.flushed {
             state.flushed_lines
@@ -202,6 +205,11 @@ pub fn plan(
         };
         let lines = block(state, cache, i, width, frame_no);
         let before = tail.len();
+        if running_tool.is_none()
+            && matches!(&state.entries[i].kind, Kind::Tool(t) if t.status == ToolStatus::Running)
+        {
+            running_tool = Some(before);
+        }
         if i + 1 == n
             && let Some(cached) = cache.entries.get(&state.entries[i].id)
             && let Some(at) = cached.open_table
@@ -218,8 +226,9 @@ pub fn plan(
         // A table that is still streaming has no final layout: the next row can
         // widen a column and change every row above it, and lines already in
         // the scrollback can never be redrawn. So none of its rows may be
-        // flushed until it is closed; only what comes before it can be.
-        if let Some(at) = open_table {
+        // flushed until it is closed; only what comes before it can be. The
+        // same goes for a running tool, whose output box keeps changing.
+        if let Some(at) = running_tool.or(open_table) {
             excess = excess.min(at);
         }
         scrollback.extend(tail.drain(..excess));
@@ -560,7 +569,18 @@ fn tool_lines(t: &ToolEntry, width: usize, frame: usize) -> Vec<Line<'static>> {
 
     let output = t.output.as_deref().unwrap_or("");
     match t.status {
-        ToolStatus::Running => {}
+        // No count of earlier lines: a running tool reports only an excerpt.
+        ToolStatus::Running => boxed(
+            &mut out,
+            &tail_rows(output, width, OUTPUT_PREVIEW, dim()).0,
+            width,
+            OUTPUT_PREVIEW,
+            box_title(t),
+        ),
+        ToolStatus::Error if t.name == "bash" => {
+            let red = Style::new().fg(Color::Red);
+            boxed_tail(&mut out, output, width, ERROR_PREVIEW, red, None);
+        }
         ToolStatus::Error if !output.is_empty() => boxed(
             &mut out,
             &styled_lines(output, &|_| Style::new().fg(Color::Red)),
@@ -578,12 +598,13 @@ fn tool_lines(t: &ToolEntry, width: usize, frame: usize) -> Vec<Line<'static>> {
                 DIFF_PREVIEW,
                 None,
             ),
-            "bash" | "grep" if !output.is_empty() => boxed(
+            "bash" => boxed_tail(&mut out, output, width, OUTPUT_PREVIEW, dim(), box_title(t)),
+            "grep" => boxed(
                 &mut out,
                 &styled_lines(output, &|_| dim()),
                 width,
                 OUTPUT_PREVIEW,
-                box_title(t),
+                None,
             ),
             _ => {}
         },
@@ -591,11 +612,58 @@ fn tool_lines(t: &ToolEntry, width: usize, frame: usize) -> Vec<Line<'static>> {
     out
 }
 
-/// The title of a finished `bash` call's output box: the model's stated
-/// description, else the script the command runs.
+/// The last `max` rows of a command's output, wrapped to fit its box, and how
+/// many earlier lines are not shown at all. The end is where builds and tests
+/// report their outcome. A carriage return restarts a line, so a progress bar
+/// shows its last state.
+fn tail_rows(
+    output: &str,
+    width: usize,
+    max: usize,
+    style: Style,
+) -> (Vec<(String, Style)>, usize) {
+    let inner = width.saturating_sub(2).max(6) - 4;
+    let lines: Vec<&str> = output.trim_end().lines().collect();
+    let mut rows: Vec<(String, Style)> = Vec::new(); // newest first
+    let mut hidden = lines.len();
+    for line in lines.iter().rev() {
+        if rows.len() >= max {
+            break;
+        }
+        let line = line.trim_end_matches('\r');
+        let line = line.rsplit('\r').next().unwrap_or(line);
+        let pieces = markdown::hard_wrap(line, inner);
+        rows.extend(pieces.into_iter().rev().map(|p| (p, style)));
+        hidden -= 1;
+    }
+    rows.truncate(max);
+    rows.reverse();
+    (rows, hidden)
+}
+
+/// Box the end of a finished command's output, under a dim count of the
+/// earlier lines that did not fit.
+fn boxed_tail(
+    out: &mut Vec<Line<'static>>,
+    output: &str,
+    width: usize,
+    max: usize,
+    style: Style,
+    title: Option<&str>,
+) {
+    let (mut rows, hidden) = tail_rows(output, width, max, style);
+    if hidden > 0 {
+        let s = if hidden == 1 { "" } else { "s" };
+        rows.insert(0, (format!("… +{hidden} earlier line{s}"), dim()));
+    }
+    boxed(out, &rows, width, max + 1, title);
+}
+
+/// The title of a `bash` call's output box: the model's stated description,
+/// else the script the command runs.
 fn box_title(t: &ToolEntry) -> Option<&str> {
     if t.name != "bash"
-        || t.status != ToolStatus::Ok
+        || t.status == ToolStatus::Error
         || t.output.as_deref().unwrap_or("").is_empty()
     {
         return None;
@@ -772,6 +840,40 @@ mod tests {
         );
         assert_eq!(flushed.last().unwrap(), "· after");
         assert!(p.tail.is_empty());
+    }
+
+    #[test]
+    fn a_running_tool_shows_its_newest_output_and_never_flushes_it() {
+        let mut s = state();
+        let mut cache = ViewCache::default();
+        s.apply(AgentEvent::ToolCallStarted {
+            id: "a".into(),
+            name: "bash".into(),
+            input: json!({"command": "make"}),
+        });
+        let output: String = (1..=9).map(|i| format!("row{i}\n")).collect();
+        s.apply(AgentEvent::ToolProgress {
+            id: "a".into(),
+            output: output + "10%\r20%",
+        });
+        let tail = text(&step(&mut s, &mut cache, 20).tail).join("\n");
+        assert!(tail.contains("row9") && tail.contains("20%"), "{tail}");
+        assert!(!tail.contains("row1") && !tail.contains("10%"), "{tail}");
+
+        // Too small a budget hides rows, it does not write them out.
+        let p = step(&mut s, &mut cache, 3);
+        assert!(p.scrollback.is_empty());
+        assert_eq!(p.tail.len(), 3);
+
+        s.apply(AgentEvent::ToolCallFinished {
+            id: "a".into(),
+            output: "done".into(),
+            is_error: false,
+        });
+        let p = step(&mut s, &mut cache, 3);
+        let flushed = text(&p.scrollback).join("\n");
+        assert!(flushed.contains("[bash] make (1 line)"), "{flushed}");
+        assert!(flushed.contains("done") && !flushed.contains("row9"));
     }
 
     #[test]
@@ -1141,13 +1243,8 @@ mod tests {
     }
 
     #[test]
-    fn bash_and_grep_box_five_dim_lines_and_read_glob_show_none() {
-        for (name, boxed) in [
-            ("bash", true),
-            ("grep", true),
-            ("read", false),
-            ("glob", false),
-        ] {
+    fn grep_boxes_its_first_five_lines_and_read_glob_show_none() {
+        for (name, boxed) in [("grep", true), ("read", false), ("glob", false)] {
             let mut s = state();
             let out: String = (1..=8).map(|i| format!("row {i}\n")).collect();
             tool_done(&mut s, "a", name, json!({"pattern": "p"}), &out, false);
@@ -1162,6 +1259,39 @@ mod tests {
                 assert_eq!(t.len(), 1, "{name}: {t:?}");
             }
         }
+    }
+
+    #[test]
+    fn finished_bash_keeps_the_end_of_its_output() {
+        let out: String = (1..=8).map(|i| format!("row {i}\n")).collect();
+        let input = json!({"command": "make"});
+
+        let mut s = state();
+        tool_done(&mut s, "a", "bash", input.clone(), &out, false);
+        let t = text(&entry_lines(&s.entries[0], 40, 0, false));
+        assert_boxed(&t, 40);
+        assert_eq!(
+            box_body(&t),
+            [
+                "… +3 earlier lines",
+                "row 4",
+                "row 5",
+                "row 6",
+                "row 7",
+                "row 8"
+            ]
+        );
+
+        // Failures keep the end too, where the exit code is.
+        let mut s = state();
+        let failed = out + "[exit code 1]";
+        tool_done(&mut s, "a", "bash", input, &failed, true);
+        let lines = entry_lines(&s.entries[0], 40, 0, false);
+        let body = box_body(&text(&lines));
+        assert_eq!(body.len(), 6 + 1, "{body:?}");
+        assert_eq!(body[0], "… +3 earlier lines");
+        assert_eq!(body[6], "[exit code 1]");
+        assert_eq!(lines[3].spans[2].style.fg, Some(Color::Red));
     }
 
     #[test]

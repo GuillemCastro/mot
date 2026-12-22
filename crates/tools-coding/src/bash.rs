@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use mot_core::{Tool, ToolContext, ToolError, ToolSpec};
+use mot_core::{AgentEvent, Tool, ToolContext, ToolError, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -26,6 +26,10 @@ const MAX_TIMEOUT_SECS: u64 = 3600;
 /// After the shell exits, how long to wait for output still in flight (and
 /// for background children that inherited the pipe) before giving up on it.
 const DRAIN_IDLE: Duration = Duration::from_millis(100);
+/// Shortest time between two progress events of one command.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+/// Most bytes of recent output in one progress event.
+const PROGRESS_MAX_BYTES: usize = 4 * 1024;
 
 pub struct BashTool {
     config: Arc<CodingConfig>,
@@ -113,6 +117,9 @@ impl Tool for BashTool {
         );
         let mut buf = vec![0u8; 16 * 1024];
         let mut eof = false;
+        // Output not yet reported, and when the next report may go out.
+        let mut unreported = false;
+        let mut next_report = tokio::time::Instant::now() + PROGRESS_INTERVAL;
         let end = {
             let wait = child.wait();
             tokio::pin!(wait);
@@ -124,9 +131,21 @@ impl Tool for BashTool {
                     _ = ctx.cancel.cancelled() => break End::Cancelled,
                     _ = &mut deadline => break End::TimedOut,
                     status = &mut wait => break End::Exited(status),
+                    // Ahead of the read, so constant output cannot starve it.
+                    _ = tokio::time::sleep_until(next_report), if unreported => {
+                        unreported = false;
+                        next_report = tokio::time::Instant::now() + PROGRESS_INTERVAL;
+                        ctx.emit(AgentEvent::ToolProgress {
+                            id: ctx.call_id.clone(),
+                            output: capture.progress(),
+                        });
+                    }
                     read = rx.read(&mut buf), if !eof => match read {
                         Ok(0) | Err(_) => eof = true,
-                        Ok(n) => capture.push(&buf[..n]).await,
+                        Ok(n) => {
+                            capture.push(&buf[..n]).await;
+                            unreported = true;
+                        }
                     },
                 }
             }
@@ -439,6 +458,19 @@ impl Capture {
     fn trim_tail(&mut self) {
         let excess = self.tail.len().saturating_sub(self.cap);
         self.tail.drain(..excess);
+    }
+
+    /// The last `PROGRESS_MAX_BYTES` of output so far, from a line start when
+    /// something was cut.
+    fn progress(&self) -> String {
+        let cut = self.tail.len().saturating_sub(PROGRESS_MAX_BYTES);
+        let recent = &self.tail[cut..];
+        let start = if cut == 0 {
+            0
+        } else {
+            memchr::memchr(b'\n', recent).map_or(0, |nl| nl + 1)
+        };
+        String::from_utf8_lossy(&recent[start..]).into_owned()
     }
 
     async fn finish(mut self) -> String {

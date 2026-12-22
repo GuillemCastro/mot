@@ -44,6 +44,12 @@ pub enum AgentEvent {
         name: String,
         input: Value,
     },
+    /// A running tool's most recent output, for display only. Each event
+    /// replaces the previous one. Tools bound its size and rate.
+    ToolProgress {
+        id: String,
+        output: String,
+    },
     ToolCallFinished {
         id: String,
         output: String,
