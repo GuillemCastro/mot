@@ -121,7 +121,7 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 | Command | Description |
 |---|---|
 | `/model [filter]` | switch the active model |
-| `/thinking [level]` | show or set the thinking level (`off`, `low`, `medium`, `high`, `xhigh`, `max`) |
+| `/thinking [level]` | pick or set the thinking level (`off`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `/clear` | clear the conversation and start a new session |
 | `/tools` | list the registered tools |
 | `/stats` | show TTFT, tokens/s, token counts, cache hit rate and prompt burn by source |

@@ -1,57 +1,78 @@
 //! Slash commands: parsing and the autocomplete list.
 
+use mot_core::ThinkingLevel;
+
 use crate::SkillSummary;
 use crate::fuzzy::{Match, filter};
+
+/// What the popup offers once a command's name and a space are typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgSource {
+    None,
+    ThinkingLevels,
+}
 
 pub struct CommandSpec {
     pub name: &'static str,
     pub description: &'static str,
+    pub args: ArgSource,
 }
 
 pub const COMMANDS: [CommandSpec; 11] = [
     CommandSpec {
         name: "model",
         description: "Switch the active model",
+        args: ArgSource::None,
     },
     CommandSpec {
         name: "thinking",
-        description: "Show or set the thinking level (off, low, medium, high)",
+        description: "Set the thinking level",
+        args: ArgSource::ThinkingLevels,
     },
     CommandSpec {
         name: "clear",
         description: "Clear the conversation and start a new session",
+        args: ArgSource::None,
     },
     CommandSpec {
         name: "tools",
         description: "List the registered tools",
+        args: ArgSource::None,
     },
     CommandSpec {
         name: "skills",
         description: "List skills (activate one with /skill:<name> [message])",
+        args: ArgSource::None,
     },
     CommandSpec {
         name: "mcp",
         description: "List MCP servers; enable, disable or re-authenticate them",
+        args: ArgSource::None,
     },
     CommandSpec {
         name: "login",
         description: "Sign in to a provider (OAuth or API key)",
+        args: ArgSource::None,
     },
     CommandSpec {
         name: "logout",
         description: "Remove a stored credential",
+        args: ArgSource::None,
     },
     CommandSpec {
         name: "stats",
         description: "Show timing, token, cache and prompt burn stats",
+        args: ArgSource::None,
     },
     CommandSpec {
         name: "help",
         description: "Show commands and key bindings",
+        args: ArgSource::None,
     },
     CommandSpec {
         name: "quit",
         description: "Exit mot",
+        args: ArgSource::None,
     },
 ];
 
@@ -61,7 +82,7 @@ pub enum Command {
     Model {
         query: String,
     },
-    /// `/thinking [level]`: show the level, or set it.
+    /// `/thinking <level>`: set the level.
     Thinking {
         arg: String,
     },
@@ -129,14 +150,34 @@ pub fn parse(line: &str) -> Input {
     }
 }
 
-/// One row of the slash popup: a built-in command or a `skill:<name>` entry.
+/// What a popup row stands for, which decides what Enter does with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupKind {
+    /// Runs on Enter, or opens its argument list if it has one.
+    Command(ArgSource),
+    /// Completed on Enter so a message can follow.
+    Skill,
+    /// A value for the named command: Enter runs the command with it.
+    Argument(&'static str),
+}
+
+/// One row of the slash popup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PopupItem {
-    /// What follows the `/`: `model`, `skill:pdf`, ...
+    /// `model`, `skill:pdf`, or an argument value such as `high`.
     pub name: String,
     pub description: String,
-    /// Built-in commands run on Enter; skills are completed so a message can follow.
-    pub builtin: bool,
+    pub kind: PopupKind,
+}
+
+impl PopupItem {
+    /// Composer text with this row filled in.
+    pub fn completed(&self) -> String {
+        match self.kind {
+            PopupKind::Command(_) | PopupKind::Skill => format!("/{} ", self.name),
+            PopupKind::Argument(command) => format!("/{command} {}", self.name),
+        }
+    }
 }
 
 /// Commands and `skill:<name>` entries matching what is typed after the `/`,
@@ -147,15 +188,57 @@ pub fn suggestions(query: &str, skills: &[SkillSummary]) -> Vec<(PopupItem, Matc
         .map(|c| PopupItem {
             name: c.name.to_string(),
             description: c.description.to_string(),
-            builtin: true,
+            kind: PopupKind::Command(c.args),
         })
         .chain(skills.iter().map(|s| PopupItem {
             name: format!("skill:{}", s.name),
             description: s.description.lines().next().unwrap_or("").to_string(),
-            builtin: false,
+            kind: PopupKind::Skill,
         }))
         .collect();
-    filter(query, &items, |i| i.name.clone())
+    rank(query, &items)
+}
+
+/// Values for `command`'s argument matching `query`, best first. Empty for
+/// commands without an argument list.
+pub fn argument_suggestions(
+    command: &str,
+    query: &str,
+    thinking: ThinkingLevel,
+) -> Vec<(PopupItem, Match)> {
+    let Some(spec) = COMMANDS.iter().find(|c| c.name == command) else {
+        return Vec::new();
+    };
+    let items: Vec<PopupItem> = match spec.args {
+        ArgSource::None => return Vec::new(),
+        ArgSource::ThinkingLevels => ThinkingLevel::ALL
+            .into_iter()
+            .map(|level| {
+                let current = if level == thinking { " (current)" } else { "" };
+                PopupItem {
+                    name: level.to_string(),
+                    description: format!("{}{current}", describe(level)),
+                    kind: PopupKind::Argument(spec.name),
+                }
+            })
+            .collect(),
+    };
+    rank(query, &items)
+}
+
+fn describe(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Off => "No extended reasoning",
+        ThinkingLevel::Low => "Light reasoning",
+        ThinkingLevel::Medium => "Moderate reasoning",
+        ThinkingLevel::High => "Deep reasoning",
+        ThinkingLevel::XHigh => "Extra deep reasoning",
+        ThinkingLevel::Max => "Maximum reasoning",
+    }
+}
+
+fn rank(query: &str, items: &[PopupItem]) -> Vec<(PopupItem, Match)> {
+    filter(query, items, |i| i.name.clone())
         .into_iter()
         .map(|(i, m)| (items[i].clone(), m))
         .collect()

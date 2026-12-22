@@ -15,7 +15,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::commands::COMMANDS;
+use crate::commands::{COMMANDS, PopupKind};
 use crate::login::{self, LoginModal, LoginStep, LogoutModal};
 use crate::markdown::{dim, hard_wrap, wrap};
 use crate::mcp::{McpModal, McpStep};
@@ -307,7 +307,11 @@ fn draw_popup(f: &mut Frame, state: &AppState, room: Rect) {
         .skip(first)
         .take(shown)
         .map(|(i, (cmd, m))| {
-            let mut spans = vec![Span::raw(" /")];
+            let lead = match cmd.kind {
+                PopupKind::Argument(_) => " ",
+                PopupKind::Command(_) | PopupKind::Skill => " /",
+            };
+            let mut spans = vec![Span::raw(lead)];
             spans.extend(highlight(
                 &cmd.name,
                 &m.indices,
@@ -535,7 +539,7 @@ fn help_lines(state: &AppState) -> Vec<Line<'static>> {
         ("Alt+Enter / Shift+Enter", "newline"),
         ("Up / Down", "input history (on first / last line)"),
         ("Esc", "cancel the running turn"),
-        ("Tab", "complete a slash command"),
+        ("Tab", "complete a slash command or its value"),
         ("/skill:<name> [text]", "activate a skill, then send text"),
         ("//text", "send a message that starts with /"),
     ]
@@ -1482,6 +1486,16 @@ mod tests {
             .expect("popup row");
         assert!(line.contains("Clear the conversation"), "{line}");
         assert!(!out.iter().any(|l| l.contains("/tools")), "filtered out");
+    }
+
+    #[test]
+    fn thinking_popup_lists_levels_without_a_slash() {
+        let mut s = state();
+        s.composer.insert_str("/thinking ");
+        let out = screen(&mut s, 70, 20);
+        assert!(out.iter().any(|l| l.contains("(current)")), "{out:#?}");
+        let row = out.iter().find(|l| l.contains("xhigh")).expect("level row");
+        assert!(!row.contains('/'), "{row}");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use mot_core::{
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use crate::commands::{self, Command, Input, PopupItem};
+use crate::commands::{self, ArgSource, Command, Input, PopupItem, PopupKind};
 use crate::editor::Composer;
 use crate::fuzzy::{self, Match};
 use crate::keymap::{Action, Context, Keymap};
@@ -819,21 +819,37 @@ impl AppState {
 
     // ---- input ------------------------------------------------------------
 
-    /// Command names being typed, when the composer holds only `/word`.
+    /// Completions for the slash command being typed: names while the composer
+    /// holds only `/word`, then values if the command has an argument list.
     pub fn popup(&self) -> Option<Vec<(PopupItem, Match)>> {
-        let text = self.composer.text();
-        let word = text.strip_prefix('/')?;
-        if word.starts_with('/') || word.contains(char::is_whitespace) {
+        let body = self.composer.text().strip_prefix('/')?;
+        if body.starts_with('/') {
             return None;
         }
-        let items = commands::suggestions(word, &self.skills);
+        let items = match body.split_once(char::is_whitespace) {
+            None => commands::suggestions(body, &self.skills),
+            Some((name, arg)) => commands::argument_suggestions(name, arg.trim(), self.thinking),
+        };
         (!items.is_empty()).then_some(items)
+    }
+
+    /// Select the best match, or the value in effect while a thinking level
+    /// has yet to be typed. Call after every composer edit.
+    fn reset_popup_selection(&mut self) {
+        let current = (self.composer.text().trim_end() == "/thinking")
+            .then(|| self.popup())
+            .flatten()
+            .and_then(|items| {
+                let level = self.thinking.as_str();
+                items.iter().position(|(i, _)| i.name == level)
+            });
+        self.popup_selected = current.unwrap_or(0);
     }
 
     pub fn handle_paste(&mut self, text: &str) {
         if matches!(self.overlay, Overlay::None) {
             self.composer.insert_str(text);
-            self.popup_selected = 0;
+            self.reset_popup_selection();
         } else if let Overlay::Models(p) = &mut self.overlay {
             p.query.push_str(&text.replace(['\r', '\n'], " "));
             p.selected = 0;
@@ -926,25 +942,30 @@ impl AppState {
                 if let Some(items) = &popup {
                     let idx = self.popup_selected.min(items.len() - 1);
                     let item = &items[idx].0;
-                    let typed_in_full = self.composer.text().trim() == format!("/{}", item.name);
-                    if !item.builtin && !typed_in_full {
-                        // A skill takes a message: complete it and wait.
-                        let completed = format!("/{} ", item.name);
+                    let completed = item.completed();
+                    let run = match item.kind {
+                        PopupKind::Command(args) => args == ArgSource::None,
+                        // A skill takes a message: complete it and wait, unless
+                        // the whole name is typed already.
+                        PopupKind::Skill => self.composer.text().trim() == completed.trim(),
+                        PopupKind::Argument(_) => true,
+                    };
+                    if !run {
                         self.composer.set_text(&completed);
-                        self.popup_selected = 0;
+                        self.reset_popup_selection();
                         return Vec::new();
                     }
-                    if !item.builtin {
-                        return self.submit(); // the whole name is typed: activate it
+                    if !matches!(item.kind, PopupKind::Command(_)) {
+                        self.composer.set_text(&completed);
+                        return self.submit();
                     }
                     let name = item.name.as_str();
                     self.composer.take();
-                    self.popup_selected = 0;
+                    self.reset_popup_selection();
                     return self.run_command(match name {
                         "model" => Command::Model {
                             query: String::new(),
                         },
-                        "thinking" => Command::Thinking { arg: String::new() },
                         "clear" => Command::Clear,
                         "tools" => Command::Tools,
                         "skills" => Command::Skills,
@@ -964,9 +985,8 @@ impl AppState {
             KeyCode::Tab => {
                 if let Some(items) = &popup {
                     let idx = self.popup_selected.min(items.len() - 1);
-                    let completed = format!("/{} ", items[idx].0.name);
-                    self.composer.set_text(&completed);
-                    self.popup_selected = 0;
+                    self.composer.set_text(&items[idx].0.completed());
+                    self.reset_popup_selection();
                 }
                 Vec::new()
             }
@@ -1013,12 +1033,12 @@ impl AppState {
             }
             KeyCode::Backspace => {
                 self.composer.backspace();
-                self.popup_selected = 0;
+                self.reset_popup_selection();
                 Vec::new()
             }
             KeyCode::Delete => {
                 self.composer.delete();
-                self.popup_selected = 0;
+                self.reset_popup_selection();
                 Vec::new()
             }
             KeyCode::Char(c) if ctrl => {
@@ -1032,7 +1052,7 @@ impl AppState {
                     'j' => self.composer.newline(),
                     _ => {}
                 }
-                self.popup_selected = 0;
+                self.reset_popup_selection();
                 Vec::new()
             }
             KeyCode::Char('b') if alt => {
@@ -1045,7 +1065,7 @@ impl AppState {
             }
             KeyCode::Char(c) if !alt => {
                 self.composer.insert_char(c);
-                self.popup_selected = 0;
+                self.reset_popup_selection();
                 Vec::new()
             }
             _ => Vec::new(),
@@ -1088,30 +1108,17 @@ impl AppState {
                 self.overlay = Overlay::Models(ModelPicker::new(self.model.as_ref(), &query));
                 vec![Effect::RequestModels]
             }
-            Command::Thinking { arg } => {
-                if arg.is_empty() {
-                    let levels = ThinkingLevel::ALL.map(|l| l.to_string()).join(", ");
-                    self.push_notice(
-                        format!(
-                            "Thinking is {} (set with /thinking: {levels})",
-                            self.thinking
-                        ),
-                        false,
-                    );
-                    return Vec::new();
+            Command::Thinking { arg } => match arg.parse::<ThinkingLevel>() {
+                Ok(level) => {
+                    self.thinking = level;
+                    self.push_notice(format!("Thinking set to {level}"), false);
+                    vec![Effect::SetThinking(level)]
                 }
-                match arg.parse::<ThinkingLevel>() {
-                    Ok(level) => {
-                        self.thinking = level;
-                        self.push_notice(format!("Thinking set to {level}"), false);
-                        vec![Effect::SetThinking(level)]
-                    }
-                    Err(e) => {
-                        self.push_notice(e, true);
-                        Vec::new()
-                    }
+                Err(e) => {
+                    self.push_notice(e, true);
+                    Vec::new()
                 }
-            }
+            },
             Command::Clear => {
                 self.entries.clear();
                 self.flushed = 0;
@@ -2173,7 +2180,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_command_reports_sets_and_rejects_levels() {
+    fn thinking_command_sets_and_rejects_levels() {
         let last_notice = |s: &AppState| match &s.entries.last().unwrap().kind {
             Kind::Notice { text, error } => (text.clone(), *error),
             _ => panic!("no notice"),
@@ -2181,11 +2188,12 @@ mod tests {
 
         let mut s = state();
         type_str(&mut s, "/thinking");
-        // The popup is open on a bare name: Enter runs the command with no argument.
+        // Enter on the bare name opens the level list instead of running.
         assert!(s.handle_key(key(KeyCode::Enter)).is_empty());
-        assert!(last_notice(&s).0.starts_with("Thinking is off"));
+        assert_eq!(s.composer.text(), "/thinking ");
+        assert_eq!(s.popup().unwrap().len(), ThinkingLevel::ALL.len());
 
-        type_str(&mut s, "/thinking HIGH");
+        type_str(&mut s, "HIGH");
         assert_eq!(
             s.handle_key(key(KeyCode::Enter)),
             [Effect::SetThinking(ThinkingLevel::High)]
@@ -2208,6 +2216,36 @@ mod tests {
             [Effect::SetThinking(ThinkingLevel::XHigh)]
         );
         assert_eq!(last_notice(&s), ("Thinking set to xhigh".into(), false));
+    }
+
+    #[test]
+    fn thinking_levels_complete_from_the_popup_starting_on_the_current_one() {
+        let selected = |s: &AppState| s.popup().unwrap()[s.popup_selected].0.clone();
+
+        let mut s = state();
+        s.thinking = ThinkingLevel::Medium;
+        type_str(&mut s, "/thinking ");
+        assert_eq!(selected(&s).name, "medium");
+        assert!(selected(&s).description.ends_with("(current)"));
+        s.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            s.handle_key(key(KeyCode::Enter)),
+            [Effect::SetThinking(ThinkingLevel::High)]
+        );
+        assert!(s.composer.is_empty());
+
+        // Every level typed in full selects itself, even inside another name.
+        for level in ThinkingLevel::ALL {
+            type_str(&mut s, &format!("/thinking {level}"));
+            assert_eq!(selected(&s).name, level.as_str());
+            s.handle_key(key(KeyCode::Esc));
+        }
+
+        // Tab fills the value in without applying it.
+        type_str(&mut s, "/thinking me");
+        assert!(s.handle_key(key(KeyCode::Tab)).is_empty());
+        assert_eq!(s.composer.text(), "/thinking medium");
+        assert_eq!(s.thinking, ThinkingLevel::High);
     }
 
     // ---- /model picker ----------------------------------------------------
