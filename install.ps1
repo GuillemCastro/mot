@@ -69,8 +69,11 @@ function Confirm-Install {
 }
 
 function Get-Target {
-    $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
-    if ($arch -ne 'X64') { Fail "unsupported architecture: $arch (see $GitHub/releases)" }
+    # Not RuntimeInformation::OSArchitecture: in Windows PowerShell 5.1 consoles
+    # PSReadLine can shadow that type, and the property then reads as null.
+    # PROCESSOR_ARCHITEW6432 is only set in emulated shells and names the real CPU.
+    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    if ($arch -ne 'AMD64') { Fail "unsupported architecture: $arch (see $GitHub/releases)" }
     return 'x86_64-pc-windows-msvc'
 }
 
