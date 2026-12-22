@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mot_core::{Tool, ToolError};
+use mot_core::{AgentEvent, Tool, ToolError};
 use serde_json::json;
 
 use super::{cfg, err_text, run};
@@ -80,6 +80,29 @@ async fn runs_in_ctx_cwd_and_reports_no_output() {
     assert_eq!(
         run(&tool, &ctx, json!({"command": "true"})).await.unwrap(),
         "(no output)"
+    );
+}
+
+#[tokio::test]
+async fn reports_output_while_the_command_is_still_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, mut rx) = ctx(dir.path());
+    let tool = BashTool::new(cfg());
+    // The command cannot finish until its first line has been reported.
+    let command = "echo one; while [ ! -e go ]; do sleep 0.02; done; echo two";
+    let release = async {
+        let event = rx.recv().await.unwrap();
+        std::fs::write(dir.path().join("go"), "").unwrap();
+        event
+    };
+    let (out, event) = tokio::join!(
+        run(&tool, &ctx, json!({"command": command, "timeout_secs": 10})),
+        release
+    );
+    assert_eq!(out.unwrap(), "one\ntwo\n");
+    assert!(
+        matches!(&event, AgentEvent::ToolProgress { id, output } if id == "test" && output == "one\n"),
+        "{event:?}"
     );
 }
 

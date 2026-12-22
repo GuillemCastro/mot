@@ -532,6 +532,16 @@ impl AppState {
                     took: None,
                 }));
             }
+            AgentEvent::ToolProgress { id, output } => {
+                if let Some(entry) = self.entries.iter_mut().rev().find(|e| {
+                    matches!(&e.kind, Kind::Tool(t)
+                        if t.call_id == id && t.status == ToolStatus::Running)
+                }) && let Kind::Tool(t) = &mut entry.kind
+                {
+                    t.output = Some(output);
+                    entry.rev += 1;
+                }
+            }
             AgentEvent::ToolCallFinished {
                 id,
                 output,

@@ -1200,6 +1200,7 @@ mod tests {
                 AgentEvent::TokenDelta(_) => "token",
                 AgentEvent::ThinkingDelta(_) => "thinking",
                 AgentEvent::ToolCallStarted { .. } => "tool_started",
+                AgentEvent::ToolProgress { .. } => "tool_progress",
                 AgentEvent::ToolCallFinished { .. } => "tool_finished",
                 AgentEvent::TurnCompleted { .. } => "turn_completed",
                 AgentEvent::ApprovalRequired { .. } => "approval",
