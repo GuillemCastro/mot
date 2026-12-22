@@ -86,7 +86,7 @@ impl Stats {
 
     /// The request goes out again after `delay`. The wait is not the model's
     /// latency, so time to first token counts from the retry.
-    pub fn rate_limited(&mut self, delay: Duration) {
+    pub fn retrying(&mut self, delay: Duration) {
         self.turn_start = Some(Instant::now() + delay);
     }
 

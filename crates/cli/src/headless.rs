@@ -165,7 +165,8 @@ fn consume<O: Write, E: Write>(
                     let _ = writeln!(err, "{label} -> ok{took}");
                 }
             }
-            AgentEvent::RateLimited {
+            AgentEvent::Retrying {
+                reason,
                 delay,
                 attempt,
                 max_attempts,
@@ -173,7 +174,7 @@ fn consume<O: Write, E: Write>(
                 break_line(&mut out, &mut mid_line);
                 let _ = writeln!(
                     err,
-                    "mot: rate limited, retrying in {} ({attempt}/{max_attempts})",
+                    "mot: {reason}, retrying in {} ({attempt}/{max_attempts})",
                     format_duration(delay)
                 );
             }

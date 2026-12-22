@@ -78,9 +78,10 @@ pub enum ProviderError {
     Request(String),
     #[error("API error {status}: {message}")]
     Api { status: u16, message: String },
-    /// HTTP 429 that waiting can fix. An exhausted quota is an `Api` error.
-    #[error("rate limited{}: {message}", try_again(.retry_after))]
-    RateLimited {
+    /// An HTTP error that waiting can fix. An exhausted quota is an `Api` error.
+    #[error("{reason}{}: {message}", try_again(.retry_after))]
+    Retryable {
+        reason: RetryReason,
         message: String,
         /// How long the server asked to wait, when it said so.
         retry_after: Option<Duration>,
@@ -94,6 +95,36 @@ pub enum ProviderError {
     /// No usable credentials; the message says how to sign in.
     #[error("not authenticated: {0}")]
     Auth(String),
+}
+
+/// Why a request is worth sending again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RetryReason {
+    /// HTTP 429.
+    #[error("rate limited")]
+    RateLimited,
+    /// The service has no capacity right now (503, 529).
+    #[error("overloaded ({0})")]
+    Overloaded(u16),
+    /// A gateway in front of the service failed (502, 504).
+    #[error("gateway error ({0})")]
+    Gateway(u16),
+    /// HTTP 500.
+    #[error("server error (500)")]
+    ServerError,
+}
+
+impl RetryReason {
+    /// `None` for a status that waiting is not expected to fix.
+    pub fn from_status(status: u16) -> Option<Self> {
+        match status {
+            429 => Some(Self::RateLimited),
+            500 => Some(Self::ServerError),
+            502 | 504 => Some(Self::Gateway(status)),
+            503 | 529 => Some(Self::Overloaded(status)),
+            _ => None,
+        }
+    }
 }
 
 fn try_again(after: &Option<Duration>) -> String {

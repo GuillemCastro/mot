@@ -27,23 +27,23 @@ use crate::tool::{Access, Tool, ToolContext, ToolError, ToolSpec};
 /// Default for [`AgentConfig::max_parallel_tools`].
 pub const DEFAULT_MAX_PARALLEL_TOOLS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 
-/// Retries of one rate limited request. Without a server hint the waits are 2,
-/// 4, 8, 16 and 32 seconds, which together outlast a per-minute limit.
-const MAX_RATE_LIMIT_RETRIES: u32 = 5;
+/// Retries of one failed request. Without a server hint the waits are 2, 4, 8,
+/// 16 and 32 seconds, which together outlast a per-minute limit.
+const MAX_RETRIES: u32 = 5;
 /// A server asking for a longer wait (a used up plan window can take hours) is
 /// reported right away instead of leaving the run hanging.
-const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(120);
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(120);
 
 /// Wait before retry number `attempt` (from 1), or `None` to give up.
-fn rate_limit_delay(attempt: u32, retry_after: Option<Duration>) -> Option<Duration> {
-    if attempt > MAX_RATE_LIMIT_RETRIES {
+fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Option<Duration> {
+    if attempt > MAX_RETRIES {
         return None;
     }
     let delay = match retry_after {
         Some(asked) => asked.max(Duration::from_secs(1)),
         None => Duration::from_secs(1 << attempt),
     };
-    (delay <= MAX_RATE_LIMIT_WAIT).then_some(delay)
+    (delay <= MAX_RETRY_WAIT).then_some(delay)
 }
 
 /// Fixed for the agent's lifetime.
@@ -313,7 +313,7 @@ impl AgentLoop {
         }
     }
 
-    /// Send the request, waiting and trying again while it is rate limited.
+    /// Send the request, waiting and trying again while the failure is retryable.
     async fn open_stream(
         &self,
         provider: &dyn Provider,
@@ -327,18 +327,23 @@ impl AgentLoop {
                 _ = cancel.cancelled() => return Err(AgentError::Cancelled),
                 s = provider.stream(request) => s,
             };
-            let retry_after = match &result {
-                Err(ProviderError::RateLimited { retry_after, .. }) => *retry_after,
+            let (reason, retry_after) = match &result {
+                Err(ProviderError::Retryable {
+                    reason,
+                    retry_after,
+                    ..
+                }) => (*reason, *retry_after),
                 _ => return Ok(result?),
             };
             attempt += 1;
-            let Some(delay) = rate_limit_delay(attempt, retry_after) else {
+            let Some(delay) = retry_delay(attempt, retry_after) else {
                 return Ok(result?);
             };
-            self.emit(AgentEvent::RateLimited {
+            self.emit(AgentEvent::Retrying {
+                reason,
                 delay,
                 attempt,
-                max_attempts: MAX_RATE_LIMIT_RETRIES,
+                max_attempts: MAX_RETRIES,
             });
             tokio::select! {
                 biased;
@@ -689,6 +694,7 @@ impl TurnBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::RetryReason;
     use crate::tool::{Tool, ToolError, ToolSpec};
     use async_trait::async_trait;
     use std::collections::VecDeque;
@@ -1223,7 +1229,7 @@ mod tests {
             .map(|e| match e {
                 AgentEvent::TurnStarted { .. } => "turn_started",
                 AgentEvent::RequestSent { .. } => "request_sent",
-                AgentEvent::RateLimited { .. } => "rate_limited",
+                AgentEvent::Retrying { .. } => "retrying",
                 AgentEvent::TokenDelta(_) => "token",
                 AgentEvent::ThinkingDelta(_) => "thinking",
                 AgentEvent::ToolCallStarted { .. } => "tool_started",
@@ -1642,24 +1648,26 @@ mod tests {
         assert!(output.starts_with("[output elided"), "{output}");
     }
 
-    /// Rate limits the first `failures` requests, then answers.
-    struct Limited {
+    /// Fails the first `failures` requests with `reason`, then answers.
+    struct Flaky {
+        reason: RetryReason,
         failures: u32,
         retry_after: Option<Duration>,
         requests: std::sync::atomic::AtomicU32,
     }
 
     #[async_trait]
-    impl Provider for Limited {
+    impl Provider for Flaky {
         fn name(&self) -> &str {
-            "limited"
+            "flaky"
         }
         async fn stream(&self, _: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
             let n = self
                 .requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n < self.failures {
-                return Err(ProviderError::RateLimited {
+                return Err(ProviderError::Retryable {
+                    reason: self.reason,
                     message: "slow down".into(),
                     retry_after: self.retry_after,
                 });
@@ -1668,14 +1676,16 @@ mod tests {
         }
     }
 
-    /// Run against `Limited`: the result, the announced waits in seconds, and
+    /// Run against `Flaky`: the result, the announced waits in seconds, and
     /// the number of requests made.
-    async fn run_limited(
+    async fn run_flaky(
+        reason: RetryReason,
         failures: u32,
         retry_after: Option<Duration>,
         cancel: &CancellationToken,
     ) -> (Result<RunSummary, AgentError>, Vec<u64>, u32) {
-        let provider = Arc::new(Limited {
+        let provider = Arc::new(Flaky {
+            reason,
             failures,
             retry_after,
             requests: Default::default(),
@@ -1688,7 +1698,7 @@ mod tests {
         let waits = drain(&mut rx)
             .into_iter()
             .filter_map(|e| match e {
-                AgentEvent::RateLimited { delay, .. } => Some(delay.as_secs()),
+                AgentEvent::Retrying { delay, .. } => Some(delay.as_secs()),
                 _ => None,
             })
             .collect();
@@ -1699,7 +1709,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn rate_limited_requests_are_retried_with_growing_waits() {
         let began = tokio::time::Instant::now();
-        let (result, waits, _) = run_limited(3, None, &CancellationToken::new()).await;
+        let (result, waits, _) =
+            run_flaky(RetryReason::RateLimited, 3, None, &CancellationToken::new()).await;
         assert_eq!(result.unwrap().turns, 1);
         assert_eq!(waits, [2, 4, 8]);
         assert_eq!(began.elapsed().as_secs(), 14);
@@ -1708,23 +1719,54 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_servers_wait_is_used_when_given() {
         let asked = Some(Duration::from_secs(7));
-        let (result, waits, _) = run_limited(2, asked, &CancellationToken::new()).await;
+        let (result, waits, _) = run_flaky(
+            RetryReason::RateLimited,
+            2,
+            asked,
+            &CancellationToken::new(),
+        )
+        .await;
         assert!(result.is_ok());
         assert_eq!(waits, [7, 7]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_persistent_rate_limit_ends_the_run() {
-        let (result, waits, requests) = run_limited(99, None, &CancellationToken::new()).await;
+        let (result, waits, requests) = run_flaky(
+            RetryReason::RateLimited,
+            99,
+            None,
+            &CancellationToken::new(),
+        )
+        .await;
         assert_eq!(result.unwrap_err().to_string(), "rate limited: slow down");
         assert_eq!(waits, [2, 4, 8, 16, 32]);
         assert_eq!(requests, 6);
     }
 
     #[tokio::test(start_paused = true)]
+    async fn server_errors_are_retried_like_rate_limits() {
+        for (reason, error) in [
+            (RetryReason::Overloaded(529), "overloaded (529): slow down"),
+            (RetryReason::Gateway(502), "gateway error (502): slow down"),
+            (RetryReason::ServerError, "server error (500): slow down"),
+        ] {
+            let (result, waits, _) = run_flaky(reason, 99, None, &CancellationToken::new()).await;
+            assert_eq!(result.unwrap_err().to_string(), error);
+            assert_eq!(waits, [2, 4, 8, 16, 32], "{reason}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_wait_of_hours_fails_at_once_and_says_how_long() {
         let asked = Some(Duration::from_secs(2 * 3600 + 300));
-        let (result, waits, requests) = run_limited(1, asked, &CancellationToken::new()).await;
+        let (result, waits, requests) = run_flaky(
+            RetryReason::RateLimited,
+            1,
+            asked,
+            &CancellationToken::new(),
+        )
+        .await;
         assert_eq!(
             result.unwrap_err().to_string(),
             "rate limited (try again in 2h 5m): slow down"
@@ -1736,10 +1778,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cancelling_interrupts_the_wait() {
         let cancel = CancellationToken::new();
-        let (run, ()) = tokio::join!(run_limited(99, None, &cancel), async {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            cancel.cancel();
-        });
+        let (run, ()) = tokio::join!(
+            run_flaky(RetryReason::RateLimited, 99, None, &cancel),
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                cancel.cancel();
+            }
+        );
         assert!(matches!(run.0, Err(AgentError::Cancelled)));
         assert_eq!(run.2, 1);
     }

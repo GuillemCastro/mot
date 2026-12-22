@@ -242,8 +242,8 @@ pub struct AppState {
     pub flushed_lines: usize,
     /// Set by `/clear`: the app wipes the visible screen before the next frame.
     pub needs_screen_clear: bool,
-    /// While waiting out a rate limit: when the retry goes out, and its
-    /// number as `attempt/max`.
+    /// While waiting to retry a request: when it goes out, and what to show,
+    /// as `reason, retry attempt/max`.
     pub retry: Option<(Instant, String)>,
     assistant_open: bool,
     thinking_open: bool,
@@ -491,13 +491,17 @@ impl AppState {
                 self.stats.turn_started(context);
             }
             AgentEvent::RequestSent { harness } => self.stats.request_sent(harness),
-            AgentEvent::RateLimited {
+            AgentEvent::Retrying {
+                reason,
                 delay,
                 attempt,
                 max_attempts,
             } => {
-                self.stats.rate_limited(delay);
-                self.retry = Some((Instant::now() + delay, format!("{attempt}/{max_attempts}")));
+                self.stats.retrying(delay);
+                self.retry = Some((
+                    Instant::now() + delay,
+                    format!("{reason}, retry {attempt}/{max_attempts}"),
+                ));
             }
             AgentEvent::TokenDelta(text) => {
                 self.busy = true;

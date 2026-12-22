@@ -148,8 +148,6 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 | `mot logout --all` | Remove every provider's credentials. Conflicts with `provider`. |
 | `mot auth status` | Show each provider's credential source. Never prints secrets. |
 
-When a provider rate limits a request (HTTP 429), `mot` waits and retries up to 5 times. It follows the provider's `retry-after` header when there is one. If the provider asks for more than 2 minutes, or the account is out of quota, the run stops with an error.
-
 Exit codes: `0` success, `1` failure, `130` cancelled.
 
 </details>

@@ -143,12 +143,9 @@ fn draw_composer(
     let busy = state.busy;
     let title = if busy {
         let activity = match &state.retry {
-            Some((at, attempt)) => {
+            Some((at, retry)) => {
                 let left = at.saturating_duration_since(Instant::now());
-                format!(
-                    "rate limited, retry {attempt} in {}s",
-                    left.as_secs_f64().ceil()
-                )
+                format!("{retry} in {}s", left.as_secs_f64().ceil())
             }
             None => "working".to_string(),
         };
@@ -1397,19 +1394,23 @@ mod tests {
     }
 
     #[test]
-    fn a_rate_limit_shows_a_countdown_until_the_reply_starts() {
+    fn a_retry_shows_a_countdown_until_the_reply_starts() {
         let mut s = state();
         s.busy = true;
-        s.apply(AgentEvent::RateLimited {
+        s.apply(AgentEvent::Retrying {
+            reason: mot_core::RetryReason::Overloaded(529),
             delay: std::time::Duration::from_secs(600),
             attempt: 2,
             max_attempts: 5,
         });
         let text = screen(&mut s, 80, 24).join("\n");
-        assert!(text.contains("rate limited, retry 2/5 in 600s"), "{text}");
+        assert!(
+            text.contains("overloaded (529), retry 2/5 in 600s"),
+            "{text}"
+        );
         s.apply(AgentEvent::TokenDelta("hi".into()));
         let text = screen(&mut s, 80, 24).join("\n");
-        assert!(!text.contains("rate limited"), "{text}");
+        assert!(!text.contains("overloaded"), "{text}");
         assert!(text.contains("working"), "{text}");
     }
 

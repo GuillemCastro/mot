@@ -737,10 +737,7 @@ mod tests {
         let (base, _server) =
             serve_once("502 Bad Gateway", "text/plain", "upstream down\n".into()).await;
         match call(Credentials::ApiKey("k".into()), &base).await {
-            Err(ProviderError::Api {
-                status: 502,
-                message,
-            }) => assert_eq!(message, "upstream down"),
+            Err(ProviderError::Retryable { message, .. }) => assert_eq!(message, "upstream down"),
             other => panic!("unexpected {other:?}"),
         }
     }

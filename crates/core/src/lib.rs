@@ -20,8 +20,8 @@ pub use event::{AgentEvent, ContextSizes, EventSender};
 pub use message::{ContentBlock, ImageData, Message, ProjectContextInfo, Role};
 pub use model_ref::{ModelRef, ModelRefError};
 pub use provider::{
-    ChatRequest, ChunkStream, ModelInfo, Provider, ProviderError, ProviderResolver, StopReason,
-    StreamChunk, ThinkingLevel, Usage,
+    ChatRequest, ChunkStream, ModelInfo, Provider, ProviderError, ProviderResolver, RetryReason,
+    StopReason, StreamChunk, ThinkingLevel, Usage,
 };
 pub use prune::PrunePolicy;
 pub use registry::ToolRegistry;

@@ -4,7 +4,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 use crate::model_ref::ModelRef;
-use crate::provider::Usage;
+use crate::provider::{RetryReason, Usage};
 
 /// Bytes of each part of a model request. Consumers estimate tokens from these.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -36,9 +36,10 @@ pub enum AgentEvent {
     RequestSent {
         harness: std::time::Duration,
     },
-    /// The provider rate limited the request. The same request goes out again
+    /// The request failed in a way that waiting can fix. It goes out again
     /// after `delay`, as retry number `attempt` of at most `max_attempts`.
-    RateLimited {
+    Retrying {
+        reason: RetryReason,
         delay: std::time::Duration,
         attempt: u32,
         max_attempts: u32,

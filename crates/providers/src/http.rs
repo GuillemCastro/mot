@@ -2,12 +2,12 @@
 
 use std::time::Duration;
 
-use mot_core::ProviderError;
+use mot_core::{ProviderError, RetryReason};
 use reqwest::header::HeaderMap;
 use serde::Deserialize;
 
 /// Send an already-authorized request; non-2xx becomes `ProviderError::Api`,
-/// or `RateLimited` for a 429 that waiting can fix.
+/// or `Retryable` for a status that waiting can fix.
 pub(crate) async fn send(rb: reqwest::RequestBuilder) -> Result<reqwest::Response, ProviderError> {
     let response = rb
         .send()
@@ -19,8 +19,11 @@ pub(crate) async fn send(rb: reqwest::RequestBuilder) -> Result<reqwest::Respons
     }
     let retry_after = retry_after(response.headers());
     let text = response.text().await.unwrap_or_default();
-    if status.as_u16() == 429 && !quota_exhausted(&text) {
-        return Err(ProviderError::RateLimited {
+    if let Some(reason) = RetryReason::from_status(status.as_u16())
+        && !(reason == RetryReason::RateLimited && quota_exhausted(&text))
+    {
+        return Err(ProviderError::Retryable {
+            reason,
             message: api_error_message(&text),
             retry_after,
         });
@@ -117,7 +120,8 @@ mod tests {
             ("429 Too Many Requests\r\nretry-after: -1", None),
         ] {
             match error_for(status, body).await {
-                ProviderError::RateLimited {
+                ProviderError::Retryable {
+                    reason: RetryReason::RateLimited,
                     message,
                     retry_after,
                 } => {
@@ -127,6 +131,39 @@ mod tests {
                 other => panic!("unexpected {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn only_transient_server_errors_are_retryable() {
+        for (status, expect) in [
+            ("500 Internal Server Error", Some(RetryReason::ServerError)),
+            ("502 Bad Gateway", Some(RetryReason::Gateway(502))),
+            (
+                "503 Service Unavailable",
+                Some(RetryReason::Overloaded(503)),
+            ),
+            ("504 Gateway Timeout", Some(RetryReason::Gateway(504))),
+            ("529 Overloaded", Some(RetryReason::Overloaded(529))),
+            ("501 Not Implemented", None),
+            ("505 HTTP Version Not Supported", None),
+            ("400 Bad Request", None),
+        ] {
+            let got = match error_for(status, "{}").await {
+                ProviderError::Retryable { reason, .. } => Some(reason),
+                ProviderError::Api { .. } => None,
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(got, expect, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_error_carries_the_servers_wait() {
+        let err = error_for("503 Service Unavailable\r\nretry-after: 7", "{}").await;
+        assert!(
+            matches!(err, ProviderError::Retryable { retry_after: Some(d), .. } if d.as_secs() == 7),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]

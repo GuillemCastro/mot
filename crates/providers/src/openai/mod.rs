@@ -512,6 +512,15 @@ impl OpenAiProvider {
                 }
                 ProviderError::Api { status, message }
             }
+            ProviderError::Retryable {
+                reason,
+                message,
+                retry_after,
+            } => ProviderError::Retryable {
+                reason,
+                message: format!("{operation} with model {model:?} failed: {message}"),
+                retry_after,
+            },
             e => e,
         })?;
         web::answer(response, target).await
@@ -1046,7 +1055,7 @@ mod discovery_tests {
             .with_model_overrides(overrides());
         assert!(matches!(
             p.fetch_models().await,
-            Err(ProviderError::Api { status: 503, .. })
+            Err(ProviderError::Retryable { .. })
         ));
         let models = p.list_models().await.unwrap();
         assert_eq!(models.len(), 1);
