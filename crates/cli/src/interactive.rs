@@ -24,7 +24,6 @@ use tokio::task::{JoinError, JoinHandle};
 pub struct Options {
     /// `None` until a model has been selected.
     pub model: Option<ModelRef>,
-    pub max_turns: u32,
     pub max_parallel_tools: std::num::NonZeroUsize,
     pub thinking: ThinkingLevel,
     pub system: Option<String>,
@@ -122,7 +121,6 @@ pub async fn run(
         mcp.start(registry.clone());
     }
     let mut config = AgentConfig::new();
-    config.max_turns = opts.max_turns;
     config.max_parallel_tools = opts.max_parallel_tools;
     config.system = opts.system;
     config.cwd = opts.cwd;
@@ -713,7 +711,6 @@ mod tests {
         let (commands, command_rx) = mpsc::unbounded_channel();
         let registry = Arc::new(RwLock::new(ToolRegistry::new()));
         let mut config = AgentConfig::new();
-        config.max_turns = 5;
         config.cwd = dir.path().to_path_buf();
         let (active, active_rx) = watch::channel(model.clone());
         let agent = Arc::new(AgentLoop::new(

@@ -585,7 +585,7 @@ mod tests {
     #[tokio::test]
     async fn provider_chunks_assemble_into_a_replayable_assistant_message() {
         // Full path: SSE bytes -> chunks -> mot-core's AgentLoop -> history.
-        struct Fixture(String);
+        struct Fixture(std::sync::Mutex<Option<String>>);
 
         #[async_trait::async_trait]
         impl Provider for Fixture {
@@ -593,8 +593,9 @@ mod tests {
                 "fixture"
             }
             async fn stream(&self, _: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
-                let piece: Result<Vec<u8>, std::convert::Infallible> =
-                    Ok(self.0.clone().into_bytes());
+                let raw = self.0.lock().unwrap().take();
+                let raw = raw.ok_or_else(|| ProviderError::Request("script exhausted".into()))?;
+                let piece: Result<Vec<u8>, std::convert::Infallible> = Ok(raw.into_bytes());
                 Ok(chunk_stream(
                     futures_util::stream::iter([piece]),
                     false,
@@ -605,9 +606,7 @@ mod tests {
 
         let (tx, _rx) = mpsc::unbounded_channel();
         // One turn only: the unregistered tool yields an error result and the
-        // loop then stops at max_turns, leaving turn one's message to inspect.
-        let mut cfg = AgentConfig::new();
-        cfg.max_turns = 1;
+        // second request fails, leaving turn one's message to inspect.
         struct One(Arc<dyn Provider>);
 
         #[async_trait::async_trait]
@@ -622,10 +621,12 @@ mod tests {
 
         let agent = AgentLoop::new(
             SessionId::new(),
-            Arc::new(One(Arc::new(Fixture(tool_fixture())))),
+            Arc::new(One(Arc::new(Fixture(std::sync::Mutex::new(Some(
+                tool_fixture(),
+            )))))),
             Arc::new(RwLock::new(ToolRegistry::new())),
             tx,
-            cfg,
+            AgentConfig::new(),
             RuntimeSettings::new(mot_core::ModelRef::new("anthropic", "m")),
         );
         let mut history = vec![Message::user("weather?")];

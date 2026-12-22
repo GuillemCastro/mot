@@ -33,8 +33,6 @@ use headless::{Options, Status};
 use providers::{NO_PROVIDERS, ProviderRegistry};
 use web::WebSearch;
 
-const DEFAULT_MAX_TURNS: u32 = 50;
-
 /// mot: a fast, lightweight AI agent harness.
 ///
 /// Without --prompt, opens the interactive terminal UI.
@@ -51,10 +49,6 @@ struct Cli {
     /// Model to use, as <provider>/<model>. Otherwise use config or the last-used model
     #[arg(short, long, value_parser = NonEmptyStringValueParser::new())]
     model: Option<String>,
-
-    /// Maximum model requests per run [default: 50]
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
-    max_turns: Option<u32>,
 
     /// Reasoning effort: off, low, medium, high, xhigh or max. Otherwise use config or the saved level
     #[arg(long, value_name = "LEVEL")]
@@ -140,7 +134,6 @@ fn real_main() -> Result<ExitCode> {
         command,
         prompt,
         model,
-        max_turns,
         thinking,
         resume,
     } = Cli::parse();
@@ -223,8 +216,8 @@ fn real_main() -> Result<ExitCode> {
             runtime()?.block_on(update::run(check, &mut std::io::stdout()))?;
             Ok(ExitCode::SUCCESS)
         }
-        (None, Some(prompt)) => headless_mode(prompt, model, max_turns, thinking),
-        (None, None) => interactive_mode(model, max_turns, thinking, resume),
+        (None, Some(prompt)) => headless_mode(prompt, model, thinking),
+        (None, None) => interactive_mode(model, thinking, resume),
     }
 }
 
@@ -232,16 +225,14 @@ fn real_main() -> Result<ExitCode> {
 fn headless_mode(
     prompt: String,
     model: Option<String>,
-    max_turns: Option<u32>,
     thinking: Option<ThinkingLevel>,
 ) -> Result<ExitCode> {
     let mut config = Config::load()?;
     let providers = load_providers(&mut config)?;
     let mut runtime_state = runtime_state::RuntimeState::load(config::data_dir());
     let max_parallel_tools = config.max_parallel_tools;
-    let (model, max_turns, thinking) = resolve(
+    let (model, thinking) = resolve(
         model,
-        max_turns,
         thinking,
         config,
         &providers,
@@ -291,7 +282,6 @@ fn headless_mode(
             Options {
                 prompt,
                 model: model.clone(),
-                max_turns,
                 max_parallel_tools,
                 thinking,
                 system: Some(system_prompt(&cwd)),
@@ -316,7 +306,6 @@ fn headless_mode(
 /// `mot` with no prompt: the terminal UI.
 fn interactive_mode(
     model: Option<String>,
-    max_turns: Option<u32>,
     thinking: Option<ThinkingLevel>,
     resume: Option<String>,
 ) -> Result<ExitCode> {
@@ -340,9 +329,8 @@ fn interactive_mode(
         .transpose()?;
     let session_model = resume.as_ref().map(|(session, _)| &session.model);
     let max_parallel_tools = config.max_parallel_tools;
-    let (model, max_turns, thinking) = resolve(
+    let (model, thinking) = resolve(
         model,
-        max_turns,
         thinking,
         config,
         &providers,
@@ -378,7 +366,6 @@ fn interactive_mode(
         active,
         interactive::Options {
             model,
-            max_turns,
             max_parallel_tools,
             thinking,
             system: Some(system_prompt(&cwd)),
@@ -457,16 +444,12 @@ fn load_providers(config: &mut Config) -> Result<Arc<ProviderRegistry>> {
 /// for providers that are no longer configured without contacting any provider.
 fn resolve(
     cli_model: Option<String>,
-    cli_max_turns: Option<u32>,
     cli_thinking: Option<ThinkingLevel>,
     config: Config,
     providers: &ProviderRegistry,
     (session_model, last_model): (Option<&ModelRef>, Option<&ModelRef>),
     last_thinking: Option<ThinkingLevel>,
-) -> Result<(Option<ModelRef>, u32, ThinkingLevel)> {
-    if config.max_turns == Some(0) {
-        bail!("config: max_turns must be at least 1");
-    }
+) -> Result<(Option<ModelRef>, ThinkingLevel)> {
     let model = if let Some(model) = cli_model {
         Some(providers.check_model(&model, "--model")?)
     } else if let Some(model) = session_model {
@@ -482,9 +465,6 @@ fn resolve(
     };
     Ok((
         model,
-        cli_max_turns
-            .or(config.max_turns)
-            .unwrap_or(DEFAULT_MAX_TURNS),
         cli_thinking
             .or(config.thinking)
             .or(last_thinking)
@@ -504,12 +484,10 @@ mod tests {
 
     #[test]
     fn flags_parse() {
-        let cli =
-            Cli::try_parse_from(["mot", "-p", "hi", "--model", "m1", "--max-turns", "3"]).unwrap();
+        let cli = Cli::try_parse_from(["mot", "-p", "hi", "--model", "m1"]).unwrap();
         assert_eq!(cli.prompt.as_deref(), Some("hi"));
         assert!(cli.command.is_none());
         assert_eq!(cli.model.as_deref(), Some("m1"));
-        assert_eq!(cli.max_turns, Some(3));
     }
 
     #[test]
@@ -521,9 +499,8 @@ mod tests {
     }
 
     #[test]
-    fn zero_turns_and_empty_values_are_rejected() {
+    fn empty_values_are_rejected() {
         assert!(Cli::try_parse_from(["mot", "-p", ""]).is_err());
-        assert!(Cli::try_parse_from(["mot", "-p", "x", "--max-turns", "0"]).is_err());
         assert!(Cli::try_parse_from(["mot", "--resume", ""]).is_err());
     }
 
@@ -573,7 +550,6 @@ mod tests {
     fn precedence_is_cli_then_config_then_last_used_model() {
         let cfg = || Config {
             model: Some("work/from-config".into()),
-            max_turns: Some(9),
             thinking: Some(ThinkingLevel::Low),
             ..Config::default()
         };
@@ -582,7 +558,6 @@ mod tests {
         assert_eq!(
             resolve(
                 Some("work/from-cli".into()),
-                Some(2),
                 Some(ThinkingLevel::High),
                 cfg(),
                 &p,
@@ -593,15 +568,10 @@ mod tests {
                 Some(ThinkingLevel::Medium),
             )
             .unwrap(),
-            (
-                Some(ModelRef::new("work", "from-cli")),
-                2,
-                ThinkingLevel::High
-            )
+            (Some(ModelRef::new("work", "from-cli")), ThinkingLevel::High)
         );
         assert_eq!(
             resolve(
-                None,
                 None,
                 None,
                 cfg(),
@@ -612,13 +582,11 @@ mod tests {
             .unwrap(),
             (
                 Some(ModelRef::new("work", "from-config")),
-                9,
                 ThinkingLevel::Low
             )
         );
         assert_eq!(
             resolve(
-                None,
                 None,
                 None,
                 Config::default(),
@@ -627,7 +595,7 @@ mod tests {
                 Some(ThinkingLevel::Medium)
             )
             .unwrap(),
-            (Some(remembered.clone()), 50, ThinkingLevel::Medium)
+            (Some(remembered.clone()), ThinkingLevel::Medium)
         );
     }
 
@@ -643,7 +611,6 @@ mod tests {
         let (model, ..) = resolve(
             None,
             None,
-            None,
             config(),
             &p,
             (Some(&session), Some(&global)),
@@ -654,7 +621,6 @@ mod tests {
 
         let removed = ModelRef::new("removed", "from-session");
         let err = resolve(
-            None,
             None,
             None,
             config(),
@@ -671,7 +637,6 @@ mod tests {
         let p = providers();
         let err = resolve(
             Some("claude-sonnet-5-5".into()),
-            None,
             None,
             Config::default(),
             &p,
@@ -690,7 +655,7 @@ mod tests {
             model: Some("claude-sonnet-5-5".into()),
             ..Config::default()
         };
-        let err = resolve(None, None, None, config, &p, (None, None), None)
+        let err = resolve(None, None, config, &p, (None, None), None)
             .unwrap_err()
             .to_string();
         assert!(
@@ -703,7 +668,6 @@ mod tests {
     fn an_unknown_provider_prefix_lists_the_configured_names() {
         let err = resolve(
             Some("antropic/x".into()),
-            None,
             None,
             Config::default(),
             &providers(),
@@ -726,16 +690,8 @@ mod tests {
             CredentialStore::with_backend(Arc::new(mot_providers::MemoryBackend::default())),
         )
         .unwrap();
-        let (model, _, thinking) = resolve(
-            None,
-            None,
-            None,
-            Config::default(),
-            &empty,
-            (None, None),
-            None,
-        )
-        .unwrap();
+        let (model, thinking) =
+            resolve(None, None, Config::default(), &empty, (None, None), None).unwrap();
         assert_eq!(thinking, ThinkingLevel::Off);
         assert_eq!(model, None);
     }
@@ -757,8 +713,7 @@ mod tests {
                 providers: config.providers.clone(),
                 ..Config::default()
             };
-            let (model, ..) =
-                resolve(None, None, None, config, &providers, (None, last), None).unwrap();
+            let (model, ..) = resolve(None, None, config, &providers, (None, last), None).unwrap();
             assert_eq!(model, None);
         }
     }
@@ -768,14 +723,5 @@ mod tests {
         let cli = Cli::try_parse_from(["mot", "--thinking", "medium"]).unwrap();
         assert_eq!(cli.thinking, Some(ThinkingLevel::Medium));
         assert!(Cli::try_parse_from(["mot", "--thinking", "extreme"]).is_err());
-    }
-
-    #[test]
-    fn zero_max_turns_in_config_is_rejected() {
-        let cfg = Config {
-            max_turns: Some(0),
-            ..Config::default()
-        };
-        assert!(resolve(None, None, None, cfg, &providers(), (None, None), None).is_err());
     }
 }
