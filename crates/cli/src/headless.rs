@@ -39,6 +39,8 @@ struct Consumed<O, E> {
     err: E,
     /// Last byte written to `out` was not a newline.
     mid_line: bool,
+    /// Writing to `out` failed (closed pipe), which cancelled the run.
+    broken: bool,
 }
 
 /// Run `opts.prompt` to completion. Replies go to `out`; errors and the usage
@@ -85,10 +87,10 @@ where
         Ok(c) => c,
         Err(panic) => std::panic::resume_unwind(panic),
     };
-    // A failed write to stdout (closed pipe) cancels the run; exit quietly.
-    let broken_pipe = cancel.is_cancelled() && !matches!(result, Err(AgentError::Cancelled));
     match &result {
-        _ if broken_pipe => Status::Failed,
+        // The run may have finished or stopped as cancelled by now. Either way
+        // the reply was not delivered; exit quietly.
+        _ if c.broken => Status::Failed,
         Ok(summary) => {
             if c.mid_line {
                 let _ = c.out.write_all(b"\n");
@@ -176,7 +178,12 @@ fn consume<O: Write, E: Write>(
     if thinking {
         let _ = write_flush(&mut err, b"\n");
     }
-    Consumed { out, err, mid_line }
+    Consumed {
+        out,
+        err,
+        mid_line,
+        broken,
+    }
 }
 
 fn write_flush<W: Write>(w: &mut W, bytes: &[u8]) -> io::Result<()> {
@@ -442,6 +449,36 @@ mod tests {
         assert_eq!(status, Status::Failed);
         assert!(cancel.is_cancelled());
         assert_eq!(err.text(), "", "no noise after the reader went away");
+    }
+
+    /// Sends one token, then stalls until the run is cancelled.
+    struct Stalling;
+
+    #[async_trait]
+    impl Provider for Stalling {
+        fn name(&self) -> &str {
+            "stalling"
+        }
+        async fn stream(&self, _: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
+            use futures_util::{StreamExt, stream};
+            let first = stream::iter([Ok(StreamChunk::TextDelta("a".into()))]);
+            Ok(Box::pin(first.chain(stream::pending())))
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_stdout_fails_even_when_the_agent_stops_as_cancelled() {
+        let err = Shared::default();
+        let status = run(
+            Resolver::only("test", Arc::new(Stalling)),
+            opts(),
+            CancellationToken::new(),
+            ClosedPipe,
+            err.clone(),
+        )
+        .await;
+        assert_eq!(status, Status::Failed);
+        assert_eq!(err.text(), "");
     }
 
     #[test]
