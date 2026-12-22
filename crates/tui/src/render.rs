@@ -527,9 +527,10 @@ fn help_lines(state: &AppState) -> Vec<Line<'static>> {
     };
     lines.push(head("Commands"));
     for c in &COMMANDS {
+        let also: String = c.aliases.iter().map(|a| format!(" (also /{a})")).collect();
         lines.push(Line::from(vec![
             Span::styled(format!("  /{:<8}", c.name), Style::new().fg(Color::Cyan)),
-            Span::raw(c.description),
+            Span::raw(format!("{}{also}", c.description)),
         ]));
     }
     lines.push(Line::default());

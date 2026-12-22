@@ -978,23 +978,12 @@ impl AppState {
                         self.composer.set_text(&completed);
                         return self.submit();
                     }
-                    let name = item.name.as_str();
                     self.composer.take();
                     self.reset_popup_selection();
-                    return self.run_command(match name {
-                        "model" => Command::Model {
-                            query: String::new(),
-                        },
-                        "clear" => Command::Clear,
-                        "tools" => Command::Tools,
-                        "skills" => Command::Skills,
-                        "mcp" => Command::Mcp,
-                        "login" => Command::Login,
-                        "logout" => Command::Logout,
-                        "stats" => Command::NerdStats,
-                        "help" => Command::Help,
-                        _ => Command::Quit,
-                    });
+                    return match commands::parse(&completed) {
+                        Input::Command(command) => self.run_command(command),
+                        _ => Vec::new(),
+                    };
                 }
                 if self.composer.is_empty() {
                     return Vec::new();
@@ -2308,6 +2297,19 @@ mod tests {
         assert!(s.handle_key(key(KeyCode::Tab)).is_empty());
         assert_eq!(s.composer.text(), "/thinking medium");
         assert_eq!(s.thinking, ThinkingLevel::High);
+    }
+
+    #[test]
+    fn enter_on_an_alias_runs_its_command() {
+        for (typed, effect) in [
+            ("/new", Effect::Clear),
+            ("/switch", Effect::RequestModels),
+            ("/exit", Effect::Quit),
+        ] {
+            let mut s = state();
+            type_str(&mut s, typed);
+            assert_eq!(s.handle_key(key(KeyCode::Enter)), [effect], "{typed}");
+        }
     }
 
     // ---- /model picker ----------------------------------------------------

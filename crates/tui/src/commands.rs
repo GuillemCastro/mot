@@ -14,67 +14,87 @@ pub enum ArgSource {
 
 pub struct CommandSpec {
     pub name: &'static str,
+    /// Other names that run the same command. Suggested only once typed.
+    pub aliases: &'static [&'static str],
     pub description: &'static str,
     pub args: ArgSource,
 }
 
-pub const COMMANDS: [CommandSpec; 11] = [
+pub static COMMANDS: [CommandSpec; 11] = [
     CommandSpec {
         name: "model",
+        aliases: &["switch"],
         description: "Switch the active model",
         args: ArgSource::None,
     },
     CommandSpec {
         name: "thinking",
+        aliases: &[],
         description: "Set the thinking level",
         args: ArgSource::ThinkingLevels,
     },
     CommandSpec {
         name: "clear",
+        aliases: &["new"],
         description: "Clear the conversation and start a new session",
         args: ArgSource::None,
     },
     CommandSpec {
         name: "tools",
+        aliases: &[],
         description: "List the registered tools",
         args: ArgSource::None,
     },
     CommandSpec {
         name: "skills",
+        aliases: &[],
         description: "List skills (activate one with /skill:<name> [message])",
         args: ArgSource::None,
     },
     CommandSpec {
         name: "mcp",
+        aliases: &[],
         description: "List MCP servers; enable, disable or re-authenticate them",
         args: ArgSource::None,
     },
     CommandSpec {
         name: "login",
+        aliases: &[],
         description: "Sign in to a provider (OAuth or API key)",
         args: ArgSource::None,
     },
     CommandSpec {
         name: "logout",
+        aliases: &[],
         description: "Remove a stored credential",
         args: ArgSource::None,
     },
     CommandSpec {
         name: "stats",
+        aliases: &[],
         description: "Show timing, token, cache and prompt burn stats",
         args: ArgSource::None,
     },
     CommandSpec {
         name: "help",
+        aliases: &[],
         description: "Show commands and key bindings",
         args: ArgSource::None,
     },
     CommandSpec {
         name: "quit",
+        aliases: &["exit"],
         description: "Exit mot",
         args: ArgSource::None,
     },
 ];
+
+/// The command called `name`, by its own name or an alias.
+fn find(name: &str) -> Option<&'static CommandSpec> {
+    COMMANDS
+        .iter()
+        .find(|c| c.name == name || c.aliases.contains(&name))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -126,7 +146,7 @@ pub fn parse(line: &str) -> Input {
         Some((name, args)) => (name, args.trim()),
         None => (body, ""),
     };
-    match name {
+    match find(name).map_or(name, |c| c.name) {
         "model" => Input::Command(Command::Model {
             query: args.to_string(),
         }),
@@ -145,7 +165,7 @@ pub fn parse(line: &str) -> Input {
         "logout" => Input::Command(Command::Logout),
         "stats" => Input::Command(Command::NerdStats),
         "help" | "?" => Input::Command(Command::Help),
-        "quit" | "exit" => Input::Command(Command::Quit),
+        "quit" => Input::Command(Command::Quit),
         other => Input::Unknown(other.to_string()),
     }
 }
@@ -181,15 +201,22 @@ impl PopupItem {
 }
 
 /// Commands and `skill:<name>` entries matching what is typed after the `/`,
-/// best first.
+/// best first. Aliases are listed only when the query is a prefix of one.
 pub fn suggestions(query: &str, skills: &[SkillSummary]) -> Vec<(PopupItem, Match)> {
+    let typed = query.to_lowercase();
+    let row = |c: &CommandSpec, name: &str| PopupItem {
+        name: name.to_string(),
+        description: c.description.to_string(),
+        kind: PopupKind::Command(c.args),
+    };
+    let aliases = COMMANDS
+        .iter()
+        .flat_map(|c| c.aliases.iter().map(move |a| (c, *a)))
+        .filter(|(_, a)| !typed.is_empty() && a.starts_with(&typed));
     let items: Vec<PopupItem> = COMMANDS
         .iter()
-        .map(|c| PopupItem {
-            name: c.name.to_string(),
-            description: c.description.to_string(),
-            kind: PopupKind::Command(c.args),
-        })
+        .map(|c| row(c, c.name))
+        .chain(aliases.map(|(c, a)| row(c, a)))
         .chain(skills.iter().map(|s| PopupItem {
             name: format!("skill:{}", s.name),
             description: s.description.lines().next().unwrap_or("").to_string(),
@@ -206,7 +233,7 @@ pub fn argument_suggestions(
     query: &str,
     thinking: ThinkingLevel,
 ) -> Vec<(PopupItem, Match)> {
-    let Some(spec) = COMMANDS.iter().find(|c| c.name == command) else {
+    let Some(spec) = find(command) else {
         return Vec::new();
     };
     let items: Vec<PopupItem> = match spec.args {
@@ -265,7 +292,6 @@ mod tests {
         assert_eq!(parse("  /tools "), Input::Command(Command::Tools));
         assert_eq!(parse("/help"), Input::Command(Command::Help));
         assert_eq!(parse("/quit"), Input::Command(Command::Quit));
-        assert_eq!(parse("/exit"), Input::Command(Command::Quit));
         assert_eq!(
             parse("/model"),
             Input::Command(Command::Model { query: "".into() })
@@ -274,6 +300,18 @@ mod tests {
             parse("/model  son net "),
             Input::Command(Command::Model {
                 query: "son net".into()
+            })
+        );
+    }
+
+    #[test]
+    fn aliases_run_their_command_and_keep_its_arguments() {
+        assert_eq!(parse("/new"), Input::Command(Command::Clear));
+        assert_eq!(parse("/exit"), Input::Command(Command::Quit));
+        assert_eq!(
+            parse("/switch sonnet"),
+            Input::Command(Command::Model {
+                query: "sonnet".into()
             })
         );
     }
@@ -333,6 +371,9 @@ mod tests {
         assert_eq!(names("mo"), ["model"]);
         assert_eq!(names("cl"), ["clear"]);
         assert_eq!(names("hp"), ["help"]);
+        assert_eq!(names("ne"), ["new"], "aliases appear once typed");
+        assert_eq!(names("sw"), ["switch"]);
+        assert_eq!(names("ex"), ["exit"]);
         assert_eq!(names("lo"), ["login", "logout"], "both match, prefix order");
         assert_eq!(names("logo"), ["logout"]);
         // "t" prefixes thinking and tools; it also occurs inside logout and quit, but ranks lower.
