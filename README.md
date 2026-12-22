@@ -111,8 +111,8 @@ mot logout --all                     # remove every stored credential
 | `Enter` | send |
 | `Alt+Enter` / `Shift+Enter` | newline |
 | `Up` / `Down` | input history (on first / last line) |
-| `Esc` | cancel the running turn |
-| `Ctrl+C` | cancel the running turn (never quits) |
+| `Esc` | close the open overlay, otherwise cancel the running turn |
+| `Ctrl+C` | clear the input, then close the open overlay, then cancel the running turn, one per press (never quits) |
 | `Ctrl+D` | quit when the input is empty, otherwise delete forward |
 | `//text` | send a message that starts with `/` |
 

@@ -890,10 +890,19 @@ impl AppState {
     fn run_action(&mut self, action: Action) -> Vec<Effect> {
         match action {
             Action::Interrupt => {
+                if !self.composer.is_empty() {
+                    self.composer.clear();
+                    self.reset_popup_selection();
+                    return Vec::new();
+                }
                 if let Overlay::Approval(_) = self.overlay {
                     self.answer_approval(false);
+                    return Vec::new();
                 }
-                self.overlay = Overlay::None;
+                if !matches!(self.overlay, Overlay::None) {
+                    self.overlay = Overlay::None;
+                    return Vec::new();
+                }
                 if self.busy {
                     self.set_hint("Cancelling…");
                     vec![Effect::Cancel]
@@ -2129,6 +2138,49 @@ mod tests {
         assert!(s.handle_key(ctrl('c')).is_empty());
         assert!(!s.should_quit);
         assert!(s.hint.as_ref().unwrap().0.contains("Ctrl+D"));
+    }
+
+    #[test]
+    fn ctrl_c_clears_the_input_whether_or_not_a_turn_is_running() {
+        let mut s = state();
+        type_str(&mut s, "draft");
+        assert!(s.handle_key(ctrl('c')).is_empty());
+        assert!(s.composer.is_empty());
+        assert!(s.hint.is_none(), "clearing text needs no hint");
+
+        s.busy = true;
+        type_str(&mut s, "draft");
+        assert!(s.handle_key(ctrl('c')).is_empty(), "only clears");
+        assert!(s.composer.is_empty());
+        assert_eq!(s.handle_key(ctrl('c')), [Effect::Cancel]);
+    }
+
+    #[test]
+    fn ctrl_c_clears_then_closes_the_overlay_then_cancels() {
+        let mut s = state();
+        s.busy = true;
+        s.overlay = Overlay::Stats { scroll: 0 };
+        type_str(&mut s, "draft");
+        assert!(s.handle_key(ctrl('c')).is_empty());
+        assert!(s.composer.is_empty());
+        assert!(matches!(s.overlay, Overlay::Stats { .. }));
+        assert!(s.handle_key(ctrl('c')).is_empty());
+        assert!(matches!(s.overlay, Overlay::None));
+        assert_eq!(s.handle_key(ctrl('c')), [Effect::Cancel]);
+    }
+
+    #[test]
+    fn esc_closes_the_overlay_first_and_then_cancels_the_turn() {
+        for overlay in [Overlay::Stats { scroll: 0 }, Overlay::Help { scroll: 0 }] {
+            let mut s = state();
+            s.busy = true;
+            type_str(&mut s, "draft");
+            s.overlay = overlay;
+            assert!(s.handle_key(key(KeyCode::Esc)).is_empty());
+            assert!(matches!(s.overlay, Overlay::None));
+            assert_eq!(s.handle_key(key(KeyCode::Esc)), [Effect::Cancel]);
+            assert_eq!(s.composer.text(), "draft");
+        }
     }
 
     #[test]

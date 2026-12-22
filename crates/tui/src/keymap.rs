@@ -14,7 +14,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 /// What a shortcut does. Handled by `AppState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// Cancel the running turn (and close any overlay).
+    /// One step per press: clear the input, else close the overlay, else
+    /// cancel the running turn.
     Interrupt,
     Quit,
 }
@@ -23,7 +24,7 @@ impl Action {
     /// One line for `/help`.
     pub fn description(self) -> &'static str {
         match self {
-            Self::Interrupt => "cancel the running turn",
+            Self::Interrupt => "clear the input or cancel the turn",
             Self::Quit => "quit (when the input is empty)",
         }
     }
