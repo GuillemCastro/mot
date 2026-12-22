@@ -538,7 +538,7 @@ fn help_lines(state: &AppState) -> Vec<Line<'static>> {
         ("Enter", "send"),
         ("Alt+Enter / Shift+Enter", "newline"),
         ("Up / Down", "input history (on first / last line)"),
-        ("Esc", "cancel the running turn"),
+        ("Esc", "close the overlay or cancel the turn"),
         ("Tab", "complete a slash command or its value"),
         ("/skill:<name> [text]", "activate a skill, then send text"),
         ("//text", "send a message that starts with /"),
@@ -1900,7 +1900,12 @@ mod tests {
 
         s.overlay = crate::state::Overlay::Help { scroll: 100 };
         let help = screen(&mut s, 100, 40);
-        for needle in ["Ctrl+C", "cancel the running turn", "Ctrl+D", "quit"] {
+        for needle in [
+            "Ctrl+C",
+            "clear the input or cancel the turn",
+            "Ctrl+D",
+            "quit",
+        ] {
             assert!(
                 help.iter().any(|l| l.contains(needle)),
                 "{needle}\n{help:#?}"
