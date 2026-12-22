@@ -1179,7 +1179,6 @@ mod tests {
                 AgentEvent::ToolProgress { .. } => "tool_progress",
                 AgentEvent::ToolCallFinished { .. } => "tool_finished",
                 AgentEvent::TurnCompleted { .. } => "turn_completed",
-                AgentEvent::ApprovalRequired { .. } => "approval",
                 AgentEvent::ModelChanged(_) => "model_changed",
                 AgentEvent::Error(_) => "error",
                 AgentEvent::RunFinished => "run_finished",
@@ -1514,38 +1513,6 @@ mod tests {
             events.as_slice(),
             [.., AgentEvent::Error(_), AgentEvent::RunFinished]
         ));
-    }
-
-    #[tokio::test]
-    async fn approval_round_trip_and_denial_without_listener() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let ctx = ToolContext {
-            call_id: "c1".into(),
-            cwd: PathBuf::from("."),
-            cancel: CancellationToken::new(),
-            events: tx,
-            registry: Arc::new(RwLock::new(ToolRegistry::new())),
-        };
-
-        let responder = async {
-            match rx.recv().await {
-                Some(AgentEvent::ApprovalRequired {
-                    id,
-                    action,
-                    responder,
-                }) => {
-                    assert_eq!((id.as_str(), action.as_str()), ("c1", "rm -rf /"));
-                    responder.send(true).unwrap();
-                }
-                e => panic!("unexpected {e:?}"),
-            }
-        };
-        let (approved, _) = tokio::join!(ctx.request_approval("rm -rf /"), responder);
-        assert!(approved);
-
-        // Receiver gone => denied rather than hanging.
-        drop(rx);
-        assert!(!ctx.request_approval("anything").await);
     }
 
     #[tokio::test]

@@ -169,7 +169,6 @@ fn consume<O: Write, E: Write>(
                 break_line(&mut out, &mut mid_line);
                 let _ = writeln!(err, "mot: error: {message}");
             }
-            // Approval requests are denied by dropping their responder.
             _ => {}
         }
     }

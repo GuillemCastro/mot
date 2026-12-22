@@ -571,7 +571,6 @@ fn want_overlay(state: &AppState, width: u16) -> u16 {
         Overlay::Skills { .. } => boxed(skills_lines(&state.skills).len()),
         Overlay::Help { .. } => boxed(help_lines(state).len()),
         Overlay::Stats { .. } => boxed(stats_lines(state).len()),
-        Overlay::Approval(_) => 8,
         Overlay::Login(m) => boxed(login_body(m, modal_inner(width)).lines.len()),
         Overlay::Logout(m) => boxed(logout_body(m, modal_inner(width)).lines.len()),
         Overlay::Mcp(m) => boxed(mcp_body(m, modal_inner(width)).lines.len()),
@@ -611,36 +610,6 @@ fn draw_overlay(f: &mut Frame, state: &mut AppState, room: Rect, cursor: &mut Op
             let lines = help.unwrap_or_default();
             let rows = draw_scroll_box(f, room, " Help ", lines, scroll, " Esc close ");
             state.view.overlay_rows = rows;
-        }
-        Overlay::Approval(a) => {
-            let area = centered(room, box_width(room.width, 64, 0), room.height);
-            f.render_widget(Clear, area);
-            let block = Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(Style::new().fg(Color::Yellow))
-                .title(Span::styled(
-                    " Approval required ",
-                    Style::new().fg(Color::Yellow),
-                ));
-            let inner = block.inner(area);
-            f.render_widget(block, area);
-            let mut lines = vec![Line::from(Span::styled(
-                format!("Tool call {}", a.id),
-                dim(),
-            ))];
-            lines.extend(wrap(
-                vec![Span::raw(a.action.clone())],
-                inner.width as usize,
-                &[],
-                &[],
-            ));
-            lines.push(Line::default());
-            lines.push(Line::from(vec![
-                Span::styled("[y] allow", Style::new().fg(Color::Green)),
-                Span::raw("   "),
-                Span::styled("[n] deny", Style::new().fg(Color::Red)),
-            ]));
-            f.render_widget(Paragraph::new(lines), inner);
         }
         Overlay::Login(m) => draw_modal(f, room, " Login ", |w| login_body(m, w), cursor),
         Overlay::Logout(m) => draw_modal(f, room, " Logout ", |w| logout_body(m, w), cursor),
@@ -1978,7 +1947,7 @@ mod tests {
     #[test]
     fn overlays_fit_the_terminal_and_keep_the_composer_and_status() {
         use crate::state::Overlay;
-        let overlays: [fn(&mut AppState); 5] = [
+        let overlays: [fn(&mut AppState); 4] = [
             |s| s.overlay = Overlay::Help { scroll: 0 },
             |s| {
                 s.overlay = Overlay::Tools {
@@ -1993,13 +1962,6 @@ mod tests {
             |s| {
                 s.composer.insert_str("/login ");
                 press(s, crossterm::event::KeyCode::Enter);
-            },
-            |s| {
-                s.apply(AgentEvent::ApprovalRequired {
-                    id: "c1".into(),
-                    action: "rm -rf /tmp/x".into(),
-                    responder: tokio::sync::oneshot::channel().0,
-                })
             },
         ];
         for open in overlays {

@@ -1,7 +1,7 @@
 //! Events streamed from the agent loop to any consumer (TUI, CLI, tests).
 
 use serde_json::Value;
-use tokio::sync::{mpsc::UnboundedSender, oneshot};
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::model_ref::ModelRef;
 use crate::provider::Usage;
@@ -54,13 +54,6 @@ pub enum AgentEvent {
         id: String,
         output: String,
         is_error: bool,
-    },
-    /// A tool asks permission for `action`. `id` is the tool call id.
-    /// Dropping `responder` (or answering `false`) denies.
-    ApprovalRequired {
-        id: String,
-        action: String,
-        responder: oneshot::Sender<bool>,
     },
     /// The active model changed (see `AgentLoop::update_settings`); it applies
     /// from the next model request.

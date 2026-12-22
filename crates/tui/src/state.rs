@@ -4,7 +4,7 @@
 //! [`AppState::handle_paste`], and anything that must reach the backend comes
 //! out as an [`Effect`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -13,7 +13,6 @@ use mot_core::{
     ThinkingLevel, ToolSpec, Usage,
 };
 use serde_json::Value;
-use tokio::sync::oneshot;
 
 use crate::commands::{self, ArgSource, Command, Input, PopupItem, PopupKind};
 use crate::editor::Composer;
@@ -68,12 +67,6 @@ pub struct ToolEntry {
     pub output: Option<String>,
     pub started: Instant,
     pub took: Option<Duration>,
-}
-
-pub struct Approval {
-    pub id: String,
-    pub action: String,
-    responder: Option<oneshot::Sender<bool>>,
 }
 
 pub struct ModelPicker {
@@ -134,7 +127,6 @@ pub enum Overlay {
     Stats {
         scroll: usize,
     },
-    Approval(Approval),
     Login(Box<LoginModal>),
     Logout(LogoutModal),
     Mcp(McpModal),
@@ -246,7 +238,6 @@ pub struct AppState {
     thinking_open: bool,
     /// After `/clear` mid-run, drop the old run's events until it ends.
     discard_until_finished: bool,
-    approvals: VecDeque<Approval>,
     /// Credential status of every known provider.
     pub auth: Vec<AuthEntry>,
     kinds: Vec<ProviderKind>,
@@ -347,7 +338,6 @@ impl AppState {
             assistant_open: false,
             thinking_open: false,
             discard_until_finished: false,
-            approvals: VecDeque::new(),
             auth: config.auth.clone(),
             kinds: config.kinds.clone(),
             project_context: None,
@@ -474,7 +464,6 @@ impl AppState {
             if matches!(event, AgentEvent::RunFinished) {
                 self.discard_until_finished = false;
             }
-            // A pending approval's responder is dropped, which denies it.
             return;
         }
         match event {
@@ -565,18 +554,6 @@ impl AppState {
                     entry.rev += 1;
                 }
             }
-            AgentEvent::ApprovalRequired {
-                id,
-                action,
-                responder,
-            } => {
-                self.approvals.push_back(Approval {
-                    id,
-                    action,
-                    responder: Some(responder),
-                });
-                self.show_next_approval();
-            }
             AgentEvent::TurnCompleted { usage } => {
                 self.stats.turn_completed(&usage);
                 self.usage.add(&usage);
@@ -603,15 +580,6 @@ impl AppState {
                     }
                 }
             }
-        }
-    }
-
-    fn show_next_approval(&mut self) {
-        if matches!(self.overlay, Overlay::Approval(_)) {
-            return;
-        }
-        if let Some(a) = self.approvals.pop_front() {
-            self.overlay = Overlay::Approval(a);
         }
     }
 
@@ -903,10 +871,6 @@ impl AppState {
                 if !self.composer.is_empty() {
                     self.composer.clear();
                     self.reset_popup_selection();
-                    return Vec::new();
-                }
-                if let Overlay::Approval(_) = self.overlay {
-                    self.answer_approval(false);
                     return Vec::new();
                 }
                 if !matches!(self.overlay, Overlay::None) {
@@ -1208,28 +1172,10 @@ impl AppState {
         vec![Effect::ActivateSkill { name, input: args }]
     }
 
-    fn answer_approval(&mut self, allow: bool) {
-        if let Overlay::Approval(a) = &mut self.overlay {
-            if let Some(tx) = a.responder.take() {
-                let _ = tx.send(allow);
-            }
-            self.overlay = Overlay::None;
-        }
-        self.show_next_approval();
-    }
-
     fn overlay_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         let page = self.page().unsigned_abs();
         match &mut self.overlay {
             Overlay::None | Overlay::Stats { .. } => Vec::new(),
-            Overlay::Approval(_) => {
-                match key.code {
-                    KeyCode::Char('y' | 'Y') | KeyCode::Enter => self.answer_approval(true),
-                    KeyCode::Char('n' | 'N') | KeyCode::Esc => self.answer_approval(false),
-                    _ => {}
-                }
-                Vec::new()
-            }
             Overlay::Help { scroll }
             | Overlay::Skills { scroll }
             | Overlay::Tools { scroll, .. } => {
@@ -1510,30 +1456,6 @@ mod tests {
             });
         }
         assert_eq!((s.usage.input_tokens, s.usage.output_tokens), (30, 5));
-    }
-
-    #[test]
-    fn approval_requests_are_answered_through_the_responder() {
-        let mut s = state();
-        let (tx, mut rx) = oneshot::channel();
-        s.apply(AgentEvent::ApprovalRequired {
-            id: "c".into(),
-            action: "rm -rf build".into(),
-            responder: tx,
-        });
-        assert!(matches!(&s.overlay, Overlay::Approval(a) if a.action == "rm -rf build"));
-        s.handle_key(key(KeyCode::Char('y')));
-        assert_eq!(rx.try_recv(), Ok(true));
-        assert!(matches!(s.overlay, Overlay::None));
-
-        let (tx, mut rx) = oneshot::channel();
-        s.apply(AgentEvent::ApprovalRequired {
-            id: "d".into(),
-            action: "x".into(),
-            responder: tx,
-        });
-        s.handle_key(key(KeyCode::Esc));
-        assert_eq!(rx.try_recv(), Ok(false));
     }
 
     #[test]
