@@ -83,6 +83,13 @@ fn prefixed(e: ProviderError, name: &str) -> ProviderError {
         Protocol(m) => Protocol(format!("{name}: {m}")),
         Unsupported(m) => Unsupported(format!("{name}: {m}")),
         Auth(m) => Auth(format!("{name}: {m}")),
+        RateLimited {
+            message,
+            retry_after,
+        } => RateLimited {
+            message: format!("{name}: {message}"),
+            retry_after,
+        },
         Api { status, message } => Api {
             status,
             message: format!("{name}: {message}"),

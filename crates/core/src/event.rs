@@ -36,6 +36,13 @@ pub enum AgentEvent {
     RequestSent {
         harness: std::time::Duration,
     },
+    /// The provider rate limited the request. The same request goes out again
+    /// after `delay`, as retry number `attempt` of at most `max_attempts`.
+    RateLimited {
+        delay: std::time::Duration,
+        attempt: u32,
+        max_attempts: u32,
+    },
     TokenDelta(String),
     ThinkingDelta(String),
     /// Emitted right before a tool executes, with fully assembled input.

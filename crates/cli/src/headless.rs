@@ -165,6 +165,18 @@ fn consume<O: Write, E: Write>(
                     let _ = writeln!(err, "{label} -> ok{took}");
                 }
             }
+            AgentEvent::RateLimited {
+                delay,
+                attempt,
+                max_attempts,
+            } if !broken => {
+                break_line(&mut out, &mut mid_line);
+                let _ = writeln!(
+                    err,
+                    "mot: rate limited, retrying in {} ({attempt}/{max_attempts})",
+                    format_duration(delay)
+                );
+            }
             AgentEvent::Error(message) if !broken => {
                 break_line(&mut out, &mut mid_line);
                 let _ = writeln!(err, "mot: error: {message}");

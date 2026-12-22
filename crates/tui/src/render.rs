@@ -142,7 +142,17 @@ fn draw_composer(
 ) {
     let busy = state.busy;
     let title = if busy {
-        format!(" {} working · Esc to cancel ", spinner(frame_no))
+        let activity = match &state.retry {
+            Some((at, attempt)) => {
+                let left = at.saturating_duration_since(Instant::now());
+                format!(
+                    "rate limited, retry {attempt} in {}s",
+                    left.as_secs_f64().ceil()
+                )
+            }
+            None => "working".to_string(),
+        };
+        format!(" {} {activity} · Esc to cancel ", spinner(frame_no))
     } else {
         " message ".to_string()
     };
@@ -1384,6 +1394,23 @@ mod tests {
         let mut cache = ViewCache::default();
         let frame = off.render(state, &mut cache, w, h, Instant::now(), false);
         rows(frame.buffer)
+    }
+
+    #[test]
+    fn a_rate_limit_shows_a_countdown_until_the_reply_starts() {
+        let mut s = state();
+        s.busy = true;
+        s.apply(AgentEvent::RateLimited {
+            delay: std::time::Duration::from_secs(600),
+            attempt: 2,
+            max_attempts: 5,
+        });
+        let text = screen(&mut s, 80, 24).join("\n");
+        assert!(text.contains("rate limited, retry 2/5 in 600s"), "{text}");
+        s.apply(AgentEvent::TokenDelta("hi".into()));
+        let text = screen(&mut s, 80, 24).join("\n");
+        assert!(!text.contains("rate limited"), "{text}");
+        assert!(text.contains("working"), "{text}");
     }
 
     fn line_text(line: &Line<'_>) -> String {
