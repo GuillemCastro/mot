@@ -7,7 +7,7 @@
 <p>A fast coding agent, named after a quirky poodle called Tom<sup>†</sup>.</p>
 
 <p>
-  <img alt="Rust 1.88+" src="https://img.shields.io/badge/rust-1.88%2B-18181b?style=flat-square&logo=rust&logoColor=white">
+  <img alt="Rust 1.96+" src="https://img.shields.io/badge/rust-1.96%2B-18181b?style=flat-square&logo=rust&logoColor=white">
   <img alt="Edition 2024" src="https://img.shields.io/badge/edition-2024-27272a?style=flat-square">
   <img alt="Version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-27272a?style=flat-square">
   <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square">
@@ -61,7 +61,7 @@ Then put the `mot` binary somewhere on your `PATH`.
 
 ### Option 3: build from source
 
-Requires Rust 1.88 or newer. Pin the build to a release tag.
+Requires Rust 1.96 or newer. Pin the build to a release tag.
 
 ```bash
 # install the `mot` binary
