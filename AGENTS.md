@@ -43,7 +43,7 @@ Goals: sub-millisecond startup, minimal time-to-first-token, clean module bounda
 - Build milestone by milestone; each ends with `cargo check --workspace` (and `cargo test --workspace` once tests exist) green.
 - `cargo fmt --all` and `cargo clippy --workspace --all-targets` clean before commit.
 - Tests: deterministic, isolated, no network. Test behavior, not wiring.
-- CI (`.github/workflows/ci.yml`) runs on PRs.
+- CI (`.github/workflows/ci.yml`) runs on PRs, on pushes to `main`, and before each release.
 - Secrets live in env vars or `.env` (git-ignored); never commit them.
 
 ## Commits & PRs
