@@ -1,12 +1,14 @@
 //! `grep`: in-process regex search emitting edit-ready anchors.
 
 use std::io;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use grep_regex::RegexMatcherBuilder;
+use grep_matcher::Matcher;
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch};
 use ignore::WalkState;
 use mot_core::{Access, CancellationToken, Tool, ToolContext, ToolError, ToolSpec};
@@ -14,11 +16,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::CodingConfig;
-use crate::lines::{self, strip_eol};
+use crate::lines::{self, floor_char, strip_eol};
 use crate::paths::{self, Workspace};
 use crate::walk;
 
 const DEFAULT_MAX_RESULTS: usize = 100;
+/// Longer lines show only this many bytes, around the first match. Core cannot
+/// do this, because it does not know where the match is.
+const EXCERPT_BYTES: usize = 500;
+/// How much of an excerpt comes before the match.
+const EXCERPT_BEFORE: usize = 100;
 
 pub struct GrepTool {
     config: Arc<CodingConfig>,
@@ -48,6 +55,7 @@ struct Hit {
 /// Collects matches for one file. The hash is computed on the raw matched
 /// slice (terminator removed), exactly as `read` does.
 struct MatchSink<'a> {
+    matcher: &'a RegexMatcher,
     hits: &'a mut Vec<Hit>,
     total: &'a AtomicUsize,
     truncated: &'a AtomicBool,
@@ -64,13 +72,39 @@ impl Sink for MatchSink<'_> {
             return Ok(false);
         }
         let line = strip_eol(m.bytes());
+        let text = if line.len() <= EXCERPT_BYTES {
+            String::from_utf8_lossy(line).into_owned()
+        } else {
+            let found = self.matcher.find(m.bytes()).ok().flatten();
+            excerpt(line, found.map_or(0..0, |f| f.start()..f.end()))
+        };
         self.hits.push(Hit {
             line: m.line_number().unwrap_or(0),
             hash: lines::hash(line),
-            text: String::from_utf8_lossy(line).into_owned(),
+            text,
         });
         Ok(true)
     }
+}
+
+/// The part of a long `line` around `found`, with the column it starts at.
+fn excerpt(line: &[u8], found: Range<usize>) -> String {
+    let start = if found.end <= EXCERPT_BYTES {
+        0
+    } else {
+        let before = found.start.saturating_sub(EXCERPT_BEFORE);
+        floor_char(line, before.min(line.len() - EXCERPT_BYTES))
+    };
+    let end = floor_char(line, start + EXCERPT_BYTES);
+    let mut out = String::new();
+    if start > 0 {
+        out.push_str(&format!("[column {}] …", start + 1));
+    }
+    out.push_str(&String::from_utf8_lossy(&line[start..end]));
+    if end < line.len() {
+        out.push_str(&format!("… [+{} bytes]", line.len() - end));
+    }
+    out
 }
 
 #[derive(Default)]
@@ -88,7 +122,8 @@ impl Tool for GrepTool {
             description: "Search file contents with a regular expression (Rust regex syntax). \
                 Respects .gitignore. Each match is `<path>:<line>:<hash> | <text>`; the \
                 `line:hash` part is a valid anchor for `edit`, so no `read` is needed first. \
-                Results are sorted by path."
+                Long lines show only the text around the first match; `[column N]` is where that \
+                text starts, for `read`. Results are sorted by path."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -204,6 +239,7 @@ fn search(
             let mut hits = Vec::new();
             {
                 let mut sink = MatchSink {
+                    matcher: &matcher,
                     hits: &mut hits,
                     total: &shared.total,
                     truncated: &shared.truncated,

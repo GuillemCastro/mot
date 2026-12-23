@@ -224,14 +224,32 @@ async fn cancelled_search_reports_cancellation() {
 }
 
 #[tokio::test]
-async fn long_lines_are_returned_whole() {
+async fn long_lines_show_the_match_and_a_column_that_read_accepts() {
     let line = format!("{}needle{}", "é".repeat(5000), "y".repeat(5000));
     let dir = tree(&[("a.txt", &line)]);
     let out = grep(&dir, json!({"pattern": "needle"})).await.unwrap();
-    assert_eq!(
-        out,
-        format!("a.txt:{} | {line}", anchor(1, line.as_bytes()))
-    );
+    assert!(out.contains("needle") && out.len() < 700, "{out}");
+    // The anchor still covers the whole line.
+    assert!(out.contains(&anchor(1, line.as_bytes())), "{out}");
+
+    let (_, rest) = out.split_once("[column ").unwrap();
+    let (column, shown) = rest.split_once("] …").unwrap();
+    let (ctx, _rx) = ctx(dir.path());
+    let input = json!({"path": "a.txt", "column": column.parse::<usize>().unwrap()});
+    let read = run(&crate::ReadTool::new(cfg()), &ctx, input)
+        .await
+        .unwrap();
+    let (_, text) = read.split_once(" | ").unwrap();
+    assert!(text.starts_with(shown.split('…').next().unwrap()));
+}
+
+#[tokio::test]
+async fn long_lines_do_not_hide_matches_in_other_files() {
+    let long = format!("{}needle{}", "x".repeat(50_000), "x".repeat(50_000));
+    let dir = tree(&[("a.js", &long), ("b.js", "needle\n"), ("c.js", &long)]);
+    let out = grep(&dir, json!({"pattern": "needle"})).await.unwrap();
+    assert!(out.len() < 2000, "{}", out.len());
+    assert_eq!(out.matches("needle").count(), 3, "{out}");
 }
 
 #[tokio::test]
