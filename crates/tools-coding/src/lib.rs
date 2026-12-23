@@ -100,7 +100,7 @@ pub(crate) mod testutil {
     use mot_core::{AgentEvent, CancellationToken, ToolContext, ToolRegistry};
     use tokio::sync::{RwLock, mpsc};
 
-    /// Context rooted at `cwd`. Keep the receiver alive for approval events.
+    /// Context rooted at `cwd`. Keep the receiver alive to observe events.
     pub fn ctx(cwd: &Path) -> (ToolContext, mpsc::UnboundedReceiver<AgentEvent>) {
         let (events, rx) = mpsc::unbounded_channel();
         let ctx = ToolContext {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{RwLock, oneshot};
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use crate::event::{AgentEvent, EventSender};
@@ -61,25 +61,6 @@ pub struct ToolContext {
 impl ToolContext {
     pub fn emit(&self, event: AgentEvent) {
         let _ = self.events.send(event);
-    }
-
-    /// Ask the event consumer to approve `action`. Denies when nobody is
-    /// listening, the responder is dropped, or the run is cancelled.
-    pub async fn request_approval(&self, action: impl Into<String>) -> bool {
-        let (responder, answer) = oneshot::channel();
-        let event = AgentEvent::ApprovalRequired {
-            id: self.call_id.clone(),
-            action: action.into(),
-            responder,
-        };
-        if self.events.send(event).is_err() {
-            return false;
-        }
-        tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => false,
-            r = answer => r.unwrap_or(false),
-        }
     }
 }
 
