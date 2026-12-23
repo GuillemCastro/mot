@@ -162,10 +162,12 @@ impl SessionStore {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let file = OpenOptions::new()
-            .create_new(true)
-            .append(true)
-            .open(self.path(id))?;
+        let mut options = OpenOptions::new();
+        options.create_new(true).append(true);
+        // Transcripts can contain secrets, so only the user may read them.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(self.path(id))?;
         let header = SessionHeader {
             version: FORMAT_VERSION,
             id: id.clone(),
@@ -364,6 +366,20 @@ mod tests {
         let raw = fs::read_to_string(store.dir().join(format!("{id}.jsonl"))).unwrap();
         assert_eq!(raw.lines().count(), 2 + msgs.len());
         assert!(raw.ends_with('\n'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_files_are_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        let id = SessionId::new();
+        store.create(&id, Path::new("/p")).unwrap();
+
+        let meta = fs::metadata(store.path(&id)).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
 
     #[test]
