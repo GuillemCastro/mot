@@ -75,8 +75,12 @@ impl Sink for MatchSink<'_> {
         let text = if line.len() <= EXCERPT_BYTES {
             String::from_utf8_lossy(line).into_owned()
         } else {
-            let found = self.matcher.find(m.bytes()).ok().flatten();
-            excerpt(line, found.map_or(0..0, |f| f.start()..f.end()))
+            let mut found = Vec::new();
+            let _ = self.matcher.find_iter(m.bytes(), |f| {
+                found.push(f.start()..f.end());
+                true
+            });
+            excerpt(line, &found)
         };
         self.hits.push(Hit {
             line: m.line_number().unwrap_or(0),
@@ -87,8 +91,10 @@ impl Sink for MatchSink<'_> {
     }
 }
 
-/// The part of a long `line` around `found`, with the column it starts at.
-fn excerpt(line: &[u8], found: Range<usize>) -> String {
+/// The part of a long `line` around the first match, with the column it starts
+/// at and the number of matches it leaves out.
+fn excerpt(line: &[u8], matches: &[Range<usize>]) -> String {
+    let found = matches.first().cloned().unwrap_or(0..0);
     let start = if found.end <= EXCERPT_BYTES {
         0
     } else {
@@ -103,6 +109,11 @@ fn excerpt(line: &[u8], found: Range<usize>) -> String {
     out.push_str(&String::from_utf8_lossy(&line[start..end]));
     if end < line.len() {
         out.push_str(&format!("… [+{} bytes]", line.len() - end));
+    }
+    let hidden = matches.iter().skip(1).filter(|m| m.end > end).count();
+    if hidden > 0 {
+        let noun = if hidden == 1 { "match" } else { "matches" };
+        out.push_str(&format!(" [+{hidden} more {noun} on this line]"));
     }
     out
 }

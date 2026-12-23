@@ -244,6 +244,24 @@ async fn long_lines_show_the_match_and_a_column_that_read_accepts() {
 }
 
 #[tokio::test]
+async fn long_lines_count_the_matches_they_leave_out() {
+    let gap = "x".repeat(1000);
+    // The second match is close enough to be shown.
+    let four = format!("{gap}needle needle{gap}needle{gap}needle\n");
+    let two = format!("needle{gap}needle\n");
+    let one = format!("needle{gap}\n");
+    let dir = tree(&[("a.txt", &format!("{four}{two}{one}"))]);
+    let out = grep(&dir, json!({"pattern": "needle"})).await.unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].ends_with(" [+2 more matches on this line]"),
+        "{out}"
+    );
+    assert!(lines[1].ends_with(" [+1 more match on this line]"), "{out}");
+    assert!(lines[2].ends_with(" bytes]"), "{out}");
+}
+
+#[tokio::test]
 async fn long_lines_do_not_hide_matches_in_other_files() {
     let long = format!("{}needle{}", "x".repeat(50_000), "x".repeat(50_000));
     let dir = tree(&[("a.js", &long), ("b.js", "needle\n"), ("c.js", &long)]);
