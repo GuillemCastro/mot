@@ -16,9 +16,6 @@ use serde_json::{Value, json};
 /// A provider together with the model it should use for web requests.
 pub type WebProvider = (Arc<dyn Provider>, String);
 
-/// Longest tool result returned to the model, in characters.
-const MAX_OUTPUT_CHARS: usize = 30_000;
-
 /// Register `web_search` and/or `web_fetch`, each only if at least one of
 /// `providers` supports it, so the model is never offered a tool that cannot
 /// work. Providers are tried in the given order.
@@ -97,25 +94,13 @@ async fn delegate(
         _ = ctx.cancel.cancelled() => return Err(ToolError::Cancelled),
         r = call => r,
     };
-    let text = result.map_err(|e| {
+    result.map_err(|e| {
         ToolError::Failed(format!(
             "{} via {} failed: {e}",
             cap.tool(),
             provider.name()
         ))
-    })?;
-    Ok(cap_output(text))
-}
-
-fn cap_output(text: String) -> String {
-    match text.char_indices().nth(MAX_OUTPUT_CHARS) {
-        None => text,
-        Some((cut, _)) => format!(
-            "{}\n\n[… {} more characters truncated]",
-            &text[..cut],
-            text[cut..].chars().count()
-        ),
-    }
+    })
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(input: Value) -> Result<T, ToolError> {
@@ -348,6 +333,7 @@ mod tests {
             cancel: CancellationToken::new(),
             events,
             registry: Arc::new(RwLock::new(ToolRegistry::new())),
+            output: mot_core::OutputSink::new(usize::MAX, "test", None),
         }
     }
 
@@ -502,15 +488,6 @@ mod tests {
         });
         let r = tool.execute(json!({"query": "q"}), &ctx).await;
         assert!(matches!(r, Err(ToolError::Cancelled)), "{r:?}");
-    }
-
-    #[test]
-    fn very_long_results_are_truncated_on_a_char_boundary() {
-        let long = "é".repeat(MAX_OUTPUT_CHARS + 7);
-        let out = cap_output(long);
-        assert_eq!(out.matches('é').count(), MAX_OUTPUT_CHARS);
-        assert!(out.ends_with("[… 7 more characters truncated]"));
-        assert_eq!(cap_output("short".into()), "short");
     }
 
     // ---- registration --------------------------------------------------------

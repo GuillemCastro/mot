@@ -737,6 +737,7 @@ cat >/dev/null
             cancel: tokio_util::sync::CancellationToken::new(),
             events,
             registry,
+            output: mot_core::OutputSink::new(usize::MAX, "test", None),
         }
     }
 

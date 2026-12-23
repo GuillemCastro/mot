@@ -7,6 +7,7 @@ pub mod agent;
 pub mod event;
 pub mod message;
 pub mod model_ref;
+mod output;
 pub mod provider;
 pub mod prune;
 pub mod registry;
@@ -19,6 +20,7 @@ pub use agent::{
 pub use event::{AgentEvent, ContextSizes, EventSender};
 pub use message::{ContentBlock, ImageData, Message, ProjectContextInfo, Role};
 pub use model_ref::{ModelRef, ModelRefError};
+pub use output::OutputSink;
 pub use provider::{
     ChatRequest, ChunkStream, ModelInfo, Provider, ProviderError, ProviderResolver, RetryReason,
     StopReason, StreamChunk, ThinkingLevel, Usage,
@@ -27,4 +29,6 @@ pub use prune::PrunePolicy;
 pub use registry::ToolRegistry;
 pub use session::{Session, SessionError, SessionHeader, SessionId, SessionStore, SessionWriter};
 pub use tokio_util::sync::CancellationToken;
-pub use tool::{Access, Resource, Tool, ToolContext, ToolError, ToolOutput, ToolSpec};
+pub use tool::{
+    Access, DEFAULT_MAX_OUTPUT_BYTES, Resource, Tool, ToolContext, ToolError, ToolOutput, ToolSpec,
+};

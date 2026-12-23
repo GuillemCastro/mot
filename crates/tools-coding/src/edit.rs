@@ -14,16 +14,14 @@ use serde_json::{Value, json};
 
 use crate::CodingConfig;
 use crate::fsutil::{BINARY_PROBE_BYTES, atomic_write, io_error, looks_binary};
-use crate::lines::{self, Line, detect_eol, display, push_anchored, spans};
+use crate::lines::{self, Line, detect_eol, push_anchored, spans};
 use crate::paths::{self, Workspace};
 
 /// Context lines shown around a stale anchor and around a diff hunk.
 const STALE_CONTEXT: usize = 3;
 const DIFF_CONTEXT: usize = 2;
-const MAX_DIFF_LINES: usize = 40;
 /// Unchanged lines anchored on each side of the edit in the result.
 const ANCHOR_CONTEXT: usize = 3;
-const MAX_ANCHOR_LINES: usize = 20;
 
 pub struct EditTool {
     config: Arc<CodingConfig>,
@@ -317,7 +315,7 @@ fn summary(
     let before = first.min(DIFF_CONTEXT);
     let after = (file_lines.len() - (first + old_count)).min(DIFF_CONTEXT);
     let hunk_start = first - before + 1;
-    let ctx = |i: usize| display(file_lines[i].content(buf), 300);
+    let ctx = |i: usize| String::from_utf8_lossy(file_lines[i].content(buf));
 
     let mut out = if old_count == 0 {
         format!(
@@ -341,19 +339,11 @@ fn summary(
     for i in first - before..first {
         out.push_str(&format!(" {}\n", ctx(i)));
     }
-    for (n, i) in (first..first + old_count).enumerate() {
-        if n == MAX_DIFF_LINES {
-            out.push_str(&format!("-... ({} more removed)\n", old_count - n));
-            break;
-        }
+    for i in first..first + old_count {
         out.push_str(&format!("-{}\n", ctx(i)));
     }
-    for (n, line) in new_lines.iter().enumerate() {
-        if n == MAX_DIFF_LINES {
-            out.push_str(&format!("+... ({} more added)\n", new_lines.len() - n));
-            break;
-        }
-        out.push_str(&format!("+{}\n", display(line.as_bytes(), 300)));
+    for line in new_lines {
+        out.push_str(&format!("+{line}\n"));
     }
     let tail_from = first + old_count;
     for i in tail_from..tail_from + after {
@@ -371,15 +361,9 @@ fn summary(
             push_anchored(&mut out, first - a_before + i + 1, line.content(buf));
             out.push('\n');
         }
-        for (n, line) in new_lines.iter().take(MAX_ANCHOR_LINES).enumerate() {
+        for (n, line) in new_lines.iter().enumerate() {
             push_anchored(&mut out, first + 1 + n, line.as_bytes());
             out.push('\n');
-        }
-        if new_lines.len() > MAX_ANCHOR_LINES {
-            out.push_str(&format!(
-                "... ({} more)\n",
-                new_lines.len() - MAX_ANCHOR_LINES
-            ));
         }
         for k in 0..a_after {
             let new_no = (tail_from + k) as isize + delta + 1;

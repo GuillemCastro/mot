@@ -29,6 +29,7 @@ Goals: sub-millisecond startup, minimal time-to-first-token, clean module bounda
 - Core is headless: everything observable flows out as `AgentEvent`; the TUI is a pure function of those events plus input state.
 - Tools implement `mot_core::Tool` and are registered in `ToolRegistry` (`HashMap<String, Arc<dyn Tool>>`). Subagent tool sets come from `registry.subset(&allowed_tools)`.
 - `read` prefixes lines `<line_num>:<4_char_xxhash> | <content>`. `edit` targets `start_anchor`/`end_anchor` (`line:hash`), verifies against disk before mutating, and on mismatch returns fresh hashes without writing.
+- Tools never limit their own output. Core truncates it and spills the rest to a file.
 - Startup budget: no work before first paint/first request that can be lazy. No eager network, no scanning at boot beyond config and skill index frontmatter. Providers behind feature flags; avoid large transitive deps.
 - Never block the async runtime; use `tokio::process`/`tokio::fs` or `spawn_blocking`.
 - Library crates use `thiserror`; only the `mot` crate uses `anyhow`. No `unwrap`/`expect` on fallible runtime paths.

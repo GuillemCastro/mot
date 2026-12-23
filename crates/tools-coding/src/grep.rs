@@ -13,15 +13,12 @@ use mot_core::{Access, CancellationToken, Tool, ToolContext, ToolError, ToolSpec
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::lines::{self, display, strip_eol};
+use crate::CodingConfig;
+use crate::lines::{self, strip_eol};
 use crate::paths::{self, Workspace};
 use crate::walk;
-use crate::{CodingConfig, MAX_RESULT_BYTES};
 
 const DEFAULT_MAX_RESULTS: usize = 100;
-const MAX_MAX_RESULTS: usize = 5000;
-/// Matched lines are cut to this many bytes for display (the hash covers the full line).
-const MAX_LINE_DISPLAY: usize = 500;
 
 pub struct GrepTool {
     config: Arc<CodingConfig>,
@@ -70,7 +67,7 @@ impl Sink for MatchSink<'_> {
         self.hits.push(Hit {
             line: m.line_number().unwrap_or(0),
             hash: lines::hash(line),
-            text: display(line, MAX_LINE_DISPLAY),
+            text: String::from_utf8_lossy(line).into_owned(),
         });
         Ok(true)
     }
@@ -140,10 +137,7 @@ impl Tool for GrepTool {
             .map_err(|e| ToolError::InvalidInput(format!("invalid regex: {e}")))?;
         let filter = walk::GlobFilter::new(&root, input.glob.as_deref())?;
         let walker = walk::builder(&root);
-        let max = input
-            .max_results
-            .unwrap_or(DEFAULT_MAX_RESULTS)
-            .clamp(1, MAX_MAX_RESULTS);
+        let max = input.max_results.unwrap_or(DEFAULT_MAX_RESULTS).max(1);
         let cancel = ctx.cancel.clone();
 
         let shared =
@@ -161,30 +155,19 @@ impl Tool for GrepTool {
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let total_hits: usize = files.iter().map(|(_, hits)| hits.len()).sum();
-        let mut shown = 0;
         let mut out = String::new();
-        'files: for (path, hits) in &files {
+        for (path, hits) in &files {
             let shown_path = ws.display(path);
             for h in hits {
-                if out.len() >= MAX_RESULT_BYTES {
-                    break 'files;
-                }
                 out.push_str(&format!(
                     "{shown_path}:{}:{:04x} | {}\n",
                     h.line, h.hash, h.text
                 ));
-                shown += 1;
             }
         }
-        if shown < total_hits {
-            let more = if truncated { "+" } else { "" };
+        if truncated {
             out.push_str(&format!(
-                "[size limit: showing {shown} of {total_hits}{more} matches; narrow the pattern, path or glob]"
-            ));
-        } else if truncated {
-            out.push_str(&format!(
-                "[truncated at {max} matches; narrow the pattern, path or glob]"
+                "[stopped at {max} matches; raise max_results or narrow the search]"
             ));
         }
         Ok(out.trim_end().to_string())
