@@ -4,7 +4,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::model_ref::ModelRef;
-use crate::provider::Usage;
+use crate::provider::{RetryReason, Usage};
 
 /// Bytes of each part of a model request. Consumers estimate tokens from these.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -35,6 +35,14 @@ pub enum AgentEvent {
     /// the turn began (pruning, tool specs, provider lookup, request assembly).
     RequestSent {
         harness: std::time::Duration,
+    },
+    /// The request failed in a way that waiting can fix. It goes out again
+    /// after `delay`, as retry number `attempt` of at most `max_attempts`.
+    Retrying {
+        reason: RetryReason,
+        delay: std::time::Duration,
+        attempt: u32,
+        max_attempts: u32,
     },
     TokenDelta(String),
     ThinkingDelta(String),

@@ -84,6 +84,12 @@ impl Stats {
         self.harness_last = Some(harness);
     }
 
+    /// The request goes out again after `delay`. The wait is not the model's
+    /// latency, so time to first token counts from the retry.
+    pub fn retrying(&mut self, delay: Duration) {
+        self.turn_start = Some(Instant::now() + delay);
+    }
+
     /// Text or thinking arrived.
     pub fn delta(&mut self) {
         let now = Instant::now();

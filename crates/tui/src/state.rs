@@ -234,6 +234,9 @@ pub struct AppState {
     pub flushed_lines: usize,
     /// Set by `/clear`: the app wipes the visible screen before the next frame.
     pub needs_screen_clear: bool,
+    /// While waiting to retry a request: when it goes out, and what to show,
+    /// as `reason, retry attempt/max`.
+    pub retry: Option<(Instant, String)>,
     assistant_open: bool,
     thinking_open: bool,
     /// After `/clear` mid-run, drop the old run's events until it ends.
@@ -335,6 +338,7 @@ impl AppState {
             flushed: 0,
             flushed_lines: 0,
             needs_screen_clear: false,
+            retry: None,
             assistant_open: false,
             thinking_open: false,
             discard_until_finished: false,
@@ -460,6 +464,10 @@ impl AppState {
 
     /// Reduce one agent event into the state.
     pub fn apply(&mut self, event: AgentEvent) {
+        // Anything but a model switch means the wait is over.
+        if !matches!(event, AgentEvent::ModelChanged(_)) {
+            self.retry = None;
+        }
         if self.discard_until_finished {
             if matches!(event, AgentEvent::RunFinished) {
                 self.discard_until_finished = false;
@@ -472,6 +480,18 @@ impl AppState {
                 self.stats.turn_started(context);
             }
             AgentEvent::RequestSent { harness } => self.stats.request_sent(harness),
+            AgentEvent::Retrying {
+                reason,
+                delay,
+                attempt,
+                max_attempts,
+            } => {
+                self.stats.retrying(delay);
+                self.retry = Some((
+                    Instant::now() + delay,
+                    format!("{reason}, retry {attempt}/{max_attempts}"),
+                ));
+            }
             AgentEvent::TokenDelta(text) => {
                 self.busy = true;
                 self.stats.delta();

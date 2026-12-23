@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
+use std::time::Duration;
 
 use futures_util::future::{FutureExt, Shared, join_all};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -15,7 +16,7 @@ use crate::event::{AgentEvent, ContextSizes, EventSender};
 use crate::message::{ContentBlock, ImageData, Message, Role};
 use crate::model_ref::ModelRef;
 use crate::provider::{
-    ChatRequest, ChunkStream, ProviderError, ProviderResolver, StopReason, StreamChunk,
+    ChatRequest, ChunkStream, Provider, ProviderError, ProviderResolver, StopReason, StreamChunk,
     ThinkingLevel, Usage,
 };
 use crate::prune::{PrunePolicy, prune_stale_results};
@@ -25,6 +26,25 @@ use crate::tool::{Access, Tool, ToolContext, ToolError, ToolSpec};
 
 /// Default for [`AgentConfig::max_parallel_tools`].
 pub const DEFAULT_MAX_PARALLEL_TOOLS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+
+/// Retries of one failed request. Without a server hint the waits are 2, 4, 8,
+/// 16 and 32 seconds, which together outlast a per-minute limit.
+const MAX_RETRIES: u32 = 5;
+/// A server asking for a longer wait (a used up plan window can take hours) is
+/// reported right away instead of leaving the run hanging.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(120);
+
+/// Wait before retry number `attempt` (from 1), or `None` to give up.
+fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Option<Duration> {
+    if attempt > MAX_RETRIES {
+        return None;
+    }
+    let delay = match retry_after {
+        Some(asked) => asked.max(Duration::from_secs(1)),
+        None => Duration::from_secs(1 << attempt),
+    };
+    (delay <= MAX_RETRY_WAIT).then_some(delay)
+}
 
 /// Fixed for the agent's lifetime.
 #[derive(Debug, Clone)]
@@ -267,11 +287,7 @@ impl AgentLoop {
             self.emit(AgentEvent::RequestSent {
                 harness: turn_began.elapsed(),
             });
-            let stream = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
-                s = provider.stream(request) => s?,
-            };
+            let stream = self.open_stream(provider.as_ref(), request, cancel).await?;
             let turn = self.consume(stream, cancel).await?;
 
             total.add(&turn.usage);
@@ -294,6 +310,46 @@ impl AgentLoop {
                 return Err(AgentError::Cancelled);
             }
             self.emit(AgentEvent::TurnCompleted { usage: turn.usage });
+        }
+    }
+
+    /// Send the request, waiting and trying again while the failure is retryable.
+    async fn open_stream(
+        &self,
+        provider: &dyn Provider,
+        request: ChatRequest<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<ChunkStream, AgentError> {
+        let mut attempt = 0;
+        loop {
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                s = provider.stream(request) => s,
+            };
+            let (reason, retry_after) = match &result {
+                Err(ProviderError::Retryable {
+                    reason,
+                    retry_after,
+                    ..
+                }) => (*reason, *retry_after),
+                _ => return Ok(result?),
+            };
+            attempt += 1;
+            let Some(delay) = retry_delay(attempt, retry_after) else {
+                return Ok(result?);
+            };
+            self.emit(AgentEvent::Retrying {
+                reason,
+                delay,
+                attempt,
+                max_attempts: MAX_RETRIES,
+            });
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+                _ = tokio::time::sleep(delay) => {}
+            }
         }
     }
 
@@ -638,7 +694,7 @@ impl TurnBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{Provider, ProviderError};
+    use crate::provider::RetryReason;
     use crate::tool::{Tool, ToolError, ToolSpec};
     use async_trait::async_trait;
     use std::collections::VecDeque;
@@ -1173,6 +1229,7 @@ mod tests {
             .map(|e| match e {
                 AgentEvent::TurnStarted { .. } => "turn_started",
                 AgentEvent::RequestSent { .. } => "request_sent",
+                AgentEvent::Retrying { .. } => "retrying",
                 AgentEvent::TokenDelta(_) => "token",
                 AgentEvent::ThinkingDelta(_) => "thinking",
                 AgentEvent::ToolCallStarted { .. } => "tool_started",
@@ -1556,5 +1613,146 @@ mod tests {
         let (id, output, _) = results(&history[2])[0];
         assert_eq!(id, "c1");
         assert!(output.starts_with("[output elided"), "{output}");
+    }
+
+    /// Fails the first `failures` requests with `reason`, then answers.
+    struct Flaky {
+        reason: RetryReason,
+        failures: u32,
+        retry_after: Option<Duration>,
+        requests: std::sync::atomic::AtomicU32,
+    }
+
+    #[async_trait]
+    impl Provider for Flaky {
+        fn name(&self) -> &str {
+            "flaky"
+        }
+        async fn stream(&self, _: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
+            let n = self
+                .requests
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n < self.failures {
+                return Err(ProviderError::Retryable {
+                    reason: self.reason,
+                    message: "slow down".into(),
+                    retry_after: self.retry_after,
+                });
+            }
+            Ok(Box::pin(futures_util::stream::iter([Ok(text("ok"))])))
+        }
+    }
+
+    /// Run against `Flaky`: the result, the announced waits in seconds, and
+    /// the number of requests made.
+    async fn run_flaky(
+        reason: RetryReason,
+        failures: u32,
+        retry_after: Option<Duration>,
+        cancel: &CancellationToken,
+    ) -> (Result<RunSummary, AgentError>, Vec<u64>, u32) {
+        let provider = Arc::new(Flaky {
+            reason,
+            failures,
+            retry_after,
+            requests: Default::default(),
+        });
+        let (agent, mut rx) = agent_over(
+            Fixed::default().with("a", provider.clone()),
+            RuntimeSettings::new(model("a", "m")),
+        );
+        let result = agent.run(&mut vec![Message::user("go")], cancel).await;
+        let waits = drain(&mut rx)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::Retrying { delay, .. } => Some(delay.as_secs()),
+                _ => None,
+            })
+            .collect();
+        let requests = provider.requests.load(std::sync::atomic::Ordering::SeqCst);
+        (result, waits, requests)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limited_requests_are_retried_with_growing_waits() {
+        let began = tokio::time::Instant::now();
+        let (result, waits, _) =
+            run_flaky(RetryReason::RateLimited, 3, None, &CancellationToken::new()).await;
+        assert_eq!(result.unwrap().turns, 1);
+        assert_eq!(waits, [2, 4, 8]);
+        assert_eq!(began.elapsed().as_secs(), 14);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_servers_wait_is_used_when_given() {
+        let asked = Some(Duration::from_secs(7));
+        let (result, waits, _) = run_flaky(
+            RetryReason::RateLimited,
+            2,
+            asked,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(waits, [7, 7]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_persistent_rate_limit_ends_the_run() {
+        let (result, waits, requests) = run_flaky(
+            RetryReason::RateLimited,
+            99,
+            None,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().to_string(), "rate limited: slow down");
+        assert_eq!(waits, [2, 4, 8, 16, 32]);
+        assert_eq!(requests, 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn server_errors_are_retried_like_rate_limits() {
+        for (reason, error) in [
+            (RetryReason::Overloaded(529), "overloaded (529): slow down"),
+            (RetryReason::Gateway(502), "gateway error (502): slow down"),
+            (RetryReason::ServerError, "server error (500): slow down"),
+        ] {
+            let (result, waits, _) = run_flaky(reason, 99, None, &CancellationToken::new()).await;
+            assert_eq!(result.unwrap_err().to_string(), error);
+            assert_eq!(waits, [2, 4, 8, 16, 32], "{reason}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_of_hours_fails_at_once_and_says_how_long() {
+        let asked = Some(Duration::from_secs(2 * 3600 + 300));
+        let (result, waits, requests) = run_flaky(
+            RetryReason::RateLimited,
+            1,
+            asked,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "rate limited (try again in 2h 5m): slow down"
+        );
+        assert!(waits.is_empty());
+        assert_eq!(requests, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_interrupts_the_wait() {
+        let cancel = CancellationToken::new();
+        let (run, ()) = tokio::join!(
+            run_flaky(RetryReason::RateLimited, 99, None, &cancel),
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                cancel.cancel();
+            }
+        );
+        assert!(matches!(run.0, Err(AgentError::Cancelled)));
+        assert_eq!(run.2, 1);
     }
 }

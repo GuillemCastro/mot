@@ -2,6 +2,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::Stream;
@@ -77,6 +78,14 @@ pub enum ProviderError {
     Request(String),
     #[error("API error {status}: {message}")]
     Api { status: u16, message: String },
+    /// An HTTP error that waiting can fix. An exhausted quota is an `Api` error.
+    #[error("{reason}{}: {message}", try_again(.retry_after))]
+    Retryable {
+        reason: RetryReason,
+        message: String,
+        /// How long the server asked to wait, when it said so.
+        retry_after: Option<Duration>,
+    },
     #[error("stream error: {0}")]
     Stream(String),
     #[error("protocol violation: {0}")]
@@ -86,6 +95,52 @@ pub enum ProviderError {
     /// No usable credentials; the message says how to sign in.
     #[error("not authenticated: {0}")]
     Auth(String),
+}
+
+/// Why a request is worth sending again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RetryReason {
+    /// HTTP 429.
+    #[error("rate limited")]
+    RateLimited,
+    /// The service has no capacity right now (503, 529).
+    #[error("overloaded ({0})")]
+    Overloaded(u16),
+    /// A gateway in front of the service failed (502, 504).
+    #[error("gateway error ({0})")]
+    Gateway(u16),
+    /// HTTP 500.
+    #[error("server error (500)")]
+    ServerError,
+}
+
+impl RetryReason {
+    /// `None` for a status that waiting is not expected to fix.
+    pub fn from_status(status: u16) -> Option<Self> {
+        match status {
+            429 => Some(Self::RateLimited),
+            500 => Some(Self::ServerError),
+            502 | 504 => Some(Self::Gateway(status)),
+            503 | 529 => Some(Self::Overloaded(status)),
+            _ => None,
+        }
+    }
+}
+
+fn try_again(after: &Option<Duration>) -> String {
+    let Some(after) = after else {
+        return String::new();
+    };
+    let secs = after.as_secs().max(1);
+    let wait = match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs.div_ceil(60)),
+        _ => {
+            let mins = secs.div_ceil(60);
+            format!("{}h {}m", mins / 60, mins % 60)
+        }
+    };
+    format!(" (try again in {wait})")
 }
 
 /// How much the model should reason before answering. How a level maps onto a
