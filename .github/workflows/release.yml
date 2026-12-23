@@ -48,8 +48,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Runs before the version bump on a dispatch, and before the build on a tag
-  # push, which also covers tags pushed by a local `cargo release`.
   ci:
     name: CI
     permissions:
