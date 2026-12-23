@@ -10,12 +10,11 @@ use mot_core::{Access, Tool, ToolContext, ToolError, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::CodingConfig;
 use crate::paths::{self, Workspace};
 use crate::walk;
-use crate::{CodingConfig, MAX_RESULT_BYTES};
 
 const DEFAULT_MAX_RESULTS: usize = 200;
-const MAX_MAX_RESULTS: usize = 5000;
 
 pub struct GlobTool {
     config: Arc<CodingConfig>,
@@ -102,10 +101,7 @@ impl Tool for GlobTool {
         }
         let filter = walk::GlobFilter::new(&root, Some(&input.pattern))?;
         let walker = walk::builder(&root);
-        let max = input
-            .max_results
-            .unwrap_or(DEFAULT_MAX_RESULTS)
-            .clamp(1, MAX_MAX_RESULTS);
+        let max = input.max_results.unwrap_or(DEFAULT_MAX_RESULTS).max(1);
         let cancel = ctx.cancel.clone();
 
         let mut found = tokio::task::spawn_blocking(move || {
@@ -158,18 +154,16 @@ impl Tool for GlobTool {
         }
 
         let total = found.len();
-        let mut shown = 0;
         let mut out = String::new();
         for (path, _) in found.iter().take(max) {
-            if out.len() >= MAX_RESULT_BYTES {
-                break;
-            }
             out.push_str(&ws.display(path));
             out.push('\n');
-            shown += 1;
         }
-        if total > shown {
-            out.push_str(&format!("[{} more files not shown]", total - shown));
+        if total > max {
+            out.push_str(&format!(
+                "[{} more files; raise max_results to list them]",
+                total - max
+            ));
         }
         Ok(out.trim_end().to_string())
     }

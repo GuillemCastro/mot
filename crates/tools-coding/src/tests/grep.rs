@@ -164,7 +164,7 @@ async fn max_results_caps_output_and_says_so() {
     let (matches, note): (Vec<_>, Vec<_>) = out.lines().partition(|l| !l.starts_with('['));
     assert_eq!(matches.len(), 7, "{out}");
     assert_eq!(note.len(), 1);
-    assert!(note[0].contains("truncated at 7"), "{out}");
+    assert!(note[0].contains("stopped at 7"), "{out}");
 
     // Exactly at the cap is not truncation.
     let dir = tree(&[("a.txt", "hit\nhit\nhit\n")]);
@@ -172,7 +172,7 @@ async fn max_results_caps_output_and_says_so() {
         .await
         .unwrap();
     assert_eq!(out.lines().count(), 3);
-    assert!(!out.contains("truncated"));
+    assert!(!out.contains("stopped at"));
 }
 
 #[tokio::test]
@@ -224,18 +224,50 @@ async fn cancelled_search_reports_cancellation() {
 }
 
 #[tokio::test]
-async fn size_limit_cuts_the_listing_and_counts_what_was_found() {
-    let many: String = (0..200)
-        .map(|_| format!("hit {}\n", "y".repeat(400)))
-        .collect();
-    let dir = tree(&[("a.txt", &many)]);
-    let out = grep(&dir, json!({"pattern": "hit"})).await.unwrap();
+async fn long_lines_show_the_match_and_a_column_that_read_accepts() {
+    let line = format!("{}needle{}", "é".repeat(5000), "y".repeat(5000));
+    let dir = tree(&[("a.txt", &line)]);
+    let out = grep(&dir, json!({"pattern": "needle"})).await.unwrap();
+    assert!(out.contains("needle") && out.len() < 700, "{out}");
+    // The anchor still covers the whole line.
+    assert!(out.contains(&anchor(1, line.as_bytes())), "{out}");
 
-    assert!(out.len() < 34 * 1024, "{} bytes", out.len());
-    let note = out.lines().last().unwrap();
-    assert!(note.starts_with("[size limit: showing "), "{note}");
-    // Default max_results (100) was also hit, hence the `+`.
-    assert!(note.contains("of 100+ matches"), "{note}");
+    let (_, rest) = out.split_once("[column ").unwrap();
+    let (column, shown) = rest.split_once("] …").unwrap();
+    let (ctx, _rx) = ctx(dir.path());
+    let input = json!({"path": "a.txt", "column": column.parse::<usize>().unwrap()});
+    let read = run(&crate::ReadTool::new(cfg()), &ctx, input)
+        .await
+        .unwrap();
+    let (_, text) = read.split_once(" | ").unwrap();
+    assert!(text.starts_with(shown.split('…').next().unwrap()));
+}
+
+#[tokio::test]
+async fn long_lines_count_the_matches_they_leave_out() {
+    let gap = "x".repeat(1000);
+    // The second match is close enough to be shown.
+    let four = format!("{gap}needle needle{gap}needle{gap}needle\n");
+    let two = format!("needle{gap}needle\n");
+    let one = format!("needle{gap}\n");
+    let dir = tree(&[("a.txt", &format!("{four}{two}{one}"))]);
+    let out = grep(&dir, json!({"pattern": "needle"})).await.unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].ends_with(" [+2 more matches on this line]"),
+        "{out}"
+    );
+    assert!(lines[1].ends_with(" [+1 more match on this line]"), "{out}");
+    assert!(lines[2].ends_with(" bytes]"), "{out}");
+}
+
+#[tokio::test]
+async fn long_lines_do_not_hide_matches_in_other_files() {
+    let long = format!("{}needle{}", "x".repeat(50_000), "x".repeat(50_000));
+    let dir = tree(&[("a.js", &long), ("b.js", "needle\n"), ("c.js", &long)]);
+    let out = grep(&dir, json!({"pattern": "needle"})).await.unwrap();
+    assert!(out.len() < 2000, "{}", out.len());
+    assert_eq!(out.matches("needle").count(), 3, "{out}");
 }
 
 #[tokio::test]
@@ -254,4 +286,13 @@ async fn read_roots_can_be_searched() {
     assert!(out.contains("needle here"), "{out}");
     // Without the read root the path is outside the workspace.
     assert!(run(&GrepTool::new(cfg()), &ctx, input).await.is_err());
+}
+
+#[tokio::test]
+async fn max_results_has_no_ceiling() {
+    let dir = tree(&[("a.txt", &"hit\n".repeat(6000))]);
+    let out = grep(&dir, json!({"pattern": "hit", "max_results": 10_000}))
+        .await
+        .unwrap();
+    assert_eq!(out.lines().count(), 6000);
 }

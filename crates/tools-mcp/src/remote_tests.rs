@@ -228,6 +228,7 @@ async fn call_echo(registry: &Arc<RwLock<ToolRegistry>>, server: &str) -> String
         cancel: tokio_util::sync::CancellationToken::new(),
         events,
         registry: registry.clone(),
+        output: mot_core::OutputSink::new(usize::MAX, "test", None),
     };
     tool.execute(json!({}), &ctx).await.unwrap()
 }

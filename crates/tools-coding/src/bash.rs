@@ -8,17 +8,14 @@
 //! tool call is dropped mid-run, the whole process group (process tree on
 //! Windows) is killed.
 
-use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use mot_core::{AgentEvent, Tool, ToolContext, ToolError, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
 
 use crate::CodingConfig;
 
@@ -58,15 +55,9 @@ impl Tool for BashTool {
                  cat/head/tail/sed/awk/ls/find/grep and redirects. Runs `{}` in the \
                  working directory; stdout and stderr are combined in order. Non-zero exit, \
                  timeout (default {}s) and cancellation are reported as errors; the whole \
-                 process group is killed on timeout. Very long output keeps only its last part{}.",
+                 process group is killed on timeout.",
                 SHELL_DESCRIPTION,
                 self.config.bash_timeout.as_secs(),
-                if self.config.bash_spill_dir.is_some() {
-                    " and the full output is saved to the file named in the truncation notice \
-                     (use read on it)"
-                } else {
-                    ""
-                }
             ),
             input_schema: json!({
                 "type": "object",
@@ -111,10 +102,7 @@ impl Tool for BashTool {
         let mut guard = GroupGuard(child.id());
         let mut rx = OutputPipe::new(reader).map_err(spawn_err)?;
 
-        let mut capture = Capture::new(
-            self.config.bash_max_output,
-            self.config.bash_spill_dir.clone(),
-        );
+        let mut recent = Recent::default();
         let mut buf = vec![0u8; 16 * 1024];
         let mut eof = false;
         // Output not yet reported, and when the next report may go out.
@@ -137,13 +125,14 @@ impl Tool for BashTool {
                         next_report = tokio::time::Instant::now() + PROGRESS_INTERVAL;
                         ctx.emit(AgentEvent::ToolProgress {
                             id: ctx.call_id.clone(),
-                            output: capture.progress(),
+                            output: recent.text(),
                         });
                     }
                     read = rx.read(&mut buf), if !eof => match read {
                         Ok(0) | Err(_) => eof = true,
                         Ok(n) => {
-                            capture.push(&buf[..n]).await;
+                            ctx.output.write(&buf[..n]).await;
+                            recent.push(&buf[..n]);
                             unreported = true;
                         }
                     },
@@ -160,29 +149,22 @@ impl Tool for BashTool {
             }
         }
         if !eof {
-            drain(&mut rx, &mut capture, &mut buf).await;
+            drain(&mut rx, ctx, &mut recent, &mut buf).await;
         }
 
-        let output = capture.finish().await;
         match end {
             End::Cancelled => Err(ToolError::Cancelled),
-            End::TimedOut => Err(ToolError::Failed(with_trailer(
-                output,
-                &format!(
-                    "[timed out after {}s; process group killed]",
-                    timeout.as_secs()
-                ),
+            End::TimedOut => Err(ToolError::Failed(format!(
+                "[timed out after {}s; process group killed]",
+                timeout.as_secs()
             ))),
             End::Exited(Err(e)) => Err(ToolError::Failed(format!("failed waiting for shell: {e}"))),
-            End::Exited(Ok(status)) if status.success() => Ok(if output.is_empty() {
-                "(no output)".into()
-            } else {
-                output
-            }),
-            End::Exited(Ok(status)) => Err(ToolError::Failed(with_trailer(
-                output,
-                &exit_trailer(status),
-            ))),
+            End::Exited(Ok(status)) if !status.success() => {
+                Err(ToolError::Failed(exit_trailer(status)))
+            }
+            End::Exited(Ok(_)) if recent.0.is_empty() => Ok("(no output)".into()),
+            // Everything was already written to `ctx.output`.
+            End::Exited(Ok(_)) => Ok(String::new()),
         }
     }
 }
@@ -193,22 +175,15 @@ enum End {
     Cancelled,
 }
 
-fn with_trailer(mut output: String, trailer: &str) -> String {
-    if !output.is_empty() && !output.ends_with('\n') {
-        output.push('\n');
-    }
-    output.push_str(trailer);
-    output
-}
-
 /// Collect what is still buffered in the pipe, stopping at EOF or after
 /// `DRAIN_IDLE` without data (a background child may hold the pipe open).
-async fn drain(rx: &mut OutputPipe, capture: &mut Capture, buf: &mut [u8]) {
+async fn drain(rx: &mut OutputPipe, ctx: &ToolContext, recent: &mut Recent, buf: &mut [u8]) {
     while let Ok(Ok(n)) = tokio::time::timeout(DRAIN_IDLE, rx.read(buf)).await {
         if n == 0 {
             break;
         }
-        capture.push(&buf[..n]).await;
+        ctx.output.write(&buf[..n]).await;
+        recent.push(&buf[..n]);
     }
 }
 
@@ -391,184 +366,28 @@ mod windows {
     }
 }
 
-/// Spill files older than this are deleted when the next one is created.
-const SPILL_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
-/// Most bytes of one command's output saved to its spill file.
-const SPILL_MAX_BYTES: usize = 16 * 1024 * 1024;
-/// How far into the kept tail to look for a line start to cut at.
-const LINE_ALIGN_WINDOW: usize = 1024;
+/// The latest output, for progress events.
+#[derive(Default)]
+struct Recent(Vec<u8>);
 
-/// Keeps the last `cap` bytes of output. Once the output outgrows `cap` the
-/// whole stream is also copied to a spill file, so what the result drops
-/// stays readable.
-struct Capture {
-    tail: Vec<u8>,
-    cap: usize,
-    total: usize,
-    spill_dir: Option<PathBuf>,
-    spill: Option<Spill>,
-    /// A spill file was already attempted; a failure is not retried.
-    spill_tried: bool,
-}
-
-impl Capture {
-    fn new(cap: usize, spill_dir: Option<PathBuf>) -> Self {
-        Self {
-            tail: Vec::new(),
-            cap,
-            total: 0,
-            spill_dir,
-            spill: None,
-            spill_tried: false,
-        }
-    }
-
-    async fn push(&mut self, data: &[u8]) {
-        self.total += data.len();
-        if self.total > self.cap {
-            self.spill(data).await;
-        }
-        self.tail.extend_from_slice(data);
+impl Recent {
+    fn push(&mut self, data: &[u8]) {
+        self.0.extend_from_slice(data);
         // Trim lazily so the cost stays amortized.
-        if self.tail.len() > 2 * self.cap.max(1) {
-            self.trim_tail();
+        if self.0.len() > 8 * PROGRESS_MAX_BYTES {
+            self.0.drain(..self.0.len() - PROGRESS_MAX_BYTES);
         }
     }
 
-    /// Copy `data` to the spill file, creating it on the first overflow.
-    /// Nothing has been dropped before that point (trimming needs twice the
-    /// cap), so `tail` still holds all earlier output.
-    async fn spill(&mut self, data: &[u8]) {
-        if !self.spill_tried {
-            self.spill_tried = true;
-            if let Some(dir) = &self.spill_dir
-                && let Ok(mut spill) = create_spill(dir).await
-                && spill.write(&self.tail).await.is_ok()
-            {
-                self.spill = Some(spill);
-            }
-        }
-        if let Some(spill) = &mut self.spill
-            && spill.write(data).await.is_err()
-        {
-            self.spill = None;
-        }
-    }
-
-    fn trim_tail(&mut self) {
-        let excess = self.tail.len().saturating_sub(self.cap);
-        self.tail.drain(..excess);
-    }
-
-    /// The last `PROGRESS_MAX_BYTES` of output so far, from a line start when
-    /// something was cut.
-    fn progress(&self) -> String {
-        let cut = self.tail.len().saturating_sub(PROGRESS_MAX_BYTES);
-        let recent = &self.tail[cut..];
+    /// The last `PROGRESS_MAX_BYTES`, from a line start when something was cut.
+    fn text(&self) -> String {
+        let cut = self.0.len().saturating_sub(PROGRESS_MAX_BYTES);
+        let recent = &self.0[cut..];
         let start = if cut == 0 {
             0
         } else {
             memchr::memchr(b'\n', recent).map_or(0, |nl| nl + 1)
         };
         String::from_utf8_lossy(&recent[start..]).into_owned()
-    }
-
-    async fn finish(mut self) -> String {
-        self.trim_tail();
-        let spill = match self.spill.take() {
-            Some(mut spill) => spill.file.flush().await.is_ok().then_some(spill),
-            None => None,
-        };
-        if self.total == self.tail.len() {
-            return String::from_utf8_lossy(&self.tail).into_owned();
-        }
-
-        // Start the kept part on a line boundary instead of mid-line.
-        let window = &self.tail[..self.tail.len().min(LINE_ALIGN_WINDOW)];
-        let start = memchr::memchr(b'\n', window)
-            .map(|nl| nl + 1)
-            .filter(|&s| s < self.tail.len())
-            .unwrap_or(0);
-        let kept = &self.tail[start..];
-
-        let mut out = format!(
-            "[output truncated: showing the last {} of {} bytes",
-            kept.len(),
-            self.total
-        );
-        match &spill {
-            Some(s) if s.written >= self.total => {
-                out.push_str(&format!("; full output: {}", s.path.display()));
-            }
-            Some(s) => out.push_str(&format!(
-                "; the first {} bytes are saved in {}",
-                s.written,
-                s.path.display()
-            )),
-            None => {}
-        }
-        out.push_str("]\n");
-        out.push_str(&String::from_utf8_lossy(kept));
-        out
-    }
-}
-
-struct Spill {
-    file: tokio::fs::File,
-    path: PathBuf,
-    written: usize,
-}
-
-impl Spill {
-    /// Append `data`, up to `SPILL_MAX_BYTES` in total.
-    async fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
-        let room = SPILL_MAX_BYTES.saturating_sub(self.written);
-        let data = &data[..data.len().min(room)];
-        self.written += data.len();
-        self.file.write_all(data).await
-    }
-}
-
-/// Create a fresh private spill file in `dir`, first deleting stale ones.
-async fn create_spill(dir: &Path) -> std::io::Result<Spill> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    tokio::fs::create_dir_all(dir).await?;
-    prune_spills(dir).await;
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let name = format!(
-        "bash-{secs}-{}-{}.log",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    );
-    let path = dir.join(name);
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let file = options.open(&path).await?;
-    Ok(Spill {
-        file,
-        path,
-        written: 0,
-    })
-}
-
-async fn prune_spills(dir: &Path) {
-    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
-        return;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let stale = entry
-            .metadata()
-            .await
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > SPILL_MAX_AGE);
-        if stale {
-            let _ = tokio::fs::remove_file(entry.path()).await;
-        }
     }
 }

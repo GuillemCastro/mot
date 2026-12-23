@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::event::{AgentEvent, ContextSizes, EventSender};
 use crate::message::{ContentBlock, ImageData, Message, Role};
 use crate::model_ref::ModelRef;
+use crate::output::OutputSink;
 use crate::provider::{
     ChatRequest, ChunkStream, Provider, ProviderError, ProviderResolver, StopReason, StreamChunk,
     ThinkingLevel, Usage,
@@ -22,7 +23,7 @@ use crate::provider::{
 use crate::prune::{PrunePolicy, prune_stale_results};
 use crate::registry::ToolRegistry;
 use crate::session::SessionId;
-use crate::tool::{Access, Tool, ToolContext, ToolError, ToolSpec};
+use crate::tool::{Access, DEFAULT_MAX_OUTPUT_BYTES, Tool, ToolContext, ToolError, ToolSpec};
 
 /// Default for [`AgentConfig::max_parallel_tools`].
 pub const DEFAULT_MAX_PARALLEL_TOOLS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
@@ -58,6 +59,10 @@ pub struct AgentConfig {
     /// Tool calls from one response that may execute at once. Calls waiting
     /// on a conflicting call don't count.
     pub max_parallel_tools: NonZeroUsize,
+    /// Where the full text of tool results over their size limit is saved.
+    /// `None` drops what the result leaves out. The model needs a tool that
+    /// can read this directory.
+    pub spill_dir: Option<PathBuf>,
 }
 
 impl AgentConfig {
@@ -68,6 +73,7 @@ impl AgentConfig {
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             prune: PrunePolicy::default(),
             max_parallel_tools: DEFAULT_MAX_PARALLEL_TOOLS,
+            spill_dir: None,
         }
     }
 }
@@ -392,12 +398,14 @@ impl AgentLoop {
         // Access and completion signal of every call so far, in model order.
         let mut earlier: Vec<(Vec<Access>, Shared<oneshot::Receiver<()>>)> = Vec::new();
         for (index, call) in calls.into_iter().enumerate() {
-            let ctx = ToolContext {
+            let sink = |limit| OutputSink::new(limit, &call.name, self.config.spill_dir.clone());
+            let mut ctx = ToolContext {
                 call_id: call.id.clone(),
                 cwd: self.config.cwd.clone(),
                 cancel: cancel.clone(),
                 events: self.events.clone(),
                 registry: self.registry.clone(),
+                output: sink(DEFAULT_MAX_OUTPUT_BYTES),
             };
             let (tool, access) = tokio::select! {
                 biased;
@@ -414,6 +422,9 @@ impl AgentLoop {
                     }
                 } => declared,
             };
+            if let Ok(Some(tool)) = &tool {
+                ctx.output = sink(tool.max_output_bytes());
+            }
             let deps: Vec<_> = earlier
                 .iter()
                 .filter(|(prev, _)| prev.iter().any(|p| access.iter().any(|a| a.conflicts(p))))
@@ -479,6 +490,7 @@ impl AgentLoop {
                 Ok(tool) => self.execute_call(&call, tool, ctx).await,
                 Err(err) => (err.to_string(), Vec::new(), true),
             };
+            let output = ctx.output.finish(&output).await;
             self.emit(AgentEvent::ToolCallFinished {
                 id: call.id.clone(),
                 output: output.clone(),
@@ -911,6 +923,64 @@ mod tests {
         let seen = provider.sessions.lock().unwrap().clone();
         let id = h.agent.session_id().to_string();
         assert_eq!(seen, vec![Some(id); 2]);
+    }
+
+    struct Big;
+
+    #[async_trait]
+    impl Tool for Big {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "big".into(),
+                description: String::new(),
+                input_schema: json!({"type":"object"}),
+            }
+        }
+        fn max_output_bytes(&self) -> usize {
+            1000
+        }
+        async fn execute(&self, input: Value, _: &ToolContext) -> Result<String, ToolError> {
+            let text = "x".repeat(5000);
+            match input["fail"].as_bool() {
+                Some(true) => Err(ToolError::Failed(text)),
+                _ => Ok(text),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_results_and_errors_are_cut_to_the_tools_limit_and_saved() {
+        let mut chunks = tool_use(0, "t1", "big", &["{}"]);
+        chunks.extend(tool_use(1, "t2", "big", &[r#"{"fail":true}"#]));
+        let provider = Scripted::new(vec![chunks, vec![text("done")]]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = harness(provider);
+        h.agent.config.spill_dir = Some(dir.path().to_path_buf());
+        h.agent.registry.write().await.register(Arc::new(Big));
+        let mut history = vec![Message::user("go")];
+        h.agent
+            .run(&mut history, &CancellationToken::new())
+            .await
+            .unwrap();
+
+        let outputs: Vec<String> = drain(&mut h.rx)
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolCallFinished { output, .. } => Some(output),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outputs.len(), 2);
+        for output in &outputs {
+            assert!(output.len() <= 1000, "{}", output.len());
+            assert!(output.contains("Full output: "), "{output}");
+            // The model gets the same text as the UI.
+            let sent = history.iter().flat_map(|m| &m.content).any(
+                |b| matches!(b, ContentBlock::ToolResult { output: sent, .. } if sent == output),
+            );
+            assert!(sent);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[tokio::test]

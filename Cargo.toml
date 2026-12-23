@@ -46,6 +46,7 @@ toml = { version = "1", default-features = false, features = ["std", "serde", "p
 memchr = "2"
 xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
 ignore = "0.4"
+grep-matcher = "0.1"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 libc = "0.2"
