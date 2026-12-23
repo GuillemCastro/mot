@@ -9,7 +9,7 @@
 //! message on, so nothing happens until enough stale bytes have piled up to
 //! pay for it, and then every stale result goes at once.
 
-use crate::message::{ContentBlock, Message};
+use crate::message::{ContentBlock, Message, Role};
 
 /// Results shorter than this are not worth replacing: the placeholder is
 /// about 80 bytes long.
@@ -19,7 +19,8 @@ const MIN_ELIDE_BYTES: usize = 512;
 /// (roughly four bytes per token).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrunePolicy {
-    /// The newest results, up to this many bytes, are always kept.
+    /// The newest results, up to this many bytes, are always kept. Results
+    /// the model has not seen yet are kept even beyond it.
     pub protect_bytes: usize,
     /// Elide only when that frees at least this many bytes.
     pub min_savings_bytes: usize,
@@ -38,9 +39,17 @@ impl Default for PrunePolicy {
 /// Replace stale tool results in `history` with a placeholder, if the policy
 /// says it is worth it. Returns the bytes freed (0 when nothing changed).
 ///
+/// Results after the last assistant message are never elided, whatever their
+/// size: the model has not seen them yet. They still count towards the window.
+///
 /// A result with images is never elided. Elided results stay below
 /// `MIN_ELIDE_BYTES`, so repeated calls do not touch them again.
 pub fn prune_stale_results(history: &mut [Message], policy: &PrunePolicy) -> usize {
+    let unseen_from = history
+        .iter()
+        .rposition(|m| m.role == Role::Assistant)
+        .map_or(0, |last| last + 1);
+
     // Newest first: results are protected until their total passes the window.
     let mut window = 0usize;
     let mut stale = Vec::new();
@@ -50,7 +59,7 @@ pub fn prune_stale_results(history: &mut [Message], policy: &PrunePolicy) -> usi
             let ContentBlock::ToolResult { output, images, .. } = block else {
                 continue;
             };
-            if window < policy.protect_bytes {
+            if m >= unseen_from || window < policy.protect_bytes {
                 window += output.len();
             } else if output.len() >= MIN_ELIDE_BYTES && images.is_empty() {
                 stale.push((m, b));
@@ -79,7 +88,7 @@ pub fn prune_stale_results(history: &mut [Message], policy: &PrunePolicy) -> usi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::{ImageData, Role};
+    use crate::message::ImageData;
 
     fn result(id: &str, bytes: usize) -> ContentBlock {
         ContentBlock::ToolResult {
@@ -90,11 +99,13 @@ mod tests {
         }
     }
 
-    /// One tool message per `(id, bytes)`, oldest first.
+    /// One tool message per `(id, bytes)`, oldest first, then an assistant
+    /// message: the model has seen them all.
     fn history(results: &[(&str, usize)]) -> Vec<Message> {
         results
             .iter()
             .map(|(id, bytes)| Message::new(Role::Tool, vec![result(id, *bytes)]))
+            .chain([Message::assistant(Vec::new())])
             .collect()
     }
 
@@ -168,6 +179,30 @@ mod tests {
         };
         assert_eq!(prune_stale_results(&mut h, &POLICY), 0);
         assert_eq!(outputs(&h), [100, 5000, 2000]);
+    }
+
+    #[test]
+    fn results_the_model_has_not_seen_are_kept_whatever_their_size() {
+        // One turn's parallel calls overflow the window on their own.
+        let mut h = history(&[("old", 1000)]);
+        let batch = (0..4).map(|i| result(&format!("new{i}"), 1000)).collect();
+        h.push(Message::new(Role::Tool, batch));
+        // A prompt after a cancelled run does not make them seen.
+        h.push(Message::user("continue"));
+        let sizes = |h: &[Message]| outputs(&h[..h.len() - 1]);
+
+        assert!(prune_stale_results(&mut h, &POLICY) > 0);
+        let after = sizes(&h);
+        assert!(after[0] < MIN_ELIDE_BYTES, "{after:?}");
+        assert_eq!(after[1..], [1000; 4]);
+
+        // Once the model has answered, the usual window applies.
+        h.pop();
+        h.push(Message::assistant(Vec::new()));
+        assert!(prune_stale_results(&mut h, &POLICY) > 0);
+        let after = outputs(&h);
+        assert!(after[..3].iter().all(|&n| n < MIN_ELIDE_BYTES), "{after:?}");
+        assert_eq!(after[3..], [1000, 1000]);
     }
 
     #[test]
