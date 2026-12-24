@@ -53,7 +53,7 @@ impl Tool for GlobTool {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "pattern": {"type": "string", "description": "Glob pattern, e.g. \"**/*.rs\""},
+                    "pattern": {"type": "string", "description": "Glob pattern, e.g. \"**/*.rs\". Start with `!` to exclude, e.g. \"!*.min.js\""},
                     "path": {"type": "string", "description": "Directory to search (default: working directory)"},
                     "sort": {"type": "string", "enum": ["modified", "name"], "description": "Order: newest modified first (default) or lexicographic"},
                     "max_results": {"type": "integer", "minimum": 1, "description": "Maximum paths returned (default 200)"}
