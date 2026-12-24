@@ -98,7 +98,7 @@ impl Tool for GrepTool {
                 "properties": {
                     "pattern": {"type": "string", "description": "Regular expression (single-line)"},
                     "path": {"type": "string", "description": "File or directory to search (default: working directory)"},
-                    "glob": {"type": "string", "description": "Only search files matching this glob, e.g. \"*.rs\" or \"src/**/*.toml\""},
+                    "glob": {"type": "string", "description": "Only search files matching this glob, e.g. \"*.rs\" or \"src/**/*.toml\". Start with `!` to exclude, e.g. \"!*.min.js\""},
                     "case_sensitive": {"type": "boolean", "description": "Default true"},
                     "max_results": {"type": "integer", "minimum": 1, "description": "Maximum matches returned (default 100)"}
                 },
