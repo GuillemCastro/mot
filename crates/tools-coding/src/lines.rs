@@ -5,15 +5,29 @@
 //! `line:hash` anchors printed by `read` and `grep` are interchangeable.
 
 use memchr::memchr_iter;
-use xxhash_rust::xxh3::xxh3_64;
-
-/// Longest line content shown verbatim; longer lines are cut for display
-/// (their hash still covers the full line).
-pub const MAX_DISPLAY_BYTES: usize = 2000;
+use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 /// 16-bit content hash, rendered as 4 lowercase hex digits.
 pub fn hash(line: &[u8]) -> u16 {
-    (xxh3_64(line) & 0xffff) as u16
+    short(xxh3_64(line))
+}
+
+fn short(hash: u64) -> u16 {
+    (hash & 0xffff) as u16
+}
+
+/// [`hash`] for a line that arrives in pieces.
+#[derive(Default)]
+pub struct LineHasher(Xxh3);
+
+impl LineHasher {
+    pub fn update(&mut self, piece: &[u8]) {
+        self.0.update(piece);
+    }
+
+    pub fn finish(&self) -> u16 {
+        short(self.0.digest())
+    }
 }
 
 /// Content of a line as the tools see it: `line` with its terminator removed.
@@ -80,21 +94,23 @@ pub fn detect_eol(buf: &[u8]) -> &'static [u8] {
     }
 }
 
-/// Lossy text of `content`, cut to `max` bytes with a marker.
-pub fn display(content: &[u8], max: usize) -> String {
-    if content.len() <= max {
-        return String::from_utf8_lossy(content).into_owned();
+/// The start of the UTF-8 character containing byte `i` (or `i` itself when
+/// the bytes around it are not UTF-8).
+pub fn floor_char(content: &[u8], i: usize) -> usize {
+    if i >= content.len() {
+        return content.len();
     }
-    let mut s = String::from_utf8_lossy(&content[..max]).into_owned();
-    s.push_str(&format!("… [+{} bytes]", content.len() - max));
-    s
+    (i.saturating_sub(3)..=i)
+        .rev()
+        .find(|&j| content[j] & 0xC0 != 0x80)
+        .unwrap_or(i)
 }
 
 /// Append `<line>:<hash> | <content>` (no trailing newline).
 pub fn push_anchored(out: &mut String, line_no: usize, content: &[u8]) {
     use std::fmt::Write;
     let _ = write!(out, "{line_no}:{:04x} | ", hash(content));
-    out.push_str(&display(content, MAX_DISPLAY_BYTES));
+    out.push_str(&String::from_utf8_lossy(content));
 }
 
 /// `12:9a1f` for the given line content.

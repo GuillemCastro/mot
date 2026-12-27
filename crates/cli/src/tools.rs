@@ -9,19 +9,22 @@ use mot_tools_web::register_web_tools;
 
 use crate::config::data_dir;
 
+/// Where the agent loop saves tool output that is too long for the model.
+pub fn spill_dir() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("spill"))
+}
+
 /// Coding tools plus the web tools. The web tools delegate to `web`, which picks
 /// the provider and model per request (see `crate::web`).
 pub fn build_registry(web: Arc<dyn Provider>, read_roots: Vec<PathBuf>) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
-    // `bash` saves oversized output here; `read` and `grep` may open it.
-    let spill_dir = data_dir().map(|d| d.join("spill"));
+    // `read` and `grep` may open saved tool output.
     let mut read_roots = read_roots;
-    read_roots.extend(spill_dir.clone());
+    read_roots.extend(spill_dir());
     register_coding_tools_with(
         &mut registry,
         CodingConfig {
             read_roots,
-            bash_spill_dir: spill_dir,
             ..CodingConfig::default()
         },
     );

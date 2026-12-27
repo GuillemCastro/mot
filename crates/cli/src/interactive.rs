@@ -122,6 +122,7 @@ pub async fn run(
     }
     let mut config = AgentConfig::new();
     config.max_parallel_tools = opts.max_parallel_tools;
+    config.spill_dir = crate::tools::spill_dir();
     config.system = opts.system;
     config.cwd = opts.cwd;
     let mut settings = RuntimeSettings::new(opts.model.unwrap_or_else(|| active.borrow().clone()));

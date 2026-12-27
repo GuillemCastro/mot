@@ -11,7 +11,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::event::{AgentEvent, EventSender};
 use crate::message::ImageData;
+use crate::output::OutputSink;
 use crate::registry::ToolRegistry;
+
+/// Default for [`Tool::max_output_bytes`], about 8k tokens. Every byte of a
+/// result is sent again on each later turn.
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolSpec {
@@ -56,6 +61,9 @@ pub struct ToolContext {
     pub cancel: CancellationToken,
     pub events: EventSender,
     pub registry: Arc<RwLock<ToolRegistry>>,
+    /// For output that arrives over time. The result is everything written
+    /// here, then the text the tool returns. Most tools only return text.
+    pub output: OutputSink,
 }
 
 impl ToolContext {
@@ -112,6 +120,13 @@ impl Access {
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
+
+    /// Most bytes of text one call may return to the model. Core cuts longer
+    /// results and saves the full text, so tools must not truncate or save
+    /// output on their own. Overriding this should be rare.
+    fn max_output_bytes(&self) -> usize {
+        DEFAULT_MAX_OUTPUT_BYTES
+    }
 
     /// Resources this call touches. Conflicting calls in one model response
     /// run in model order, and the rest run concurrently. Keep it cheap and

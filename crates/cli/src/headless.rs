@@ -63,6 +63,7 @@ where
 
     let mut config = AgentConfig::new();
     config.max_parallel_tools = opts.max_parallel_tools;
+    config.spill_dir = crate::tools::spill_dir();
     config.system = opts.system;
     let mut settings = RuntimeSettings::new(opts.model);
     settings.thinking = opts.thinking;

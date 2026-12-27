@@ -1897,6 +1897,7 @@ name = "mot-tools-coding"
 version = "0.3.2"
 dependencies = [
  "async-trait",
+ "grep-matcher",
  "grep-regex",
  "grep-searcher",
  "ignore",

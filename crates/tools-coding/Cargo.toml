@@ -16,6 +16,7 @@ async-trait.workspace = true
 memchr.workspace = true
 xxhash-rust.workspace = true
 ignore.workspace = true
+grep-matcher.workspace = true
 grep-regex.workspace = true
 grep-searcher.workspace = true
 

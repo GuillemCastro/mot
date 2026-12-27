@@ -8,7 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
 tokio-util.workspace = true
 futures-util.workspace = true
 serde.workspace = true
