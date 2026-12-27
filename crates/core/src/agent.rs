@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 use std::time::Duration;
 
+use crate::compact::{self, Compaction, CompactionConfig};
 use futures_util::future::{FutureExt, Shared, join_all};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
@@ -64,6 +65,8 @@ pub struct AgentConfig {
     /// `None` drops what the result leaves out. The model needs a tool that
     /// can read this directory.
     pub spill_dir: Option<PathBuf>,
+    /// How `AgentLoop::compact` summarizes. `None` disables it.
+    pub compaction: Option<CompactionConfig>,
 }
 
 impl AgentConfig {
@@ -75,6 +78,7 @@ impl AgentConfig {
             prune: PrunePolicy::default(),
             max_parallel_tools: DEFAULT_MAX_PARALLEL_TOOLS,
             spill_dir: None,
+            compaction: None,
         }
     }
 }
@@ -107,6 +111,8 @@ impl RuntimeSettings {
 pub enum AgentError {
     #[error(transparent)]
     Provider(#[from] ProviderError),
+    #[error("cannot compact: {0}")]
+    Compaction(&'static str),
     #[error("cancelled")]
     Cancelled,
 }
@@ -152,7 +158,9 @@ fn context_sizes(system: Option<&str>, specs: &[ToolSpec], history: &[Message]) 
                 ContentBlock::ToolUse { name, input, .. } => {
                     (name.len() + input.to_string().len(), false)
                 }
-                ContentBlock::ToolResult { output, .. } => (output.len(), true),
+                ContentBlock::ToolResult { output, images, .. } => {
+                    (output.len() + images.len() * compact::IMAGE_BYTES, true)
+                }
             };
             if project {
                 sizes.project_context += n;
@@ -265,6 +273,96 @@ impl AgentLoop {
         result
     }
 
+    /// Replace the older part of `history` with a summary written by the model.
+    /// `focus` names a topic to give more detail. On any error, including
+    /// cancellation, `history` is unchanged.
+    ///
+    /// Emits `CompactionStarted`, then `CompactionFinished` or `Error`, and
+    /// always ends with `RunFinished`.
+    pub async fn compact(
+        &self,
+        history: &mut Vec<Message>,
+        focus: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<Compaction, AgentError> {
+        self.emit(AgentEvent::CompactionStarted);
+        let result = self.summarize(history, focus, cancel).await;
+        match &result {
+            Ok((compaction, usage)) => {
+                let specs = self.registry.read().await.specs();
+                let sizes = |h: &[Message]| context_sizes(self.config.system.as_deref(), &specs, h);
+                let before = sizes(history);
+                *history = compact::apply(std::mem::take(history), compaction);
+                self.emit(AgentEvent::CompactionFinished {
+                    before,
+                    after: sizes(history),
+                    usage: *usage,
+                });
+            }
+            Err(e) => self.emit(AgentEvent::Error(e.to_string())),
+        }
+        self.emit(AgentEvent::RunFinished);
+        result.map(|(compaction, _)| compaction)
+    }
+
+    async fn summarize(
+        &self,
+        history: &[Message],
+        focus: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<(Compaction, Usage), AgentError> {
+        let Some(config) = &self.config.compaction else {
+            return Err(AgentError::Compaction("compaction is not configured"));
+        };
+        let plan = compact::plan(history).ok_or(AgentError::Compaction(
+            "the conversation is still too short",
+        ))?;
+        let settings = self.settings();
+        let model = config.model.as_ref().unwrap_or(&settings.model);
+        let provider = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+            p = self.providers.resolve(&model.provider) => p?,
+        };
+        let messages = [Message::user(compact::request_text(
+            &history[..plan.cut],
+            focus,
+        ))];
+        let request = ChatRequest {
+            model: &model.model,
+            system: Some(&config.prompt),
+            messages: &messages,
+            tools: &[],
+            max_tokens: self.config.max_tokens,
+            thinking: match settings.thinking {
+                ThinkingLevel::Off => ThinkingLevel::Off,
+                _ => ThinkingLevel::Low,
+            },
+            // Not part of the conversation, so it must not share its cache key.
+            session_id: None,
+        };
+        let stream = self.open_stream(provider.as_ref(), request, cancel).await?;
+        let turn = self.consume(stream, false, cancel).await?;
+        if turn.stop_reason == Some(StopReason::MaxTokens) {
+            return Err(AgentError::Compaction("the summary was cut short"));
+        }
+        let summary = Message::assistant(turn.blocks).text_content();
+        let summary = summary.trim();
+        if summary.is_empty() {
+            return Err(AgentError::Compaction("the model returned no summary"));
+        }
+        if summary.len() >= plan.replaced {
+            return Err(AgentError::Compaction(
+                "the summary is no shorter than the conversation",
+            ));
+        }
+        let compaction = Compaction {
+            summary: summary.to_string(),
+            kept: history.len() - plan.cut,
+        };
+        Ok((compaction, turn.usage))
+    }
+
     fn emit(&self, event: AgentEvent) {
         let _ = self.events.send(event);
     }
@@ -324,7 +422,7 @@ impl AgentLoop {
                 harness: turn_began.elapsed(),
             });
             let stream = self.open_stream(provider.as_ref(), request, cancel).await?;
-            let turn = self.consume(stream, cancel).await?;
+            let turn = self.consume(stream, true, cancel).await?;
 
             total.add(&turn.usage);
             if !turn.blocks.is_empty() {
@@ -389,10 +487,11 @@ impl AgentLoop {
         }
     }
 
-    /// Forward deltas immediately while assembling the full response.
+    /// Assemble the full response, forwarding deltas immediately if `visible`.
     async fn consume(
         &self,
         mut stream: ChunkStream,
+        visible: bool,
         cancel: &CancellationToken,
     ) -> Result<Turn, AgentError> {
         let mut builder = TurnBuilder::default();
@@ -405,6 +504,9 @@ impl AgentLoop {
             let Some(item) = next else { break };
             let chunk = item?;
             builder.apply(&chunk)?;
+            if !visible {
+                continue;
+            }
             match chunk {
                 StreamChunk::TextDelta(s) if !s.is_empty() => self.emit(AgentEvent::TokenDelta(s)),
                 StreamChunk::ThinkingDelta(s) if !s.is_empty() => {
@@ -838,6 +940,84 @@ mod tests {
             settings,
         );
         (agent, rx)
+    }
+
+    fn long_history() -> Vec<Message> {
+        vec![
+            Message::project_context("rules"),
+            Message::user("x".repeat(20_000)),
+            Message::text(Role::Assistant, "ok"),
+        ]
+    }
+
+    async fn compact_with(
+        reply: Vec<StreamChunk>,
+        history: &mut Vec<Message>,
+    ) -> (
+        Result<Compaction, AgentError>,
+        Vec<AgentEvent>,
+        Arc<Scripted>,
+    ) {
+        let provider = Scripted::new(vec![reply]);
+        let (mut agent, mut rx) = agent_over(
+            Fixed::default().with("p", provider.clone()),
+            RuntimeSettings::new(model("p", "main")),
+        );
+        agent.config.compaction = Some(CompactionConfig {
+            prompt: "summarize".into(),
+            model: Some(model("p", "small")),
+        });
+        let result = agent
+            .compact(history, None, &CancellationToken::new())
+            .await;
+        let events = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        (result, events, provider)
+    }
+
+    #[tokio::test]
+    async fn compaction_replaces_old_messages_without_streaming_the_summary() {
+        let mut history = long_history();
+        let reply = vec![StreamChunk::TextDelta(" the gist ".into())];
+        let (result, events, provider) = compact_with(reply, &mut history).await;
+        assert_eq!(result.unwrap().summary, "the gist");
+        assert_eq!(history[0], Message::project_context("rules"));
+        assert_eq!(history[1], Message::summary("the gist"));
+        assert_eq!(*provider.models.lock().unwrap(), ["small"]);
+        assert_eq!(*provider.sessions.lock().unwrap(), [None]);
+        assert!(matches!(
+            &events[..],
+            [
+                AgentEvent::CompactionStarted,
+                AgentEvent::CompactionFinished { before, after, .. },
+                AgentEvent::RunFinished
+            ] if after.total() < before.total()
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_unusable_summary_leaves_the_history_unchanged() {
+        let text = |t: String| StreamChunk::TextDelta(t);
+        for reply in [
+            vec![text("  ".into())],
+            vec![
+                text("half a".into()),
+                StreamChunk::StopReason(StopReason::MaxTokens),
+            ],
+            vec![text("y".repeat(30_000))],
+        ] {
+            let mut history = long_history();
+            let (result, events, _) = compact_with(reply, &mut history).await;
+            assert!(matches!(result, Err(AgentError::Compaction(_))));
+            assert_eq!(history, long_history());
+            assert!(matches!(
+                &events[..],
+                [
+                    AgentEvent::CompactionStarted,
+                    AgentEvent::Error(_),
+                    AgentEvent::RunFinished
+                ]
+            ));
+        }
     }
 
     struct Echo;
@@ -1339,6 +1519,8 @@ mod tests {
                 AgentEvent::ModelChanged(_) => "model_changed",
                 AgentEvent::Error(_) => "error",
                 AgentEvent::RunFinished => "run_finished",
+                AgentEvent::CompactionStarted => "compaction_started",
+                AgentEvent::CompactionFinished { .. } => "compaction_finished",
             })
             .collect();
         assert_eq!(

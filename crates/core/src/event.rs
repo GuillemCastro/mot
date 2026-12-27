@@ -21,6 +21,12 @@ pub struct ContextSizes {
     pub tool_output: usize,
 }
 
+impl ContextSizes {
+    pub fn total(&self) -> usize {
+        self.system + self.project_context + self.tools + self.conversation + self.tool_output
+    }
+}
+
 pub type EventSender = UnboundedSender<AgentEvent>;
 
 #[derive(Debug)]
@@ -68,6 +74,17 @@ pub enum AgentEvent {
     ModelChanged(ModelRef),
     /// The turn finished; `usage` covers this turn only.
     TurnCompleted {
+        usage: Usage,
+    },
+    /// The older part of the conversation is being summarized. Ends with
+    /// `CompactionFinished` or `Error`, then `RunFinished`.
+    CompactionStarted,
+    /// The model's history is now shorter.
+    CompactionFinished {
+        /// Rough size of a request before and after.
+        before: ContextSizes,
+        after: ContextSizes,
+        /// Cost of the summary request.
         usage: Usage,
     },
     /// The run ended abnormally (provider failure, cancellation),

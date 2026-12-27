@@ -147,6 +147,7 @@ fn draw_composer(
                 let left = at.saturating_duration_since(Instant::now());
                 format!("{retry} in {}s", left.as_secs_f64().ceil())
             }
+            None if state.compacting => "compacting".to_string(),
             None => "working".to_string(),
         };
         format!(" {} {activity} · Esc to cancel ", spinner(frame_no))

@@ -123,6 +123,7 @@ The UI is inline: scrolling, text selection and copy/paste are the terminal's ow
 | `/model [filter]` | switch the active model (`/switch` also works) |
 | `/thinking [level]` | pick or set the thinking level (`off`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `/clear` | clear the conversation and start a new session (`/new` also works) |
+| `/compact [focus]` | summarize older messages to free context, with more detail on `focus` if given |
 | `/tools` | list the registered tools |
 | `/stats` | show TTFT, tokens/s, token counts, cache hit rate and prompt burn by source |
 | `/login` | sign in to a provider, or add a new one (same steps as `mot login`) |
@@ -162,6 +163,9 @@ Everything is optional. `mot` reads `$XDG_CONFIG_HOME/mot/config.toml`, else `~/
 model = "anthropic/claude-sonnet-5-5"   # default model, as <provider>/<model>
 max_parallel_tools = 8        # max tool calls from one response running at once (>= 1)
 thinking = "off"              # reasoning effort: off, low, medium, high, xhigh, or max
+
+[compaction]
+# model = "anthropic/claude-haiku-5-5"   # optional: model that writes `/compact` summaries (default: the active model)
 
 # Named providers. None exist until you add one: `mot login` creates the entry for you. The name is the <provider>
 # in <provider>/<model> and the keyring account, so you can have several accounts.

@@ -20,7 +20,7 @@ pub struct CommandSpec {
     pub args: ArgSource,
 }
 
-pub static COMMANDS: [CommandSpec; 11] = [
+pub static COMMANDS: [CommandSpec; 12] = [
     CommandSpec {
         name: "model",
         aliases: &["switch"],
@@ -37,6 +37,12 @@ pub static COMMANDS: [CommandSpec; 11] = [
         name: "clear",
         aliases: &["new"],
         description: "Clear the conversation and start a new session",
+        args: ArgSource::None,
+    },
+    CommandSpec {
+        name: "compact",
+        aliases: &[],
+        description: "Summarize older messages to free context (/compact [focus])",
         args: ArgSource::None,
     },
     CommandSpec {
@@ -107,6 +113,10 @@ pub enum Command {
         arg: String,
     },
     Clear,
+    /// `/compact [focus]`: summarize the older part of the conversation.
+    Compact {
+        focus: String,
+    },
     Tools,
     Skills,
     Mcp,
@@ -154,6 +164,9 @@ pub fn parse(line: &str) -> Input {
             arg: args.to_string(),
         }),
         "clear" => Input::Command(Command::Clear),
+        "compact" => Input::Command(Command::Compact {
+            focus: args.to_string(),
+        }),
         "tools" => Input::Command(Command::Tools),
         "skills" => Input::Command(Command::Skills),
         "mcp" => Input::Command(Command::Mcp),
@@ -364,8 +377,8 @@ mod tests {
         assert_eq!(
             names(""),
             [
-                "model", "thinking", "clear", "tools", "skills", "mcp", "login", "logout", "stats",
-                "help", "quit"
+                "model", "thinking", "clear", "compact", "tools", "skills", "mcp", "login",
+                "logout", "stats", "help", "quit"
             ]
         );
         assert_eq!(names("mo"), ["model"]);
@@ -376,11 +389,11 @@ mod tests {
         assert_eq!(names("ex"), ["exit"]);
         assert_eq!(names("lo"), ["login", "logout"], "both match, prefix order");
         assert_eq!(names("logo"), ["logout"]);
-        // "t" prefixes thinking and tools; it also occurs inside logout and quit, but ranks lower.
+        // "t" prefixes thinking and tools; it also occurs inside compact, logout and quit, but ranks lower.
         let t = names("t");
         let has = |range: &[String], n: &str| range.iter().any(|x| x == n);
         assert!(has(&t[..2], "thinking") && has(&t[..2], "tools"));
-        assert_eq!(t.len(), 5);
+        assert_eq!(t.len(), 6);
         assert!(has(&t, "quit") && has(&t, "logout"));
         assert!(names("zzz").is_empty());
     }

@@ -327,6 +327,15 @@ fn interactive_mode(
                 .with_context(|| format!("cannot resume session {id}"))
         })
         .transpose()?;
+    let compaction = mot_core::CompactionConfig {
+        prompt: include_str!("compaction_prompt.md").to_string(),
+        model: config
+            .compaction
+            .model
+            .as_deref()
+            .map(|model| providers.check_model(model, "config.toml compaction.model"))
+            .transpose()?,
+    };
     let session_model = resume.as_ref().map(|(session, _)| &session.model);
     let max_parallel_tools = config.max_parallel_tools;
     let (model, thinking) = resolve(
@@ -371,6 +380,7 @@ fn interactive_mode(
             system: Some(system_prompt(&cwd)),
             context: project.message,
             skills: project.skills,
+            compaction: Some(compaction),
             registry,
             store,
             resume,

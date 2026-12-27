@@ -4,6 +4,7 @@
 //! Contains no concrete tools, no provider clients and no UI code.
 
 pub mod agent;
+pub mod compact;
 pub mod event;
 pub mod message;
 pub mod model_ref;
@@ -17,6 +18,7 @@ pub mod tool;
 pub use agent::{
     AgentConfig, AgentError, AgentLoop, DEFAULT_MAX_PARALLEL_TOOLS, RunSummary, RuntimeSettings,
 };
+pub use compact::{Compaction, CompactionConfig};
 pub use event::{AgentEvent, ContextSizes, EventSender};
 pub use message::{ContentBlock, ImageData, Message, ProjectContextInfo, Role};
 pub use model_ref::{ModelRef, ModelRefError};

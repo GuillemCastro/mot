@@ -69,6 +69,9 @@ pub enum UiCommand {
     /// user. A non-empty `input` is then sent as the user's message and starts
     /// a turn; otherwise nothing runs and the skill applies to the next message.
     ActivateSkill { name: String, input: String },
+    /// Summarize the older part of the conversation for the model. `focus` may
+    /// be empty. Runs like a turn: it can be cancelled and ends the same way.
+    Compact { focus: String },
     /// Cancel the turn in flight, if any.
     Cancel,
     /// Use this model for subsequent turns.

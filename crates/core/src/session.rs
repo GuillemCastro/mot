@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::compact::{self, Compaction};
 use crate::{ContentBlock, Message, ModelRef, Role};
 
 const FORMAT_VERSION: u32 = 1;
@@ -35,6 +36,10 @@ pub enum SessionError {
     MissingModel,
     #[error("unexpected header record on line {0}")]
     UnexpectedHeader(usize),
+    #[error(
+        "earlier messages are missing from the file, so resuming will load the full conversation"
+    )]
+    Incomplete,
     #[error("invalid session id {0:?}")]
     InvalidId(String),
     #[error("cannot locate data dir: neither XDG_DATA_HOME nor HOME is set")]
@@ -112,6 +117,9 @@ pub struct Session {
     /// Always replayable: a tool call whose result never reached the file has
     /// an error result here.
     pub messages: Vec<Message>,
+    /// The model's history if the session was compacted. `messages` still has
+    /// the whole conversation.
+    pub compacted: Option<Vec<Message>>,
     /// Last model selected in this session.
     pub model: ModelRef,
 }
@@ -122,6 +130,7 @@ enum Record {
     Header(SessionHeader),
     Message(Message),
     Model(ModelRef),
+    Compaction(Compaction),
 }
 
 /// Borrowing twin of `Record` with the same wire format, to avoid cloning on write.
@@ -131,6 +140,7 @@ enum RecordRef<'a> {
     Header(&'a SessionHeader),
     Message(&'a Message),
     Model(&'a ModelRef),
+    Compaction(&'a Compaction),
 }
 
 pub struct SessionStore {
@@ -180,7 +190,11 @@ impl SessionStore {
             created_at,
             cwd: cwd.to_string_lossy().into_owned(),
         };
-        let mut writer = SessionWriter { file, model: None };
+        let mut writer = SessionWriter {
+            file,
+            model: None,
+            incomplete: false,
+        };
         writer.write_record(&RecordRef::Header(&header))?;
         Ok(writer)
     }
@@ -202,6 +216,7 @@ impl SessionStore {
         let writer = SessionWriter {
             file,
             model: Some(session.model.clone()),
+            incomplete: false,
         };
         Ok((session, writer))
     }
@@ -238,6 +253,8 @@ impl SessionStore {
 pub struct SessionWriter {
     file: File,
     model: Option<ModelRef>,
+    /// A write failed, so the file may lack messages the conversation has.
+    incomplete: bool,
 }
 
 impl SessionWriter {
@@ -246,6 +263,16 @@ impl SessionWriter {
             return Err(SessionError::MissingModel);
         }
         self.write_record(&RecordRef::Message(message))
+    }
+
+    /// Record that a summary replaced all but the last messages written so far.
+    /// Refused after a failed write: counting back over a gap would cut in the
+    /// wrong place on resume.
+    pub fn append_compaction(&mut self, compaction: &Compaction) -> Result<(), SessionError> {
+        if self.incomplete {
+            return Err(SessionError::Incomplete);
+        }
+        self.write_record(&RecordRef::Compaction(compaction))
     }
 
     /// Append the model selection only when it changes.
@@ -260,7 +287,9 @@ impl SessionWriter {
     fn write_record(&mut self, record: &RecordRef<'_>) -> Result<(), SessionError> {
         let mut line = serde_json::to_vec(record).map_err(|e| SessionError::Io(e.into()))?;
         line.push(b'\n');
-        self.file.write_all(&line)?;
+        self.file
+            .write_all(&line)
+            .inspect_err(|_| self.incomplete = true)?;
         Ok(())
     }
 }
@@ -269,7 +298,8 @@ impl SessionWriter {
 /// valid prefix (everything before an unterminated final line).
 fn parse(text: &str) -> Result<(Session, usize), SessionError> {
     let mut header: Option<SessionHeader> = None;
-    let mut messages = Vec::new();
+    let mut messages: Vec<Message> = Vec::new();
+    let mut compacted: Option<Vec<Message>> = None;
     let mut model = None;
     let mut valid_len = 0;
     for (i, line) in text.split_inclusive('\n').enumerate() {
@@ -293,6 +323,9 @@ fn parse(text: &str) -> Result<(Session, usize), SessionError> {
                 if header.is_none() {
                     return Err(SessionError::MissingHeader);
                 }
+                if let Some(view) = &mut compacted {
+                    view.push(m.clone());
+                }
                 messages.push(m);
             }
             Record::Model(m) => {
@@ -300,6 +333,15 @@ fn parse(text: &str) -> Result<(Session, usize), SessionError> {
                     return Err(SessionError::MissingHeader);
                 }
                 model = Some(m);
+            }
+            Record::Compaction(c) => {
+                if header.is_none() {
+                    return Err(SessionError::MissingHeader);
+                }
+                // `kept` was counted with interrupted calls already answered.
+                messages = answer_interrupted_calls(messages);
+                let view = compacted.map_or_else(|| messages.clone(), answer_interrupted_calls);
+                compacted = Some(compact::apply(view, &c));
             }
         }
     }
@@ -309,6 +351,7 @@ fn parse(text: &str) -> Result<(Session, usize), SessionError> {
         Session {
             header,
             messages: answer_interrupted_calls(messages),
+            compacted: compacted.map(answer_interrupted_calls),
             model,
         },
         valid_len,
@@ -494,6 +537,68 @@ mod tests {
         assert_eq!(s.messages.len(), 4);
         check(&s.messages);
         assert_eq!(s.messages[3].text_content(), "go on");
+    }
+
+    #[test]
+    fn compactions_replay_to_the_view_the_model_had() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        let id = SessionId::new();
+        let mut w = store.create(&id, Path::new("/p")).unwrap();
+        w.remember_model(&ModelRef::new("test", "model")).unwrap();
+        let mut all = vec![Message::project_context("rules")];
+        w.append(&all[0]).unwrap();
+        let mut live = all.clone();
+        for round in 0..2 {
+            for i in 0..4 {
+                let m = Message::user(format!("{round}-{i}"));
+                w.append(&m).unwrap();
+                all.push(m.clone());
+                live.push(m);
+            }
+            let c = Compaction {
+                summary: format!("summary {round}"),
+                kept: 2,
+            };
+            w.append_compaction(&c).unwrap();
+            live = compact::apply(live, &c);
+        }
+        let last = Message::user("after");
+        w.append(&last).unwrap();
+        all.push(last.clone());
+        live.push(last);
+
+        let s = store.load(&id).unwrap();
+        assert_eq!(s.messages, all);
+        assert_eq!(s.compacted.unwrap(), live);
+        assert_eq!(live.len(), 5); // rules, summary, two kept, one newer
+    }
+
+    #[test]
+    fn a_compaction_is_not_recorded_after_a_failed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        let id = SessionId::new();
+        let mut w = store.create(&id, Path::new("/p")).unwrap();
+        w.remember_model(&ModelRef::new("test", "model")).unwrap();
+        w.append(&Message::user("a")).unwrap();
+        let read_only = File::open(store.path(&id)).unwrap();
+        let file = std::mem::replace(&mut w.file, read_only);
+        assert!(w.append(&Message::user("lost")).is_err());
+        w.file = file;
+        w.append(&Message::user("b")).unwrap();
+
+        let c = Compaction {
+            summary: "s".into(),
+            kept: 2,
+        };
+        assert!(matches!(
+            w.append_compaction(&c),
+            Err(SessionError::Incomplete)
+        ));
+        let s = store.load(&id).unwrap();
+        assert_eq!(s.messages.len(), 2);
+        assert_eq!(s.compacted, None);
     }
 
     #[test]
