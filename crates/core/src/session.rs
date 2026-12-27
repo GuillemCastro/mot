@@ -12,9 +12,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Message, ModelRef};
+use crate::{ContentBlock, Message, ModelRef, Role};
 
 const FORMAT_VERSION: u32 = 1;
+
+/// Result given to a tool call that was running when the process died.
+const INTERRUPTED: &str =
+    "interrupted: the session ended before this call returned. It may have taken effect.";
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -105,6 +109,8 @@ pub struct SessionHeader {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Session {
     pub header: SessionHeader,
+    /// Always replayable: a tool call whose result never reached the file has
+    /// an error result here.
     pub messages: Vec<Message>,
     /// Last model selected in this session.
     pub model: ModelRef,
@@ -302,11 +308,51 @@ fn parse(text: &str) -> Result<(Session, usize), SessionError> {
     Ok((
         Session {
             header,
-            messages,
+            messages: answer_interrupted_calls(messages),
             model,
         },
         valid_len,
     ))
+}
+
+/// Messages are saved as they complete, so a crash while tools run leaves calls
+/// without results, which providers reject. Give those an error result. The
+/// file is not changed: the same repair happens on every load.
+fn answer_interrupted_calls(messages: Vec<Message>) -> Vec<Message> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut messages = messages.into_iter().peekable();
+    while let Some(message) = messages.next() {
+        let mut missing: Vec<String> = message
+            .content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        out.push(message);
+        if missing.is_empty() {
+            continue;
+        }
+        let mut results = messages
+            .next_if(|m| m.role == Role::Tool)
+            .unwrap_or_else(|| Message::new(Role::Tool, Vec::new()));
+        missing.retain(|id| {
+            !results.content.iter().any(
+                |b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id),
+            )
+        });
+        results
+            .content
+            .extend(missing.into_iter().map(|id| ContentBlock::ToolResult {
+                tool_use_id: id,
+                output: INTERRUPTED.into(),
+                is_error: true,
+                images: Vec::new(),
+            }));
+        out.push(results);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -416,6 +462,38 @@ mod tests {
         let s = store.load(&id).unwrap();
         let texts: Vec<_> = s.messages.iter().map(|m| m.text_content()).collect();
         assert_eq!(texts, ["one", "two"]);
+    }
+
+    #[test]
+    fn a_call_interrupted_by_a_crash_gets_an_error_result_on_every_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        let id = SessionId::new();
+        let mut w = store.create(&id, Path::new("/p")).unwrap();
+        w.remember_model(&ModelRef::new("test", "model")).unwrap();
+        // The crash came after the call was saved and before its result was.
+        for m in &sample()[..2] {
+            w.append(m).unwrap();
+        }
+        drop(w);
+
+        let check = |messages: &[Message]| {
+            assert_eq!(messages[2].role, Role::Tool);
+            assert!(matches!(
+                &messages[2].content[..],
+                [ContentBlock::ToolResult { tool_use_id, is_error: true, .. }] if tool_use_id == "t1"
+            ));
+        };
+        let (s, mut w) = store.resume(&id).unwrap();
+        assert_eq!(s.messages.len(), 3);
+        check(&s.messages);
+
+        // The result stays next to its call once the session moves on.
+        w.append(&Message::user("go on")).unwrap();
+        let s = store.load(&id).unwrap();
+        assert_eq!(s.messages.len(), 4);
+        check(&s.messages);
+        assert_eq!(s.messages[3].text_content(), "go on");
     }
 
     #[test]

@@ -151,7 +151,7 @@ pub async fn run(
         context: opts.context,
         events: event_tx,
         cancel: CancellationToken::new(),
-        persisted: 0,
+        unsaved: mpsc::unbounded_channel().1,
         runtime_state,
     };
     let backend = tokio::spawn(backend.serve(command_rx));
@@ -190,8 +190,8 @@ struct Backend {
     events: UnboundedSender<AgentEvent>,
     /// Cancels the run in flight.
     cancel: CancellationToken,
-    /// `history` length already written when the current run started.
-    persisted: usize,
+    /// Messages the current run has completed, still to be written to the file.
+    unsaved: UnboundedReceiver<Message>,
     runtime_state: RuntimeState,
 }
 
@@ -210,14 +210,17 @@ impl Backend {
         let mut run: Option<Run> = None;
         loop {
             tokio::select! {
-                command = commands.recv() => match command {
-                    Some(command) => self.handle(command, &mut run).await,
-                    None => break,
-                },
+                // Settle what the run has done before acting on a new command.
+                biased;
+                Some(message) = self.unsaved.recv() => self.save_completed(message),
                 done = finished(&mut run) => {
                     run = None;
                     self.finish_run(done);
                 }
+                command = commands.recv() => match command {
+                    Some(command) => self.handle(command, &mut run).await,
+                    None => break,
+                },
             }
         }
         if let Some(handle) = run.take() {
@@ -431,13 +434,14 @@ impl Backend {
         self.cancel = CancellationToken::new();
         let cancel = self.cancel.clone();
         let mut history = std::mem::take(&mut self.history);
-        self.persisted = history.len();
+        let (log, unsaved) = mpsc::unbounded_channel();
+        self.unsaved = unsaved;
         let settings = self.agent.settings();
         self.remember(Some(&settings.model), Some(settings.thinking))
             .await;
         tokio::spawn(async move {
             // Failures are reported through the event stream.
-            let _ = agent.run(&mut history, &cancel).await;
+            let _ = agent.run_logged(&mut history, &log, &cancel).await;
             history
         })
     }
@@ -479,12 +483,11 @@ impl Backend {
     }
 
     fn finish_run(&mut self, done: Result<Vec<Message>, JoinError>) {
+        while let Ok(message) = self.unsaved.try_recv() {
+            self.save_completed(message);
+        }
         match done {
-            Ok(history) => {
-                let new = history[self.persisted.min(history.len())..].to_vec();
-                self.save(&new);
-                self.history = history;
-            }
+            Ok(history) => self.history = history,
             Err(e) => {
                 // The agent task panicked and took the history with it.
                 self.error(format!("internal error: {e}"));
@@ -493,25 +496,35 @@ impl Backend {
         }
     }
 
-    fn save(&mut self, messages: &[Message]) {
+    /// Write a message the run has completed. After a failure the rest of the
+    /// run is not saved, so the file never has a gap in the middle of a run.
+    fn save_completed(&mut self, message: Message) {
+        if !self.save(&[message]) {
+            self.unsaved = mpsc::unbounded_channel().1;
+        }
+    }
+
+    /// Returns false if a message could not be written.
+    fn save(&mut self, messages: &[Message]) -> bool {
         let settings = self.agent.settings();
         if settings.model.provider == "none" && settings.model.model == "none" {
             // Keep pending messages in memory until a model is selected.
-            return;
+            return true;
         }
         if let Err(e) = self.writer.remember_model(&settings.model) {
             self.error(format!("cannot save the session model: {e}"));
-            return;
+            return false;
         }
         for message in messages {
             match self.writer.append(message) {
                 Ok(()) => self.saved += 1,
                 Err(e) => {
                     self.error(format!("cannot save the session: {e}"));
-                    return;
+                    return false;
                 }
             }
         }
+        true
     }
 
     /// Add messages to the conversation and the session file.
@@ -739,7 +752,7 @@ mod tests {
             context,
             events: event_tx,
             cancel: CancellationToken::new(),
-            persisted: 0,
+            unsaved: mpsc::unbounded_channel().1,
             runtime_state: RuntimeState::load(Some(dir.path().into())),
         };
         let harness = Harness {
@@ -1100,6 +1113,57 @@ mod tests {
                 .text_content(),
             "stuck"
         );
+    }
+
+    /// Calls a tool, then never answers the request that carries its result.
+    struct CallsThenHangs(std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl Provider for CallsThenHangs {
+        fn name(&self) -> &str {
+            "fake"
+        }
+
+        async fn stream(&self, _: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
+            if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Ok(Box::pin(futures_util::stream::pending()));
+            }
+            let call = [
+                StreamChunk::ToolUseStart {
+                    index: 0,
+                    id: "t1".into(),
+                    name: "missing".into(),
+                },
+                StreamChunk::ToolUseEnd { index: 0 },
+            ];
+            Ok(Box::pin(futures_util::stream::iter(call.map(Ok))))
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_messages_are_on_disk_while_the_run_is_still_going() {
+        let h = harness(Arc::new(CallsThenHangs(false.into())), None);
+        h.send(UiCommand::Submit("go".into()));
+        let id = SessionId::parse(&h.session_id).unwrap();
+        // The run never ends by itself, so only saving mid-run gets to three.
+        // Counting lines sees the file as written, before any repair on load.
+        let path = h.store.dir().join(format!("{id}.jsonl"));
+        let on_disk = || {
+            let text = std::fs::read_to_string(&path).unwrap();
+            text.matches("\"type\":\"message\"").count()
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while on_disk() < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("user, call and result are saved mid-run");
+
+        // Stopping the run does not write them a second time.
+        let (outcome, store, _dir) = h.finish().await;
+        assert_eq!(outcome.saved, 3);
+        assert_eq!(store.load(&id).unwrap().messages.len(), 3);
     }
 
     #[tokio::test]

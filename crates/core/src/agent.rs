@@ -9,6 +9,7 @@ use std::time::Duration;
 use futures_util::future::{FutureExt, Shared, join_all};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{RwLock, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -235,7 +236,28 @@ impl AgentLoop {
         history: &mut Vec<Message>,
         cancel: &CancellationToken,
     ) -> Result<RunSummary, AgentError> {
-        let result = self.drive(history, cancel).await;
+        self.run_inner(history, None, cancel).await
+    }
+
+    /// Like `run`, and also sends every message added to `history` to `log` as
+    /// soon as it is complete, in order. `history` is the model's view and may
+    /// be rewritten later (see `prune`). Logged messages are the originals.
+    pub async fn run_logged(
+        &self,
+        history: &mut Vec<Message>,
+        log: &UnboundedSender<Message>,
+        cancel: &CancellationToken,
+    ) -> Result<RunSummary, AgentError> {
+        self.run_inner(history, Some(log), cancel).await
+    }
+
+    async fn run_inner(
+        &self,
+        history: &mut Vec<Message>,
+        log: Option<&UnboundedSender<Message>>,
+        cancel: &CancellationToken,
+    ) -> Result<RunSummary, AgentError> {
+        let result = self.drive(history, log, cancel).await;
         if let Err(e) = &result {
             self.emit(AgentEvent::Error(e.to_string()));
         }
@@ -250,10 +272,18 @@ impl AgentLoop {
     async fn drive(
         &self,
         history: &mut Vec<Message>,
+        log: Option<&UnboundedSender<Message>>,
         cancel: &CancellationToken,
     ) -> Result<RunSummary, AgentError> {
         let mut total = Usage::default();
         let mut turns = 0u32;
+        let record = |history: &mut Vec<Message>, message: Message| {
+            if let Some(log) = log {
+                // A closed log means nobody is saving. The run goes on.
+                let _ = log.send(message.clone());
+            }
+            history.push(message);
+        };
 
         loop {
             if cancel.is_cancelled() {
@@ -298,7 +328,7 @@ impl AgentLoop {
 
             total.add(&turn.usage);
             if !turn.blocks.is_empty() {
-                history.push(Message::assistant(turn.blocks));
+                record(history, Message::assistant(turn.blocks));
             }
 
             if turn.calls.is_empty() {
@@ -311,7 +341,7 @@ impl AgentLoop {
             }
 
             let (results, cancelled) = self.run_tools(turn.calls, cancel).await;
-            history.push(Message::new(Role::Tool, results));
+            record(history, Message::new(Role::Tool, results));
             if cancelled {
                 return Err(AgentError::Cancelled);
             }
@@ -1657,9 +1687,10 @@ mod tests {
             min_savings_bytes: 1000,
         };
         let mut history = vec![Message::user("go")];
+        let (log, mut logged) = mpsc::unbounded_channel();
 
         h.agent
-            .run(&mut history, &CancellationToken::new())
+            .run_logged(&mut history, &log, &CancellationToken::new())
             .await
             .unwrap();
 
@@ -1683,6 +1714,11 @@ mod tests {
         let (id, output, _) = results(&history[2])[0];
         assert_eq!(id, "c1");
         assert!(output.starts_with("[output elided"), "{output}");
+
+        // The log has every new message, with the full output.
+        let logged: Vec<Message> = std::iter::from_fn(|| logged.try_recv().ok()).collect();
+        assert_eq!(logged.len(), history.len() - 1);
+        assert_eq!(sizes(&logged), [1000, 1000, 1000]);
     }
 
     /// Fails the first `failures` requests with `reason`, then answers.
