@@ -164,6 +164,14 @@ impl ProviderConfig {
     }
 }
 
+/// How `/compact` summarizes a conversation.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactionSettings {
+    /// `<provider>/<model>` that writes the summary. Defaults to the active model.
+    pub model: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -174,6 +182,8 @@ pub struct Config {
     pub max_parallel_tools: NonZeroUsize,
     /// Reasoning effort: `off`, `low`, `medium`, `high`, `xhigh` or `max`.
     pub thinking: Option<ThinkingLevel>,
+    #[serde(default)]
+    pub compaction: CompactionSettings,
     /// Named providers, alphabetical by name. There are no built-in ones.
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderConfig>,
@@ -189,6 +199,7 @@ impl Default for Config {
             model: None,
             max_parallel_tools: DEFAULT_MAX_PARALLEL_TOOLS,
             thinking: None,
+            compaction: CompactionSettings::default(),
             providers: BTreeMap::new(),
         }
     }
@@ -267,6 +278,13 @@ mod tests {
                 ..Config::default()
             }
         );
+    }
+
+    #[test]
+    fn compaction_model_is_optional() {
+        let c: Config = toml::from_str("[compaction]\nmodel = \"p/m\"").unwrap();
+        assert_eq!(c.compaction.model.as_deref(), Some("p/m"));
+        assert_eq!(toml::from_str::<Config>("").unwrap().compaction.model, None);
     }
 
     #[test]

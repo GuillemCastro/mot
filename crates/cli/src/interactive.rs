@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use mot_core::{
-    AgentConfig, AgentEvent, AgentLoop, CancellationToken, Message, ModelRef, ProviderResolver,
-    RuntimeSettings, SessionId, SessionStore, SessionWriter, ThinkingLevel, ToolRegistry,
+    AgentConfig, AgentEvent, AgentLoop, CancellationToken, Compaction, CompactionConfig, Message,
+    ModelRef, ProviderResolver, RuntimeSettings, SessionId, SessionStore, SessionWriter,
+    ThinkingLevel, ToolRegistry,
 };
 use mot_skills::Skill;
 use mot_tools_mcp::{McpManager, ServerInfo, ServerStatus};
@@ -31,6 +32,8 @@ pub struct Options {
     pub context: Option<Message>,
     /// Skills `/skill:<name>` can activate.
     pub skills: Vec<Skill>,
+    /// Serves `/compact`.
+    pub compaction: Option<CompactionConfig>,
     pub registry: ToolRegistry,
     pub store: SessionStore,
     /// Session to continue instead of starting a new one.
@@ -77,10 +80,12 @@ pub async fn run(
 ) -> Result<Outcome> {
     // A new session is seeded with the project instructions but writes them
     // to disk only with its first message, so an unused session leaves no file.
-    let (session_id, history, writer, saved) = match opts.resume {
+    let (session_id, history, transcript, writer, saved) = match opts.resume {
         Some((session, writer)) => {
             let saved = session.messages.len();
-            (session.header.id, session.messages, writer, saved)
+            let transcript = session.messages;
+            let history = session.compacted.unwrap_or_else(|| transcript.clone());
+            (session.header.id, history, transcript, writer, saved)
         }
         None => {
             let id = SessionId::new();
@@ -88,7 +93,8 @@ pub async fn run(
                 .store
                 .create(&id, &opts.cwd)
                 .context("cannot create a session file")?;
-            (id, opts.context.iter().cloned().collect(), writer, 0)
+            let history: Vec<Message> = opts.context.iter().cloned().collect();
+            (id, history.clone(), history, writer, 0)
         }
     };
 
@@ -103,7 +109,7 @@ pub async fn run(
         session_id: session_id.to_string(),
         thinking: opts.thinking,
         cwd: opts.cwd.clone(),
-        history: history.clone(),
+        history: transcript,
         auth: auth_entries,
         kinds: crate::auth_service::provider_kinds(),
         skills: opts
@@ -124,6 +130,7 @@ pub async fn run(
     config.max_parallel_tools = opts.max_parallel_tools;
     config.spill_dir = crate::tools::spill_dir();
     config.system = opts.system;
+    config.compaction = opts.compaction;
     config.cwd = opts.cwd;
     let mut settings = RuntimeSettings::new(opts.model.unwrap_or_else(|| active.borrow().clone()));
     settings.thinking = opts.thinking;
@@ -195,10 +202,17 @@ struct Backend {
     runtime_state: RuntimeState,
 }
 
-type Run = JoinHandle<Vec<Message>>;
+type Run = JoinHandle<Finished>;
+
+/// What a run or a compaction leaves behind.
+struct Finished {
+    history: Vec<Message>,
+    /// Still to be written to the file.
+    compaction: Option<Compaction>,
+}
 
 /// Resolves when the run finishes; never while there is none.
-async fn finished(run: &mut Option<Run>) -> Result<Vec<Message>, JoinError> {
+async fn finished(run: &mut Option<Run>) -> Result<Finished, JoinError> {
     match run {
         Some(handle) => handle.await,
         None => std::future::pending().await,
@@ -265,6 +279,12 @@ impl Backend {
                         let _ = self.events.send(AgentEvent::RunFinished);
                     }
                 }
+            }
+            UiCommand::Compact { focus } => {
+                if run.is_some() {
+                    return; // the UI does not send this mid-run
+                }
+                *run = Some(self.start_compaction(focus));
             }
             UiCommand::Cancel => self.cancel.cancel(),
             UiCommand::SetModel(model) => self.switch_model(model).await,
@@ -442,7 +462,29 @@ impl Backend {
         tokio::spawn(async move {
             // Failures are reported through the event stream.
             let _ = agent.run_logged(&mut history, &log, &cancel).await;
-            history
+            Finished {
+                history,
+                compaction: None,
+            }
+        })
+    }
+
+    /// Summarize the older part of the history on its own task.
+    fn start_compaction(&mut self, focus: String) -> Run {
+        let agent = self.agent.clone();
+        self.cancel = CancellationToken::new();
+        let cancel = self.cancel.clone();
+        let mut history = std::mem::take(&mut self.history);
+        tokio::spawn(async move {
+            // Failures are reported through the event stream.
+            let compaction = agent
+                .compact(&mut history, Some(&focus), &cancel)
+                .await
+                .ok();
+            Finished {
+                history,
+                compaction,
+            }
         })
     }
 
@@ -482,12 +524,19 @@ impl Backend {
         ))
     }
 
-    fn finish_run(&mut self, done: Result<Vec<Message>, JoinError>) {
+    fn finish_run(&mut self, done: Result<Finished, JoinError>) {
         while let Ok(message) = self.unsaved.try_recv() {
             self.save_completed(message);
         }
         match done {
-            Ok(history) => self.history = history,
+            Ok(done) => {
+                self.history = done.history;
+                if let Some(compaction) = done.compaction
+                    && let Err(e) = self.writer.append_compaction(&compaction)
+                {
+                    self.error(format!("cannot save the compaction: {e}"));
+                }
+            }
             Err(e) => {
                 // The agent task panicked and took the history with it.
                 self.error(format!("internal error: {e}"));
@@ -726,6 +775,10 @@ mod tests {
         let registry = Arc::new(RwLock::new(ToolRegistry::new()));
         let mut config = AgentConfig::new();
         config.cwd = dir.path().to_path_buf();
+        config.compaction = Some(CompactionConfig {
+            prompt: "summarize".into(),
+            model: None,
+        });
         let (active, active_rx) = watch::channel(model.clone());
         let agent = Arc::new(AgentLoop::new(
             session_id.clone(),
@@ -1113,6 +1166,55 @@ mod tests {
                 .text_content(),
             "stuck"
         );
+    }
+
+    #[tokio::test]
+    async fn compacting_shortens_what_the_model_sees_but_not_the_saved_transcript() {
+        let old = [
+            Message::user("x".repeat(20_000)),
+            Message::text(mot_core::Role::Assistant, "ok"),
+        ];
+        let fake = Fake::new(&["the gist", "answer"]);
+        let mut h = harness(fake.clone(), Some(&old));
+        h.send(UiCommand::Compact {
+            focus: "tests".into(),
+        });
+        h.until_finished().await;
+        h.send(UiCommand::Submit("next".into()));
+        h.until_finished().await;
+
+        let expected = [
+            Message::summary("the gist"),
+            old[1].clone(),
+            Message::user("next"),
+        ];
+        assert_eq!(fake.seen.lock().unwrap()[1].1, expected);
+
+        let id = SessionId::parse(&h.session_id).unwrap();
+        let (_, store, _dir) = h.finish().await;
+        let session = store.load(&id).unwrap();
+        assert_eq!(session.messages.len(), 4);
+        assert_eq!(session.messages[0], old[0]);
+        assert_eq!(session.compacted.unwrap()[..3], expected);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_compaction_keeps_the_conversation() {
+        let old = [
+            Message::user("x".repeat(20_000)),
+            Message::text(mot_core::Role::Assistant, "ok"),
+        ];
+        let mut h = harness(Fake::hanging(), Some(&old));
+        h.send(UiCommand::Compact {
+            focus: String::new(),
+        });
+        h.send(UiCommand::Cancel);
+        h.until_finished().await;
+        let id = SessionId::parse(&h.session_id).unwrap();
+        let (_, store, _dir) = h.finish().await;
+        let session = store.load(&id).unwrap();
+        assert_eq!(session.messages, old);
+        assert_eq!(session.compacted, None);
     }
 
     /// Calls a tool, then never answers the request that carries its result.

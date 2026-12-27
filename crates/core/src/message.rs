@@ -57,6 +57,8 @@ const PROJECT_CONTEXT_OPEN: &str = "<project-context>";
 const PROJECT_CONTEXT_CLOSE: &str = "</project-context>";
 const SKILL_OPEN: &str = "<activated-skill name=\"";
 const SKILL_CLOSE: &str = "</activated-skill>";
+const SUMMARY_OPEN: &str = "<conversation-summary>\n";
+const SUMMARY_CLOSE: &str = "\n</conversation-summary>";
 
 /// What a project-context message carries, for front ends to summarise
 /// without parsing its body.
@@ -130,6 +132,25 @@ impl Message {
             return None;
         };
         text.strip_prefix(SKILL_OPEN)?.split_once("\">")?.0.into()
+    }
+
+    /// User message standing in for the older part of a compacted conversation.
+    pub fn summary(text: &str) -> Self {
+        Self::user(format!("{SUMMARY_OPEN}{text}{SUMMARY_CLOSE}"))
+    }
+
+    /// The summary when this is a message built by [`Message::summary`].
+    pub fn summary_text(&self) -> Option<&str> {
+        match (self.role, self.content.first()) {
+            (Role::User, Some(ContentBlock::Text { text })) => {
+                text.strip_prefix(SUMMARY_OPEN)?.strip_suffix(SUMMARY_CLOSE)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_summary(&self) -> bool {
+        self.summary_text().is_some()
     }
 
     /// Whether this is a message built by [`Message::project_context`].

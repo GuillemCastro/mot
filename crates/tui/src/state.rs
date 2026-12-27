@@ -136,6 +136,9 @@ pub enum Overlay {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     Submit(String),
+    Compact {
+        focus: String,
+    },
     Cancel,
     SetModel(ModelRef),
     SetThinking(ThinkingLevel),
@@ -237,6 +240,8 @@ pub struct AppState {
     /// While waiting to retry a request: when it goes out, and what to show,
     /// as `reason, retry attempt/max`.
     pub retry: Option<(Instant, String)>,
+    /// The work in progress is a compaction, not a turn.
+    pub compacting: bool,
     assistant_open: bool,
     thinking_open: bool,
     /// After `/clear` mid-run, drop the old run's events until it ends.
@@ -339,6 +344,7 @@ impl AppState {
             flushed_lines: 0,
             needs_screen_clear: false,
             retry: None,
+            compacting: false,
             assistant_open: false,
             thinking_open: false,
             discard_until_finished: false,
@@ -586,8 +592,34 @@ impl AppState {
                 let cancelled = message == "cancelled";
                 self.push_notice(message, !cancelled);
             }
+            AgentEvent::CompactionStarted => {
+                self.busy = true;
+                self.compacting = true;
+            }
+            AgentEvent::CompactionFinished {
+                before,
+                after,
+                usage,
+            } => {
+                self.usage.add(&usage);
+                let tokens = |bytes: usize| bytes / 4;
+                let label = |bytes| {
+                    crate::render::format_tokens(u32::try_from(tokens(bytes)).unwrap_or(u32::MAX))
+                };
+                self.push_notice(
+                    format!(
+                        "Context compacted: about {} to {} tokens",
+                        label(before.total()),
+                        label(after.total())
+                    ),
+                    false,
+                );
+                // An estimate until the next request reports the real size.
+                self.stats.latest_in = Some(tokens(after.total()) as u64);
+            }
             AgentEvent::RunFinished => {
                 self.busy = false;
+                self.compacting = false;
                 self.close_streams();
                 // Calls skipped by a cancellation never get a Finished event.
                 for entry in &mut self.entries {
@@ -1111,7 +1143,21 @@ impl AppState {
                     Vec::new()
                 }
             },
+            Command::Compact { focus } => {
+                if self.busy {
+                    self.set_hint("A turn is in progress. Esc cancels it.");
+                    return Vec::new();
+                }
+                if self.model.is_none() {
+                    self.set_hint(self.no_model_hint());
+                    return Vec::new();
+                }
+                self.busy = true;
+                self.compacting = true;
+                vec![Effect::Compact { focus }]
+            }
             Command::Clear => {
+                self.compacting = false;
                 self.entries.clear();
                 self.flushed = 0;
                 self.flushed_lines = 0;
@@ -1619,6 +1665,34 @@ mod tests {
     }
 
     #[test]
+    fn compact_is_busy_until_it_finishes_and_refused_during_a_turn() {
+        let mut s = state();
+        type_str(&mut s, "/compact the tests");
+        let effects = s.handle_key(key(KeyCode::Enter));
+        assert!(matches!(&effects[..], [Effect::Compact { focus }] if focus == "the tests"));
+        assert!(s.busy && s.compacting);
+        s.apply(AgentEvent::CompactionFinished {
+            before: mot_core::ContextSizes {
+                conversation: 400_000,
+                ..Default::default()
+            },
+            after: mot_core::ContextSizes {
+                conversation: 40_000,
+                ..Default::default()
+            },
+            usage: Usage::default(),
+        });
+        s.apply(AgentEvent::RunFinished);
+        assert!(!s.busy && !s.compacting);
+        assert_eq!(s.stats.latest_in, Some(10_000));
+
+        s.busy = true;
+        type_str(&mut s, "/compact now");
+        assert!(s.handle_key(key(KeyCode::Enter)).is_empty());
+        assert!(!s.compacting);
+    }
+
+    #[test]
     fn submitting_while_busy_keeps_the_text_and_explains() {
         let mut s = state();
         s.busy = true;
@@ -1667,7 +1741,7 @@ mod tests {
         let mut s = state();
         assert!(s.popup().is_none());
         type_str(&mut s, "/");
-        assert_eq!(s.popup().unwrap().len(), 11);
+        assert_eq!(s.popup().unwrap().len(), 12);
         type_str(&mut s, "mo");
         let names: Vec<_> = s
             .popup()
@@ -1693,10 +1767,10 @@ mod tests {
     fn popup_navigation_tab_completion_and_enter_to_run() {
         let mut s = state();
         type_str(&mut s, "/");
-        for _ in 0..3 {
+        for _ in 0..4 {
             s.handle_key(key(KeyCode::Down));
         }
-        assert_eq!(s.popup_selected, 3);
+        assert_eq!(s.popup_selected, 4);
         s.handle_key(key(KeyCode::Tab));
         assert_eq!(s.composer.text(), "/tools ");
 
