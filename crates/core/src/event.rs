@@ -81,9 +81,9 @@ pub enum AgentEvent {
     CompactionStarted,
     /// The model's history is now shorter.
     CompactionFinished {
-        /// Rough size of a request before and after.
-        before: ContextSizes,
-        after: ContextSizes,
+        /// Estimated tokens of a request before and after.
+        before: usize,
+        after: usize,
         /// Cost of the summary request.
         usage: Usage,
     },

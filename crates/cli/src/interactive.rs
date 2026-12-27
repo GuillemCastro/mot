@@ -80,6 +80,10 @@ pub async fn run(
 ) -> Result<Outcome> {
     // A new session is seeded with the project instructions but writes them
     // to disk only with its first message, so an unused session leaves no file.
+    let last_request = opts
+        .resume
+        .as_ref()
+        .and_then(|(s, _)| Some((s.model.clone(), s.last_active?)));
     let (session_id, history, transcript, writer, saved) = match opts.resume {
         Some((session, writer)) => {
             let saved = session.messages.len();
@@ -142,6 +146,9 @@ pub async fn run(
         config.clone(),
         settings,
     ));
+    if let Some((model, at)) = last_request {
+        agent.set_last_request(model, at);
+    }
     let backend = Backend {
         providers,
         active,

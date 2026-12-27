@@ -272,6 +272,13 @@ pub trait Provider: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// How long after a request its prompt cache can still be warm. When in
+    /// doubt, answer high: rewriting a warm history costs more than keeping a
+    /// cold one.
+    fn cache_ttl(&self) -> Duration {
+        Duration::from_secs(60 * 60)
+    }
+
     /// Whether `web_search` works on this provider (server-side search).
     fn supports_web_search(&self) -> bool {
         false

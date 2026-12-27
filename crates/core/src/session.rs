@@ -122,6 +122,8 @@ pub struct Session {
     pub compacted: Option<Vec<Message>>,
     /// Last model selected in this session.
     pub model: ModelRef,
+    /// When the file was last written, if the system can tell.
+    pub last_active: Option<SystemTime>,
 }
 
 #[derive(Deserialize)]
@@ -201,14 +203,17 @@ impl SessionStore {
 
     pub fn load(&self, id: &SessionId) -> Result<Session, SessionError> {
         let text = fs::read_to_string(self.path(id))?;
-        Ok(parse(&text)?.0)
+        let mut session = parse(&text)?.0;
+        session.last_active = last_modified(&self.path(id));
+        Ok(session)
     }
 
     /// Load a session and reopen it for appending, dropping any torn tail.
     pub fn resume(&self, id: &SessionId) -> Result<(Session, SessionWriter), SessionError> {
         let path = self.path(id);
         let text = fs::read_to_string(&path)?;
-        let (session, valid_len) = parse(&text)?;
+        let (mut session, valid_len) = parse(&text)?;
+        session.last_active = last_modified(&path);
         let file = OpenOptions::new().append(true).open(&path)?;
         if valid_len < text.len() {
             file.set_len(valid_len as u64)?;
@@ -294,6 +299,10 @@ impl SessionWriter {
     }
 }
 
+fn last_modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
 /// Parse complete lines; returns the session and the byte length of the
 /// valid prefix (everything before an unterminated final line).
 fn parse(text: &str) -> Result<(Session, usize), SessionError> {
@@ -353,6 +362,7 @@ fn parse(text: &str) -> Result<(Session, usize), SessionError> {
             messages: answer_interrupted_calls(messages),
             compacted: compacted.map(answer_interrupted_calls),
             model,
+            last_active: None,
         },
         valid_len,
     ))

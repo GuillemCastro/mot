@@ -603,20 +603,19 @@ impl AppState {
                 usage,
             } => {
                 self.usage.add(&usage);
-                let tokens = |bytes: usize| bytes / 4;
-                let label = |bytes| {
-                    crate::render::format_tokens(u32::try_from(tokens(bytes)).unwrap_or(u32::MAX))
+                let label = |tokens| {
+                    crate::render::format_tokens(u32::try_from(tokens).unwrap_or(u32::MAX))
                 };
                 self.push_notice(
                     format!(
                         "Context compacted: about {} to {} tokens",
-                        label(before.total()),
-                        label(after.total())
+                        label(before),
+                        label(after)
                     ),
                     false,
                 );
                 // An estimate until the next request reports the real size.
-                self.stats.latest_in = Some(tokens(after.total()) as u64);
+                self.stats.latest_in = Some(after as u64);
             }
             AgentEvent::RunFinished => {
                 self.busy = false;
@@ -1673,14 +1672,8 @@ mod tests {
         assert!(matches!(&effects[..], [Effect::Compact { focus }] if focus == "the tests"));
         assert!(s.busy && s.compacting);
         s.apply(AgentEvent::CompactionFinished {
-            before: mot_core::ContextSizes {
-                conversation: 400_000,
-                ..Default::default()
-            },
-            after: mot_core::ContextSizes {
-                conversation: 40_000,
-                ..Default::default()
-            },
+            before: 100_000,
+            after: 10_000,
             usage: Usage::default(),
         });
         s.apply(AgentEvent::RunFinished);
