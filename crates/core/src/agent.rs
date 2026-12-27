@@ -1371,10 +1371,10 @@ mod tests {
         (result, seen, logged)
     }
 
-    /// About 67k tokens: over the soft limit of a 100k window, under the hard one.
+    /// About 75k tokens: over the soft limit of a 100k window, under the hard one.
     fn large_history() -> Vec<Message> {
         let mut history = unanswered_history();
-        history[1] = Message::user("x".repeat(200_000));
+        history[1] = Message::user("x".repeat(225_000));
         history
     }
 
@@ -1416,7 +1416,7 @@ mod tests {
     async fn a_cold_context_is_pruned_without_a_summary_when_that_is_enough() {
         let mut history = vec![Message::user("go")];
         // Too little to prune while the cache is warm.
-        for (id, bytes) in [("1", 60_000), ("2", 85_000)] {
+        for (id, bytes) in [("1", 75_000), ("2", 150_000)] {
             history.push(Message::assistant(vec![ContentBlock::ToolUse {
                 id: id.into(),
                 name: "t".into(),
@@ -1439,7 +1439,7 @@ mod tests {
         assert_eq!(seen, [(false, true)]);
         assert!(matches!(&log[..], [LogEntry::Message(_)]));
         assert!(compact::size(&history[2]) < 200);
-        assert_eq!(compact::size(&history[4]), 85_000);
+        assert_eq!(compact::size(&history[4]), 150_000);
     }
 
     #[tokio::test]

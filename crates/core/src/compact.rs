@@ -48,9 +48,11 @@ pub(crate) fn hard_limit(window: usize) -> usize {
     window - (window * 15 / 100).max(16_000).min(window / 2)
 }
 
-/// Tokens above which a conversation is compacted if its cache is cold.
+/// Tokens above which a conversation is compacted if its cache is cold. High,
+/// because a summary loses detail. The cap is for large windows, where reading
+/// everything again after each break is slow and expensive.
 pub(crate) fn soft_limit(window: usize) -> usize {
-    (window * 2 / 5).min(150_000)
+    (hard_limit(window) * 4 / 5).min(200_000)
 }
 
 /// Freeing fewer tokens than this does not pay for a summary below the hard limit.
@@ -328,7 +330,8 @@ mod tests {
         for window in [8_000, 40_000, 200_000, 1_000_000] {
             assert!(soft_limit(window) < hard_limit(window));
         }
-        assert_eq!(soft_limit(1_000_000), 150_000);
+        assert_eq!(soft_limit(200_000), 136_000);
+        assert_eq!(soft_limit(1_000_000), 200_000);
     }
 
     #[test]
