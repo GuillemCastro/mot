@@ -73,6 +73,19 @@ async fn pattern_filters_files_and_gitignore_is_honored() {
 }
 
 #[tokio::test]
+async fn a_leading_bang_lists_everything_else() {
+    let dir = project();
+    let out = glob(&dir, json!({"pattern": "!*.rs", "sort": "name"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        lines(&out),
+        [".github/ci.yml", ".gitignore", "Cargo.toml"],
+        "gitignored files stay hidden"
+    );
+}
+
+#[tokio::test]
 async fn directories_are_not_listed_and_path_scopes_the_search() {
     let dir = project();
     let out = glob(&dir, json!({"pattern": "*", "path": "src", "sort": "name"}))

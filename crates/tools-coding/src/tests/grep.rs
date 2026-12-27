@@ -119,6 +119,28 @@ async fn an_explicit_glob_never_resurrects_gitignored_files() {
 }
 
 #[tokio::test]
+async fn a_leading_bang_excludes_files_and_directories() {
+    let dir = tree(&[
+        (".gitignore", "ignored/\n"),
+        ("a.js", "foo\n"),
+        ("a.min.js", "foo\n"),
+        ("ignored/c.js", "foo\n"),
+        ("vendor/deep/b.js", "foo\n"),
+    ]);
+    // Excluding something else must not bring gitignored files back.
+    for (glob, expected) in [
+        ("!*.min.js", ["a.js", "vendor/deep/b.js"]),
+        ("!vendor/", ["a.js", "a.min.js"]),
+    ] {
+        let out = grep(&dir, json!({"pattern": "foo", "glob": glob}))
+            .await
+            .unwrap();
+        let files: Vec<&str> = out.lines().map(|l| l.split(':').next().unwrap()).collect();
+        assert_eq!(files, expected, "{glob}");
+    }
+}
+
+#[tokio::test]
 async fn glob_and_path_filters_narrow_the_search() {
     let dir = project();
     let out = grep(&dir, json!({"pattern": "foo", "glob": "*.rs"}))
