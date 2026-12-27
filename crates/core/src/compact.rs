@@ -11,8 +11,42 @@ use crate::{ContentBlock, Message, ModelRef, Role};
 const MAX_TAIL_BYTES: usize = 80_000;
 /// Replacing less than this (about 2k tokens) is not worth a request.
 const MIN_REPLACED_BYTES: usize = 8_000;
-/// Longest tool result or tool input shown to the summarizer.
-const MAX_BLOCK_BYTES: usize = 2_000;
+
+/// How much of the conversation the summarizer is shown.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Detail {
+    /// Longest tool result or tool input.
+    pub block_bytes: usize,
+    /// Longest user or assistant text. A pasted file can fill the window alone.
+    pub text_bytes: usize,
+    /// Longest transcript. The oldest part goes first.
+    pub transcript_bytes: usize,
+}
+
+/// Tried in order while the summary request does not fit the model.
+pub(crate) const DETAILS: [Detail; 3] = [
+    Detail {
+        block_bytes: 2_000,
+        text_bytes: usize::MAX,
+        transcript_bytes: usize::MAX,
+    },
+    Detail {
+        block_bytes: 500,
+        text_bytes: 4_000,
+        transcript_bytes: usize::MAX,
+    },
+    Detail {
+        block_bytes: 500,
+        text_bytes: 4_000,
+        transcript_bytes: 60_000,
+    },
+];
+
+/// Tokens a request may use before compaction is forced. The rest is for the
+/// reply, and for the error in our estimates.
+pub(crate) fn hard_limit(window: usize) -> usize {
+    window - (window * 15 / 100).max(16_000).min(window / 2)
+}
 
 /// What an image counts for in size estimates, about 1.5k tokens. Providers
 /// charge by dimensions, so the length of the base64 data says little.
@@ -26,6 +60,8 @@ pub struct CompactionConfig {
     pub prompt: String,
     /// Model that writes the summary. `None` uses the active model.
     pub model: Option<ModelRef>,
+    /// Compact during a run when the context is nearly full.
+    pub auto: bool,
 }
 
 /// A finished compaction, as saved in the session file.
@@ -40,7 +76,7 @@ fn is_pinned(m: &Message) -> bool {
     m.is_project_context() || m.activated_skill_name().is_some()
 }
 
-fn size(m: &Message) -> usize {
+pub(crate) fn size(m: &Message) -> usize {
     m.content
         .iter()
         .map(|b| match b {
@@ -102,7 +138,7 @@ pub(crate) fn plan(history: &[Message]) -> Option<Plan> {
 }
 
 /// The user message of the summary request for `history[..cut]`.
-pub(crate) fn request_text(history: &[Message], focus: Option<&str>) -> String {
+pub(crate) fn request_text(history: &[Message], focus: Option<&str>, detail: Detail) -> String {
     let mut out = String::new();
     if let Some(previous) = history.iter().rev().find_map(Message::summary_text) {
         out.push_str(&format!(
@@ -112,7 +148,11 @@ pub(crate) fn request_text(history: &[Message], focus: Option<&str>) -> String {
     }
     let mut transcript = String::new();
     for m in history.iter().filter(|m| !is_pinned(m) && !m.is_summary()) {
-        render(m, &mut transcript);
+        render(m, detail, &mut transcript);
+    }
+    if transcript.len() > detail.transcript_bytes {
+        let from = transcript.ceil_char_boundary(transcript.len() - detail.transcript_bytes);
+        transcript = format!("[earlier messages omitted]\n{}", &transcript[from..]);
     }
     out.push_str(&format!(
         "<conversation>\n{}</conversation>",
@@ -130,7 +170,7 @@ fn escape(text: &str) -> String {
         .replace("</previous-summary>", "<\\/previous-summary>")
 }
 
-fn render(m: &Message, out: &mut String) {
+fn render(m: &Message, detail: Detail, out: &mut String) {
     for b in &m.content {
         let (label, text) = match b {
             ContentBlock::Text { text } => {
@@ -138,12 +178,13 @@ fn render(m: &Message, out: &mut String) {
                     Role::Assistant => "Assistant",
                     _ => "User",
                 };
-                (who.to_string(), text.clone())
+                (who.to_string(), clip(text, detail.text_bytes))
             }
             ContentBlock::Thinking { .. } => continue,
-            ContentBlock::ToolUse { name, input, .. } => {
-                (format!("Tool call {name}"), clip(&input.to_string()))
-            }
+            ContentBlock::ToolUse { name, input, .. } => (
+                format!("Tool call {name}"),
+                clip(&input.to_string(), detail.block_bytes),
+            ),
             ContentBlock::ToolResult {
                 output,
                 is_error,
@@ -155,7 +196,7 @@ fn render(m: &Message, out: &mut String) {
                 } else {
                     "Tool result"
                 };
-                let mut text = clip(output);
+                let mut text = clip(output, detail.block_bytes);
                 if !images.is_empty() {
                     text.push_str(&format!("\n[{} image(s) omitted]", images.len()));
                 }
@@ -167,12 +208,12 @@ fn render(m: &Message, out: &mut String) {
 }
 
 /// Cut the middle out of long text. Errors tend to be at the end.
-fn clip(text: &str) -> String {
-    if text.len() <= MAX_BLOCK_BYTES {
+fn clip(text: &str, max: usize) -> String {
+    if text.len() <= max {
         return text.to_string();
     }
-    let head = text.floor_char_boundary(MAX_BLOCK_BYTES / 2);
-    let tail = text.ceil_char_boundary(text.len() - MAX_BLOCK_BYTES / 2);
+    let head = text.floor_char_boundary(max / 2);
+    let tail = text.ceil_char_boundary(text.len() - max / 2);
     format!(
         "{}\n[... {} bytes omitted]\n{}",
         &text[..head],
@@ -270,6 +311,33 @@ mod tests {
     }
 
     #[test]
+    fn the_hard_limit_leaves_room_at_every_window_size() {
+        assert_eq!(hard_limit(1_000_000), 850_000);
+        assert_eq!(hard_limit(200_000), 170_000);
+        assert_eq!(hard_limit(40_000), 24_000);
+        assert_eq!(hard_limit(8_000), 4_000);
+    }
+
+    #[test]
+    fn a_huge_message_keeps_both_ends_with_less_detail() {
+        let history = [Message::user(format!("GOAL{}END", "é".repeat(50_000)))];
+        for detail in &DETAILS[1..] {
+            let text = request_text(&history, None, *detail);
+            assert!(text.contains("GOAL") && text.contains("END\n"));
+            assert!(text.len() < 5_000);
+        }
+    }
+
+    #[test]
+    fn the_least_detail_keeps_the_newest_part() {
+        let mut history = vec![Message::user("é".repeat(2_000)); 50];
+        history.push(Message::user("newest"));
+        let text = request_text(&history, None, DETAILS[2]);
+        assert!(text.len() < 61_000);
+        assert!(text.contains("[earlier messages omitted]") && text.contains("newest"));
+    }
+
+    #[test]
     fn short_conversations_are_left_alone() {
         assert_eq!(plan(&[]), None);
         assert_eq!(plan(&[Message::user("hi"), reply("hello")]), None);
@@ -290,7 +358,7 @@ mod tests {
             }]),
             result("1", format!("START{}END", "é".repeat(5_000))),
         ];
-        let text = request_text(&history, Some(" the tests "));
+        let text = request_text(&history, Some(" the tests "), DETAILS[0]);
         assert!(text.starts_with("<previous-summary>\nOLD\n</previous-summary>"));
         assert!(text.ends_with("<focus>\nthe tests\n</focus>"));
         assert!(text.contains(&"u".repeat(3_000)), "user text stays whole");

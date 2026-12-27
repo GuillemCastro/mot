@@ -127,6 +127,17 @@ pub struct RunSummary {
     pub stop_reason: Option<StopReason>,
 }
 
+/// What a run adds to the conversation, in order (see `AgentLoop::run_logged`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LogEntry {
+    Message(Message),
+    /// The model's history was compacted at this point.
+    Compaction(Compaction),
+}
+
+/// A context window that is being looked up, or the answer.
+type Window = Arc<std::sync::OnceLock<Option<u32>>>;
+
 /// One conversation's agent. It owns the conversation's identity: the
 /// `SessionId` is fixed at construction, sent with every request, and is what
 /// persistence is keyed on. Keep one `AgentLoop` for the whole conversation.
@@ -137,6 +148,8 @@ pub struct AgentLoop {
     events: EventSender,
     config: AgentConfig,
     settings: StdRwLock<Arc<RuntimeSettings>>,
+    /// Context window of the model used last.
+    window: std::sync::Mutex<Option<(ModelRef, Window)>>,
 }
 
 /// Byte sizes of the parts of a request, for usage breakdowns.
@@ -190,6 +203,7 @@ impl AgentLoop {
             events,
             config,
             settings: StdRwLock::new(Arc::new(settings)),
+            window: std::sync::Mutex::default(),
         }
     }
 
@@ -248,12 +262,12 @@ impl AgentLoop {
     }
 
     /// Like `run`, and also sends every message added to `history` to `log` as
-    /// soon as it is complete, in order. `history` is the model's view and may
+    /// soon as it is complete, and every compaction, in order. `history` is the model's view and may
     /// be rewritten later (see `prune`). Logged messages are the originals.
     pub async fn run_logged(
         &self,
         history: &mut Vec<Message>,
-        log: &UnboundedSender<Message>,
+        log: &UnboundedSender<LogEntry>,
         cancel: &CancellationToken,
     ) -> Result<RunSummary, AgentError> {
         self.run_inner(history, Some(log), cancel).await
@@ -262,7 +276,7 @@ impl AgentLoop {
     async fn run_inner(
         &self,
         history: &mut Vec<Message>,
-        log: Option<&UnboundedSender<Message>>,
+        log: Option<&UnboundedSender<LogEntry>>,
         cancel: &CancellationToken,
     ) -> Result<RunSummary, AgentError> {
         let result = self.drive(history, log, cancel).await;
@@ -285,24 +299,82 @@ impl AgentLoop {
         focus: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Compaction, AgentError> {
-        self.emit(AgentEvent::CompactionStarted);
-        let result = self.summarize(history, focus, cancel).await;
-        match &result {
-            Ok((compaction, usage)) => {
-                let specs = self.registry.read().await.specs();
-                let sizes = |h: &[Message]| context_sizes(self.config.system.as_deref(), &specs, h);
-                let before = sizes(history);
-                *history = compact::apply(std::mem::take(history), compaction);
-                self.emit(AgentEvent::CompactionFinished {
-                    before,
-                    after: sizes(history),
-                    usage: *usage,
-                });
-            }
-            Err(e) => self.emit(AgentEvent::Error(e.to_string())),
+        let result = self.compact_history(history, focus, cancel).await;
+        if let Err(e) = &result {
+            self.emit(AgentEvent::Error(e.to_string()));
         }
         self.emit(AgentEvent::RunFinished);
         result.map(|(compaction, _)| compaction)
+    }
+
+    async fn compact_history(
+        &self,
+        history: &mut Vec<Message>,
+        focus: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<(Compaction, Usage), AgentError> {
+        self.emit(AgentEvent::CompactionStarted);
+        let (compaction, usage) = self.summarize(history, focus, cancel).await?;
+        let specs = self.registry.read().await.specs();
+        let sizes = |h: &[Message]| context_sizes(self.config.system.as_deref(), &specs, h);
+        let before = sizes(history);
+        *history = compact::apply(std::mem::take(history), &compaction);
+        self.emit(AgentEvent::CompactionFinished {
+            before,
+            after: sizes(history),
+            usage,
+        });
+        Ok((compaction, usage))
+    }
+
+    /// Compact in the middle of a run. A failure is reported and returns false:
+    /// the run may still work without it. Only cancellation is an error.
+    async fn compact_mid_run(
+        &self,
+        history: &mut Vec<Message>,
+        log: Option<&UnboundedSender<LogEntry>>,
+        total: &mut Usage,
+        cancel: &CancellationToken,
+    ) -> Result<bool, AgentError> {
+        match self.compact_history(history, None, cancel).await {
+            Ok((compaction, usage)) => {
+                total.add(&usage);
+                if let Some(log) = log {
+                    let _ = log.send(LogEntry::Compaction(compaction));
+                }
+                Ok(true)
+            }
+            Err(AgentError::Cancelled) => Err(AgentError::Cancelled),
+            Err(e) => {
+                self.emit(AgentEvent::Error(format!(
+                    "automatic compaction failed: {e}"
+                )));
+                Ok(false)
+            }
+        }
+    }
+
+    /// The context window of `model`, if known by now. The first call for a
+    /// model looks it up in the background, so no request waits for it.
+    fn context_window(&self, model: &ModelRef) -> Option<u32> {
+        let mut current = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((of, window)) = &*current
+            && of == model
+        {
+            return window.get().copied().flatten();
+        }
+        let window = Window::default();
+        *current = Some((model.clone(), window.clone()));
+        let (providers, model) = (self.providers.clone(), model.clone());
+        tokio::spawn(async move {
+            let Ok(provider) = providers.resolve(&model.provider).await else {
+                return;
+            };
+            let models = provider.list_models().await.unwrap_or_default();
+            let found = models.into_iter().find(|m| m.id == model.model);
+            let _ = window.set(found.and_then(|m| m.context_window));
+        });
+        None
     }
 
     async fn summarize(
@@ -324,25 +396,38 @@ impl AgentLoop {
             _ = cancel.cancelled() => return Err(AgentError::Cancelled),
             p = self.providers.resolve(&model.provider) => p?,
         };
-        let messages = [Message::user(compact::request_text(
-            &history[..plan.cut],
-            focus,
-        ))];
-        let request = ChatRequest {
-            model: &model.model,
-            system: Some(&config.prompt),
-            messages: &messages,
-            tools: &[],
-            max_tokens: self.config.max_tokens,
-            thinking: match settings.thinking {
-                ThinkingLevel::Off => ThinkingLevel::Off,
-                _ => ThinkingLevel::Low,
-            },
-            // Not part of the conversation, so it must not share its cache key.
-            session_id: None,
+        let mut details = compact::DETAILS.into_iter().peekable();
+        let turn = loop {
+            let Some(detail) = details.next() else {
+                return Err(AgentError::Compaction("the conversation is too long"));
+            };
+            let messages = [Message::user(compact::request_text(
+                &history[..plan.cut],
+                focus,
+                detail,
+            ))];
+            let request = ChatRequest {
+                model: &model.model,
+                system: Some(&config.prompt),
+                messages: &messages,
+                tools: &[],
+                max_tokens: self.config.max_tokens,
+                thinking: match settings.thinking {
+                    ThinkingLevel::Off => ThinkingLevel::Off,
+                    _ => ThinkingLevel::Low,
+                },
+                // Not part of the conversation, so it must not share its cache key.
+                session_id: None,
+            };
+            match self
+                .respond(provider.as_ref(), request, false, cancel)
+                .await
+            {
+                Err(AgentError::Provider(ProviderError::ContextOverflow(_)))
+                    if details.peek().is_some() => {}
+                turn => break turn?,
+            }
         };
-        let stream = self.open_stream(provider.as_ref(), request, cancel).await?;
-        let turn = self.consume(stream, false, cancel).await?;
         if turn.stop_reason == Some(StopReason::MaxTokens) {
             return Err(AgentError::Compaction("the summary was cut short"));
         }
@@ -370,7 +455,7 @@ impl AgentLoop {
     async fn drive(
         &self,
         history: &mut Vec<Message>,
-        log: Option<&UnboundedSender<Message>>,
+        log: Option<&UnboundedSender<LogEntry>>,
         cancel: &CancellationToken,
     ) -> Result<RunSummary, AgentError> {
         let mut total = Usage::default();
@@ -378,10 +463,14 @@ impl AgentLoop {
         let record = |history: &mut Vec<Message>, message: Message| {
             if let Some(log) = log {
                 // A closed log means nobody is saving. The run goes on.
-                let _ = log.send(message.clone());
+                let _ = log.send(LogEntry::Message(message.clone()));
             }
             history.push(message);
         };
+        let mut auto = self.config.compaction.as_ref().is_some_and(|c| c.auto);
+        // Tokens the provider counted, and how many messages they cover.
+        let mut measured: Option<(usize, usize)> = None;
+        let mut recovered = false;
 
         loop {
             if cancel.is_cancelled() {
@@ -391,17 +480,40 @@ impl AgentLoop {
             let turn_began = std::time::Instant::now();
 
             // Old tool results the model no longer needs only cost tokens.
-            prune_stale_results(history, &self.config.prune);
+            if prune_stale_results(history, &self.config.prune) > 0 {
+                measured = None;
+            }
 
             // Re-read each turn so tools registered mid-run become visible.
             let specs = self.registry.read().await.specs();
+            // One snapshot per turn: model and thinking can't change halfway
+            // through building a request.
+            let settings = self.settings();
+            let tokens = |history: &[Message], measured| match measured {
+                Some((tokens, len)) => {
+                    tokens + history[len..].iter().map(compact::size).sum::<usize>() / 4
+                }
+                None => context_sizes(self.config.system.as_deref(), &specs, history).total() / 4,
+            };
+            if auto
+                && let Some(window) = self.context_window(&settings.model)
+                && let limit = compact::hard_limit(window as usize)
+                && tokens(history, measured) >= limit
+                && compact::plan(history).is_some()
+            {
+                let done = self
+                    .compact_mid_run(history, log, &mut total, cancel)
+                    .await?;
+                if done {
+                    measured = None;
+                }
+                // Trying again every turn would not go better.
+                auto = done && tokens(history, measured) < limit;
+            }
             self.emit(AgentEvent::TurnStarted {
                 turn: turns,
                 context: context_sizes(self.config.system.as_deref(), &specs, history),
             });
-            // One snapshot per turn: model and thinking can't change halfway
-            // through building a request.
-            let settings = self.settings();
             // The provider is fixed for this request: a settings change from here
             // on applies from the next turn.
             let provider = tokio::select! {
@@ -421,13 +533,40 @@ impl AgentLoop {
             self.emit(AgentEvent::RequestSent {
                 harness: turn_began.elapsed(),
             });
-            let stream = self.open_stream(provider.as_ref(), request, cancel).await?;
-            let turn = self.consume(stream, true, cancel).await?;
+            let turn = match self.respond(provider.as_ref(), request, true, cancel).await {
+                // The window was unknown or the estimate was off.
+                Err(AgentError::Provider(ProviderError::ContextOverflow(_)))
+                    if auto && !recovered && compact::plan(history).is_some() =>
+                {
+                    recovered = true;
+                    if !self
+                        .compact_mid_run(history, log, &mut total, cancel)
+                        .await?
+                    {
+                        return Err(AgentError::Compaction(
+                            "the conversation no longer fits the model",
+                        ));
+                    }
+                    measured = None;
+                    continue;
+                }
+                turn => turn?,
+            };
+            recovered = false;
 
             total.add(&turn.usage);
             if !turn.blocks.is_empty() {
                 record(history, Message::assistant(turn.blocks));
             }
+            let u = &turn.usage;
+            let counted = [
+                u.input_tokens,
+                u.cache_read_tokens,
+                u.cache_write_tokens,
+                u.output_tokens,
+            ];
+            let counted: usize = counted.iter().map(|n| *n as usize).sum();
+            measured = (counted > 0).then_some((counted, history.len()));
 
             if turn.calls.is_empty() {
                 self.emit(AgentEvent::TurnCompleted { usage: turn.usage });
@@ -445,6 +584,18 @@ impl AgentLoop {
             }
             self.emit(AgentEvent::TurnCompleted { usage: turn.usage });
         }
+    }
+
+    /// Send the request and assemble the response.
+    async fn respond(
+        &self,
+        provider: &dyn Provider,
+        request: ChatRequest<'_>,
+        visible: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Turn, AgentError> {
+        let stream = self.open_stream(provider, request, cancel).await?;
+        self.consume(stream, visible, cancel).await
     }
 
     /// Send the request, waiting and trying again while the failure is retryable.
@@ -966,6 +1117,7 @@ mod tests {
         agent.config.compaction = Some(CompactionConfig {
             prompt: "summarize".into(),
             model: Some(model("p", "small")),
+            auto: false,
         });
         let result = agent
             .compact(history, None, &CancellationToken::new())
@@ -992,6 +1144,136 @@ mod tests {
                 AgentEvent::RunFinished
             ] if after.total() < before.total()
         ));
+    }
+
+    /// Rejects requests over `limit` bytes. Answers summaries with "gist".
+    struct Limited {
+        limit: usize,
+        window: Option<u32>,
+        /// Whether each request was for a summary, and whether it fit.
+        seen: Mutex<Vec<(bool, bool)>>,
+    }
+
+    #[async_trait]
+    impl Provider for Limited {
+        fn name(&self) -> &str {
+            "limited"
+        }
+        async fn stream(&self, r: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
+            let fits = r.messages.iter().map(compact::size).sum::<usize>() <= self.limit;
+            let summary = r.system == Some("summarize");
+            self.seen.lock().unwrap().push((summary, fits));
+            if !fits {
+                return Err(ProviderError::ContextOverflow("too long".into()));
+            }
+            let text = if summary { "gist" } else { "answer" };
+            let chunk = StreamChunk::TextDelta(text.into());
+            Ok(Box::pin(futures_util::stream::iter([Ok(chunk)])))
+        }
+        async fn list_models(&self) -> Result<Vec<crate::ModelInfo>, ProviderError> {
+            Ok(vec![crate::ModelInfo {
+                id: "m".into(),
+                display_name: "m".into(),
+                provider: "p".into(),
+                context_window: self.window,
+                max_output_tokens: None,
+            }])
+        }
+    }
+
+    /// Run `history` to the end; returns the requests made and the log.
+    async fn run_limited(
+        limit: usize,
+        window: Option<u32>,
+        auto: bool,
+        history: &mut Vec<Message>,
+    ) -> (
+        Result<RunSummary, AgentError>,
+        Vec<(bool, bool)>,
+        Vec<LogEntry>,
+    ) {
+        let provider = Arc::new(Limited {
+            limit,
+            window,
+            seen: Mutex::default(),
+        });
+        let settings = RuntimeSettings::new(model("p", "m"));
+        let (mut agent, _rx) = agent_over(Fixed::default().with("p", provider.clone()), settings);
+        agent.config.compaction = Some(CompactionConfig {
+            prompt: "summarize".into(),
+            model: None,
+            auto,
+        });
+        // Let the background lookup finish, as it would during a first turn.
+        agent.context_window(&model("p", "m"));
+        while agent
+            .window
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .1
+            .get()
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+        let (log, mut logged) = mpsc::unbounded_channel();
+        let result = agent
+            .run_logged(history, &log, &CancellationToken::new())
+            .await;
+        let logged = std::iter::from_fn(|| logged.try_recv().ok()).collect();
+        let seen = provider.seen.lock().unwrap().clone();
+        (result, seen, logged)
+    }
+
+    fn unanswered_history() -> Vec<Message> {
+        let mut history = long_history();
+        history.push(Message::user("next"));
+        history
+    }
+
+    #[tokio::test]
+    async fn a_nearly_full_context_is_compacted_before_the_request() {
+        let mut history = unanswered_history();
+        let (result, seen, log) = run_limited(usize::MAX, Some(8_000), true, &mut history).await;
+        result.unwrap();
+        assert_eq!(seen, [(true, true), (false, true)]);
+        assert_eq!(history[1], Message::summary("gist"));
+        assert!(matches!(
+            &log[..],
+            [LogEntry::Compaction(c), LogEntry::Message(_)] if c.kept == 2
+        ));
+
+        // The same conversation is left alone in a large window.
+        let mut history = unanswered_history();
+        let (_, seen, _) = run_limited(usize::MAX, Some(200_000), true, &mut history).await;
+        assert_eq!(seen, [(false, true)]);
+    }
+
+    #[tokio::test]
+    async fn an_overflow_is_compacted_and_retried_once() {
+        let mut history = unanswered_history();
+        // The summary request itself has to be cut down to fit, too.
+        history[1] = Message::user("x".repeat(90_000));
+        let (result, seen, _) = run_limited(70_000, None, true, &mut history).await;
+        result.unwrap();
+        assert_eq!(
+            seen,
+            [(false, false), (true, false), (true, true), (false, true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn without_auto_an_overflow_is_just_an_error() {
+        let mut history = unanswered_history();
+        let (result, seen, _) = run_limited(10_000, Some(8_000), false, &mut history).await;
+        assert!(matches!(
+            result,
+            Err(AgentError::Provider(ProviderError::ContextOverflow(_)))
+        ));
+        assert_eq!(seen, [(false, false)]);
+        assert_eq!(history, unanswered_history());
     }
 
     #[tokio::test]
@@ -1898,7 +2180,12 @@ mod tests {
         assert!(output.starts_with("[output elided"), "{output}");
 
         // The log has every new message, with the full output.
-        let logged: Vec<Message> = std::iter::from_fn(|| logged.try_recv().ok()).collect();
+        let logged: Vec<Message> = std::iter::from_fn(|| logged.try_recv().ok())
+            .map(|entry| match entry {
+                LogEntry::Message(m) => m,
+                LogEntry::Compaction(c) => panic!("unexpected {c:?}"),
+            })
+            .collect();
         assert_eq!(logged.len(), history.len() - 1);
         assert_eq!(sizes(&logged), [1000, 1000, 1000]);
     }

@@ -287,6 +287,9 @@ pub(super) fn stream_error(code: Option<String>, message: String) -> ProviderErr
         (None, false) => message,
         (None, true) => "the response failed".to_string(),
     };
+    if crate::http::is_context_overflow(&text) {
+        return ProviderError::ContextOverflow(text);
+    }
     ProviderError::Stream(text)
 }
 

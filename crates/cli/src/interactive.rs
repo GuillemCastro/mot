@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use mot_core::{
-    AgentConfig, AgentEvent, AgentLoop, CancellationToken, Compaction, CompactionConfig, Message,
-    ModelRef, ProviderResolver, RuntimeSettings, SessionId, SessionStore, SessionWriter,
+    AgentConfig, AgentEvent, AgentLoop, CancellationToken, Compaction, CompactionConfig, LogEntry,
+    Message, ModelRef, ProviderResolver, RuntimeSettings, SessionId, SessionStore, SessionWriter,
     ThinkingLevel, ToolRegistry,
 };
 use mot_skills::Skill;
@@ -197,8 +197,8 @@ struct Backend {
     events: UnboundedSender<AgentEvent>,
     /// Cancels the run in flight.
     cancel: CancellationToken,
-    /// Messages the current run has completed, still to be written to the file.
-    unsaved: UnboundedReceiver<Message>,
+    /// Messages and compactions the current run has completed, still to be written to the file.
+    unsaved: UnboundedReceiver<LogEntry>,
     runtime_state: RuntimeState,
 }
 
@@ -226,7 +226,7 @@ impl Backend {
             tokio::select! {
                 // Settle what the run has done before acting on a new command.
                 biased;
-                Some(message) = self.unsaved.recv() => self.save_completed(message),
+                Some(entry) = self.unsaved.recv() => self.save_completed(entry),
                 done = finished(&mut run) => {
                     run = None;
                     self.finish_run(done);
@@ -525,16 +525,14 @@ impl Backend {
     }
 
     fn finish_run(&mut self, done: Result<Finished, JoinError>) {
-        while let Ok(message) = self.unsaved.try_recv() {
-            self.save_completed(message);
+        while let Ok(entry) = self.unsaved.try_recv() {
+            self.save_completed(entry);
         }
         match done {
             Ok(done) => {
                 self.history = done.history;
-                if let Some(compaction) = done.compaction
-                    && let Err(e) = self.writer.append_compaction(&compaction)
-                {
-                    self.error(format!("cannot save the compaction: {e}"));
+                if let Some(compaction) = done.compaction {
+                    self.save_compaction(&compaction);
                 }
             }
             Err(e) => {
@@ -545,11 +543,22 @@ impl Backend {
         }
     }
 
-    /// Write a message the run has completed. After a failure the rest of the
+    fn save_compaction(&mut self, compaction: &Compaction) {
+        if let Err(e) = self.writer.append_compaction(compaction) {
+            self.error(format!("cannot save the compaction: {e}"));
+        }
+    }
+
+    /// Write what the run has completed. After a failure the rest of the
     /// run is not saved, so the file never has a gap in the middle of a run.
-    fn save_completed(&mut self, message: Message) {
-        if !self.save(&[message]) {
-            self.unsaved = mpsc::unbounded_channel().1;
+    fn save_completed(&mut self, entry: LogEntry) {
+        match entry {
+            LogEntry::Message(message) => {
+                if !self.save(&[message]) {
+                    self.unsaved = mpsc::unbounded_channel().1;
+                }
+            }
+            LogEntry::Compaction(compaction) => self.save_compaction(&compaction),
         }
     }
 
@@ -778,6 +787,7 @@ mod tests {
         config.compaction = Some(CompactionConfig {
             prompt: "summarize".into(),
             model: None,
+            auto: true,
         });
         let (active, active_rx) = watch::channel(model.clone());
         let agent = Arc::new(AgentLoop::new(
@@ -1196,6 +1206,54 @@ mod tests {
         assert_eq!(session.messages.len(), 4);
         assert_eq!(session.messages[0], old[0]);
         assert_eq!(session.compacted.unwrap()[..3], expected);
+    }
+
+    /// Says the context is full until it is asked for a summary.
+    struct FullUntilCompacted(std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl Provider for FullUntilCompacted {
+        fn name(&self) -> &str {
+            "fake"
+        }
+
+        async fn stream(&self, req: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let summary = req.system == Some("summarize");
+            if summary {
+                self.0.store(true, SeqCst);
+            } else if !self.0.load(SeqCst) {
+                return Err(ProviderError::ContextOverflow("full".into()));
+            }
+            let text = if summary { "the gist" } else { "answer" };
+            let chunk = StreamChunk::TextDelta(text.into());
+            Ok(Box::pin(futures_util::stream::iter([Ok(chunk)])))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_compaction_during_a_run_is_saved_in_order() {
+        let old = [
+            Message::user("x".repeat(20_000)),
+            Message::text(mot_core::Role::Assistant, "ok"),
+        ];
+        let mut h = harness(Arc::new(FullUntilCompacted(false.into())), Some(&old));
+        h.send(UiCommand::Submit("next".into()));
+        h.until_finished().await;
+        let id = SessionId::parse(&h.session_id).unwrap();
+        let (_, store, _dir) = h.finish().await;
+        let session = store.load(&id).unwrap();
+        let answer = Message::text(mot_core::Role::Assistant, "answer");
+        assert_eq!(session.messages.len(), 4);
+        assert_eq!(
+            session.compacted.unwrap(),
+            [
+                Message::summary("the gist"),
+                old[1].clone(),
+                Message::user("next"),
+                answer
+            ]
+        );
     }
 
     #[tokio::test]

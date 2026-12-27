@@ -23,6 +23,7 @@ pub struct Options {
     pub system: Option<String>,
     /// Project instructions, sent before the prompt.
     pub context: Option<Message>,
+    pub compaction: Option<mot_core::CompactionConfig>,
     pub registry: ToolRegistry,
 }
 
@@ -65,6 +66,7 @@ where
     config.max_parallel_tools = opts.max_parallel_tools;
     config.spill_dir = crate::tools::spill_dir();
     config.system = opts.system;
+    config.compaction = opts.compaction;
     let mut settings = RuntimeSettings::new(opts.model);
     settings.thinking = opts.thinking;
     // A headless run is not persisted, but its requests still share one cache key.
@@ -319,6 +321,7 @@ mod tests {
             thinking: ThinkingLevel::Off,
             system: None,
             context: None,
+            compaction: None,
             registry: ToolRegistry::new(),
         }
     }

@@ -230,6 +230,7 @@ fn headless_mode(
     let mut config = Config::load()?;
     let providers = load_providers(&mut config)?;
     let mut runtime_state = runtime_state::RuntimeState::load(config::data_dir());
+    let compaction = compaction_config(&config, &providers)?;
     let max_parallel_tools = config.max_parallel_tools;
     let (model, thinking) = resolve(
         model,
@@ -286,6 +287,7 @@ fn headless_mode(
                 thinking,
                 system: Some(system_prompt(&cwd)),
                 context: project.message,
+                compaction: Some(compaction),
                 registry,
             },
             cancel,
@@ -327,15 +329,7 @@ fn interactive_mode(
                 .with_context(|| format!("cannot resume session {id}"))
         })
         .transpose()?;
-    let compaction = mot_core::CompactionConfig {
-        prompt: include_str!("compaction_prompt.md").to_string(),
-        model: config
-            .compaction
-            .model
-            .as_deref()
-            .map(|model| providers.check_model(model, "config.toml compaction.model"))
-            .transpose()?,
-    };
+    let compaction = compaction_config(&config, &providers)?;
     let session_model = resume.as_ref().map(|(session, _)| &session.model);
     let max_parallel_tools = config.max_parallel_tools;
     let (model, thinking) = resolve(
@@ -448,6 +442,22 @@ fn load_providers(config: &mut Config) -> Result<Arc<ProviderRegistry>> {
         std::mem::take(&mut config.providers),
         CredentialStore::os(),
     )?))
+}
+
+fn compaction_config(
+    config: &Config,
+    providers: &ProviderRegistry,
+) -> Result<mot_core::CompactionConfig> {
+    let settings = &config.compaction;
+    Ok(mot_core::CompactionConfig {
+        prompt: include_str!("compaction_prompt.md").to_string(),
+        model: settings
+            .model
+            .as_deref()
+            .map(|model| providers.check_model(model, "config.toml compaction.model"))
+            .transpose()?,
+        auto: settings.auto,
+    })
 }
 
 /// Explicit choices win over the remembered model. Ignore stale preferences

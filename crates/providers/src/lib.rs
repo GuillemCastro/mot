@@ -9,6 +9,8 @@ pub mod credentials;
 mod effort;
 #[cfg(any(feature = "anthropic", feature = "openai"))]
 mod http;
+#[cfg(any(feature = "anthropic", feature = "openai"))]
+mod overrides;
 
 #[cfg(any(feature = "anthropic", feature = "openai"))]
 pub mod loopback;
@@ -39,3 +41,5 @@ pub use auth_flow::{
 };
 #[cfg(any(feature = "anthropic", feature = "openai"))]
 pub use loopback::{CallbackError, Loopback};
+#[cfg(any(feature = "anthropic", feature = "openai"))]
+pub use overrides::ModelOverride;
