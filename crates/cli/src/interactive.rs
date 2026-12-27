@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use mot_core::{
-    AgentConfig, AgentEvent, AgentLoop, CancellationToken, Compaction, CompactionConfig, LogEntry,
-    Message, ModelRef, ProviderResolver, RuntimeSettings, SessionId, SessionStore, SessionWriter,
+    AgentConfig, AgentEvent, AgentLoop, CancellationToken, CompactionConfig, LogEntry, Message,
+    ModelRef, ProviderResolver, RuntimeSettings, SessionId, SessionStore, SessionWriter,
     ThinkingLevel, ToolRegistry,
 };
 use mot_skills::Skill;
@@ -202,17 +202,10 @@ struct Backend {
     runtime_state: RuntimeState,
 }
 
-type Run = JoinHandle<Finished>;
-
-/// What a run or a compaction leaves behind.
-struct Finished {
-    history: Vec<Message>,
-    /// Still to be written to the file.
-    compaction: Option<Compaction>,
-}
+type Run = JoinHandle<Vec<Message>>;
 
 /// Resolves when the run finishes; never while there is none.
-async fn finished(run: &mut Option<Run>) -> Result<Finished, JoinError> {
+async fn finished(run: &mut Option<Run>) -> Result<Vec<Message>, JoinError> {
     match run {
         Some(handle) => handle.await,
         None => std::future::pending().await,
@@ -462,10 +455,7 @@ impl Backend {
         tokio::spawn(async move {
             // Failures are reported through the event stream.
             let _ = agent.run_logged(&mut history, &log, &cancel).await;
-            Finished {
-                history,
-                compaction: None,
-            }
+            history
         })
     }
 
@@ -475,16 +465,14 @@ impl Backend {
         self.cancel = CancellationToken::new();
         let cancel = self.cancel.clone();
         let mut history = std::mem::take(&mut self.history);
+        let (log, unsaved) = mpsc::unbounded_channel();
+        self.unsaved = unsaved;
         tokio::spawn(async move {
             // Failures are reported through the event stream.
-            let compaction = agent
-                .compact(&mut history, Some(&focus), &cancel)
-                .await
-                .ok();
-            Finished {
-                history,
-                compaction,
-            }
+            let _ = agent
+                .compact(&mut history, Some(&focus), &log, &cancel)
+                .await;
+            history
         })
     }
 
@@ -524,28 +512,17 @@ impl Backend {
         ))
     }
 
-    fn finish_run(&mut self, done: Result<Finished, JoinError>) {
+    fn finish_run(&mut self, done: Result<Vec<Message>, JoinError>) {
         while let Ok(entry) = self.unsaved.try_recv() {
             self.save_completed(entry);
         }
         match done {
-            Ok(done) => {
-                self.history = done.history;
-                if let Some(compaction) = done.compaction {
-                    self.save_compaction(&compaction);
-                }
-            }
+            Ok(history) => self.history = history,
             Err(e) => {
                 // The agent task panicked and took the history with it.
                 self.error(format!("internal error: {e}"));
                 let _ = self.events.send(AgentEvent::RunFinished);
             }
-        }
-    }
-
-    fn save_compaction(&mut self, compaction: &Compaction) {
-        if let Err(e) = self.writer.append_compaction(compaction) {
-            self.error(format!("cannot save the compaction: {e}"));
         }
     }
 
@@ -558,7 +535,11 @@ impl Backend {
                     self.unsaved = mpsc::unbounded_channel().1;
                 }
             }
-            LogEntry::Compaction(compaction) => self.save_compaction(&compaction),
+            LogEntry::Compaction(compaction) => {
+                if let Err(e) = self.writer.append_compaction(&compaction) {
+                    self.error(format!("cannot save the compaction: {e}"));
+                }
+            }
         }
     }
 

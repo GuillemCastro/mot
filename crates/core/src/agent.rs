@@ -289,7 +289,11 @@ impl AgentLoop {
 
     /// Replace the older part of `history` with a summary written by the model.
     /// `focus` names a topic to give more detail. On any error, including
-    /// cancellation, `history` is unchanged.
+    /// cancellation, `history` is unchanged and nothing is logged.
+    ///
+    /// The compaction is sent to `log`, like those made during `run_logged`.
+    /// It must be saved in order with the messages, or resuming the session
+    /// brings back the full history.
     ///
     /// Emits `CompactionStarted`, then `CompactionFinished` or `Error`, and
     /// always ends with `RunFinished`.
@@ -297,34 +301,42 @@ impl AgentLoop {
         &self,
         history: &mut Vec<Message>,
         focus: Option<&str>,
+        log: &UnboundedSender<LogEntry>,
         cancel: &CancellationToken,
-    ) -> Result<Compaction, AgentError> {
-        let result = self.compact_history(history, focus, cancel).await;
+    ) -> Result<(), AgentError> {
+        let result = self
+            .compact_history(history, focus, Some(log), cancel)
+            .await;
         if let Err(e) = &result {
             self.emit(AgentEvent::Error(e.to_string()));
         }
         self.emit(AgentEvent::RunFinished);
-        result.map(|(compaction, _)| compaction)
+        result.map(|_| ())
     }
 
     async fn compact_history(
         &self,
         history: &mut Vec<Message>,
         focus: Option<&str>,
+        log: Option<&UnboundedSender<LogEntry>>,
         cancel: &CancellationToken,
-    ) -> Result<(Compaction, Usage), AgentError> {
+    ) -> Result<Usage, AgentError> {
         self.emit(AgentEvent::CompactionStarted);
         let (compaction, usage) = self.summarize(history, focus, cancel).await?;
         let specs = self.registry.read().await.specs();
         let sizes = |h: &[Message]| context_sizes(self.config.system.as_deref(), &specs, h);
         let before = sizes(history);
         *history = compact::apply(std::mem::take(history), &compaction);
+        if let Some(log) = log {
+            // A closed log means nobody is saving.
+            let _ = log.send(LogEntry::Compaction(compaction));
+        }
         self.emit(AgentEvent::CompactionFinished {
             before,
             after: sizes(history),
             usage,
         });
-        Ok((compaction, usage))
+        Ok(usage)
     }
 
     /// Compact in the middle of a run. A failure is reported and returns false:
@@ -336,12 +348,9 @@ impl AgentLoop {
         total: &mut Usage,
         cancel: &CancellationToken,
     ) -> Result<bool, AgentError> {
-        match self.compact_history(history, None, cancel).await {
-            Ok((compaction, usage)) => {
+        match self.compact_history(history, None, log, cancel).await {
+            Ok(usage) => {
                 total.add(&usage);
-                if let Some(log) = log {
-                    let _ = log.send(LogEntry::Compaction(compaction));
-                }
                 Ok(true)
             }
             Err(AgentError::Cancelled) => Err(AgentError::Cancelled),
@@ -1105,7 +1114,7 @@ mod tests {
         reply: Vec<StreamChunk>,
         history: &mut Vec<Message>,
     ) -> (
-        Result<Compaction, AgentError>,
+        Result<Vec<LogEntry>, AgentError>,
         Vec<AgentEvent>,
         Arc<Scripted>,
     ) {
@@ -1119,9 +1128,13 @@ mod tests {
             model: Some(model("p", "small")),
             auto: false,
         });
+        let (log, mut logged) = mpsc::unbounded_channel();
         let result = agent
-            .compact(history, None, &CancellationToken::new())
+            .compact(history, None, &log, &CancellationToken::new())
             .await;
+        let logged: Vec<LogEntry> = std::iter::from_fn(|| logged.try_recv().ok()).collect();
+        assert!(result.is_ok() || logged.is_empty());
+        let result = result.map(|()| logged);
         let events = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         (result, events, provider)
     }
@@ -1131,7 +1144,10 @@ mod tests {
         let mut history = long_history();
         let reply = vec![StreamChunk::TextDelta(" the gist ".into())];
         let (result, events, provider) = compact_with(reply, &mut history).await;
-        assert_eq!(result.unwrap().summary, "the gist");
+        assert!(matches!(
+            &result.unwrap()[..],
+            [LogEntry::Compaction(c)] if c.summary == "the gist"
+        ));
         assert_eq!(history[0], Message::project_context("rules"));
         assert_eq!(history[1], Message::summary("the gist"));
         assert_eq!(*provider.models.lock().unwrap(), ["small"]);
