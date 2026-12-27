@@ -175,7 +175,7 @@ impl Stats {
 
     pub fn tps_avg(&self) -> Option<f64> {
         (self.gen_total > Duration::ZERO)
-            .then(|| self.gen_tokens as f64 / self.gen_total.as_secs_f64())
+            .then_some(self.gen_tokens as f64 / self.gen_total.as_secs_f64())
     }
 
     /// Context window of `model`, if known.
