@@ -742,14 +742,14 @@ mod tests {
         }
     }
 
+    /// Nothing listens here. Unlike a port that was bound and released, the OS
+    /// never gives this one to another test's server.
+    const DEAD: &str = "http://127.0.0.1:9";
+
     #[tokio::test]
     async fn connection_failure_is_a_request_error() {
-        // Bind then drop to get a port nothing listens on.
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", l.local_addr().unwrap());
-        drop(l);
         assert!(matches!(
-            call(Credentials::ApiKey("k".into()), &base).await,
+            call(Credentials::ApiKey("k".into()), DEAD).await,
             Err(ProviderError::Request(_))
         ));
     }
@@ -761,11 +761,6 @@ mod tests {
 
     fn provider(creds: Credentials, base: &str) -> AnthropicProvider {
         AnthropicProvider::new(creds).with_base_url(base)
-    }
-
-    async fn dead_base() -> String {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        format!("http://{}", l.local_addr().unwrap())
     }
 
     fn ids(models: &[ModelInfo]) -> Vec<&str> {
@@ -866,8 +861,7 @@ mod tests {
 
     #[tokio::test]
     async fn unreachable_endpoint_falls_back_to_the_builtin_models() {
-        let base = dead_base().await;
-        let p = provider(Credentials::ApiKey("k".into()), &base);
+        let p = provider(Credentials::ApiKey("k".into()), DEAD);
         assert!(matches!(
             p.fetch_models().await,
             Err(ProviderError::Request(_))
@@ -1078,8 +1072,6 @@ mod tests {
             .with_base_url(base)
             .with_token_url(format!("{base}/v1/oauth/token"))
     }
-
-    const DEAD: &str = "http://127.0.0.1:9";
 
     fn token_reply() -> Reply {
         (
