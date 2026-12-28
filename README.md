@@ -95,7 +95,7 @@ mot              # opens the terminal UI in the current directory
 ```bash
 mot                                  # interactive UI
 mot --resume <SESSION_ID>            # reopen a saved session in the UI
-mot -p "explain crates/core/src/agent.rs"
+mot -p "explain crates/core/src/agent/mod.rs"
 mot -p "add a --verbose flag" -m anthropic/claude-sonnet-5-5
 mot models                           # list available models
 mot auth status                      # where each credential comes from (never prints secrets)
