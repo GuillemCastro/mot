@@ -1,7 +1,9 @@
 use super::*;
+use crate::message::ContentBlock;
 use crate::provider::RetryReason;
-use crate::tool::{Tool, ToolError, ToolSpec};
+use crate::tool::{Access, Tool, ToolContext, ToolError, ToolSpec};
 use async_trait::async_trait;
+use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use tokio::sync::mpsc;
@@ -238,6 +240,7 @@ async fn run_limited(
     let cancel = CancellationToken::new();
     // Let the background lookup finish, as it would during a first turn.
     agent
+        .budget
         .wait_for_window(&model("p", "m"), &cancel)
         .await
         .unwrap();
@@ -282,6 +285,7 @@ async fn a_large_context_is_compacted_only_when_the_cache_is_cold() {
         // The request just made left a warm cache.
         assert!(
             !agent
+                .budget
                 .cache_is_cold(&model("p", "m"), &cancel)
                 .await
                 .unwrap()
@@ -325,6 +329,7 @@ async fn the_size_estimate_learns_from_what_the_provider_counts() {
     agent.set_last_request(model("p", "m"), SystemTime::now());
     let cancel = CancellationToken::new();
     agent
+        .budget
         .wait_for_window(&model("p", "m"), &cancel)
         .await
         .unwrap();
