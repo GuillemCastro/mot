@@ -1,3 +1,4 @@
+use super::overlays::stats_lines;
 use super::*;
 use crate::AuthSource;
 use crate::TuiConfig;
