@@ -1,4 +1,4 @@
-//! The `/mcp` modal as a pure state machine (see `login.rs` for the pattern):
+//! The `/mcp` modal as a pure state machine (see `login` for the pattern):
 //! keys and backend replies go in, [`Effect`]s come out.
 
 use std::time::{Duration, Instant};
