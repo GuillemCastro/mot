@@ -199,7 +199,8 @@ fn add_provider(
     p: &mut dyn Prompter,
     out: &mut dyn Write,
 ) -> Result<Target> {
-    let path = config_path.context("cannot locate config.toml (set HOME or XDG_CONFIG_HOME)")?;
+    let path =
+        config_path.context("cannot locate config.toml because your home directory is unknown")?;
     let mut labels: Vec<String> = Kind::ALL.iter().map(|k| k.label().to_string()).collect();
     labels.push(COMPATIBLE_LABEL.to_string());
     let choice = pick(p, "Provider type:", &labels)?;

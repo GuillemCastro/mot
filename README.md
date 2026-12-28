@@ -157,7 +157,7 @@ Exit codes: `0` success, `1` failure, `130` cancelled.
 
 ## Configuration
 
-Everything is optional. `mot` reads `$XDG_CONFIG_HOME/mot/config.toml`, else `~/.config/mot/config.toml`. A missing file means defaults, and unknown keys are rejected.
+Everything is optional. `mot` reads `$XDG_CONFIG_HOME/mot/config.toml`, else `~/.config/mot/config.toml`. On Windows it reads `%APPDATA%\mot\config.toml`. A missing file means defaults, and unknown keys are rejected.
 
 ```toml
 model = "anthropic/claude-sonnet-5-5"   # default model, as <provider>/<model>
@@ -212,13 +212,13 @@ auth = "none"                              # the server takes no key
 | `ANTHROPIC_API_KEY` | Anthropic Console API key |
 | `ANTHROPIC_BASE_URL` | Override the API origin for the active provider |
 | `OPENAI_API_KEY` | OpenAI API key |
-| `XDG_CONFIG_HOME` | Config directory base (fallback: `$HOME/.config`) |
-| `XDG_DATA_HOME` | Data directory base (fallback: `$HOME/.local/share`) |
+| `XDG_CONFIG_HOME` | Config directory base on Linux and macOS (fallback: `$HOME/.config`) |
+| `XDG_DATA_HOME` | Data directory base on Linux and macOS (fallback: `$HOME/.local/share`) |
 
-| Path | Contents |
-|---|---|
-| `~/.config/mot/config.toml` | Optional config |
-| `~/.local/share/mot/sessions/<id>.jsonl` | One session per file |
+| Linux and macOS | Windows | Contents |
+|---|---|---|
+| `~/.config/mot/config.toml` | `%APPDATA%\mot\config.toml` | Optional config |
+| `~/.local/share/mot/sessions/<id>.jsonl` | `%APPDATA%\mot\sessions\<id>.jsonl` | One session per file |
 
 </details>
 

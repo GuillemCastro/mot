@@ -7,14 +7,14 @@ Goals: sub-millisecond startup, minimal time-to-first-token, clean module bounda
 
 | Crate | Package | Role |
 |---|---|---|
-| `crates/core` | `mot-core` | Headless agent loop, `AgentEvent` stream (`tokio::sync::mpsc`), `Provider` + `Tool` traits, `ToolRegistry`, `ToolContext`, session persistence (JSONL/SQLite under `~/.local/share/mot/`) |
+| `crates/core` | `mot-core` | Headless agent loop, `AgentEvent` stream (`tokio::sync::mpsc`), `Provider` + `Tool` traits, `ToolRegistry`, `ToolContext`, session persistence (JSONL/SQLite in a directory the caller picks) |
 | `crates/providers` | `mot-providers` | Streaming SSE clients (Anthropic, OpenAI-compatible, Gemini), one Cargo feature each; `CredentialStore` (OS keyring, service `mot`) and the UI-agnostic `AuthFlow` (API key, OAuth PKCE, logout, status) |
 | `crates/tools-coding` | `mot-tools-coding` | `read`, `edit`, `write`, `bash`, `grep`, `glob` |
 | `crates/tools-web` | `mot-tools-web` | `web_search`, `web_fetch`: thin tools that delegate to the first configured `Provider` with native web support (no third-party search APIs, no HTML scraping) |
 | `crates/tools-mcp` | `mot-tools-mcp` | MCP client (stdio, Streamable HTTP, legacy SSE; OAuth with a loopback redirect for remote servers); tools named `mcp__<server>__<tool>` |
 | `crates/skills` | `mot-skills` | `SKILL.md` frontmatter loader and skill index (the model opens skills with `read`) |
 | `crates/tui` | `mot-tui` | `ratatui` + `crossterm` UI, driven only by `AgentEvent`s |
-| `crates/cli` | `mot` (bin `mot`) | Config (`~/.config/mot/config.toml`), `--prompt`, `--resume`, `--profile`, `login`/`logout`/`auth status`, TUI startup |
+| `crates/cli` | `mot` (bin `mot`) | Config (`config.toml`), file locations (`paths.rs`: XDG on Linux and macOS, `%APPDATA%\mot` on Windows), `--prompt`, `--resume`, `--profile`, `login`/`logout`/`auth status`, TUI startup |
 
 ## Dependency rules
 

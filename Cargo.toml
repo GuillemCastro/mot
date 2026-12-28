@@ -44,6 +44,8 @@ eventsource-stream = "0.2"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 memchr = "2"
+# XDG directories on Linux and macOS, application data folders on Windows.
+etcetera = "0.11"
 xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
 ignore = "0.4"
 grep-matcher = "0.1"
