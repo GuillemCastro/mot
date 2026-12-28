@@ -168,7 +168,8 @@ impl ProviderConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct CompactionSettings {
-    /// Compact when the context is nearly full, not only on `/compact`.
+    /// Compact without being asked: when the context is nearly full, or when
+    /// it is large and the prompt cache has expired.
     pub auto: bool,
     /// `<provider>/<model>` that writes the summary. Defaults to the active model.
     pub model: Option<String>,

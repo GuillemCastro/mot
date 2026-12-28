@@ -165,7 +165,7 @@ max_parallel_tools = 8        # max tool calls from one response running at once
 thinking = "off"              # reasoning effort: off, low, medium, high, xhigh, or max
 
 [compaction]
-auto = true                   # summarize older messages when the context is nearly full
+auto = true                   # summarize older messages when the context is nearly full, or large with an expired prompt cache
 # model = "anthropic/claude-haiku-5-5"   # optional: model that writes the summaries (default: the active model)
 
 # Named providers. None exist until you add one: `mot login` creates the entry for you. The name is the <provider>

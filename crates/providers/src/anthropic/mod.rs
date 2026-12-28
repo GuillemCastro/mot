@@ -440,6 +440,11 @@ impl Provider for AnthropicProvider {
         &self.id
     }
 
+    /// Requests ask for the default `ephemeral` cache, which lasts 5 minutes.
+    fn cache_ttl(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(5 * 60)
+    }
+
     async fn stream(&self, request: ChatRequest<'_>) -> Result<ChunkStream, ProviderError> {
         let credentials = self.credentials().await?;
         let claude_code = credentials.is_oauth();

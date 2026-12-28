@@ -4,14 +4,14 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::compact::{self, Compaction, CompactionConfig};
 use futures_util::future::{FutureExt, Shared, join_all};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::{RwLock, oneshot};
+use tokio::sync::{RwLock, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::event::{AgentEvent, ContextSizes, EventSender};
@@ -136,7 +136,15 @@ pub enum LogEntry {
 }
 
 /// A context window that is being looked up, or the answer.
-type Window = Arc<std::sync::OnceLock<Option<u32>>>;
+type Window = watch::Receiver<Option<Option<u32>>>;
+
+/// How long a request may wait to learn the context window. Only a large
+/// conversation with a cold cache waits, and that request is slow anyway.
+const MAX_WINDOW_WAIT: Duration = Duration::from_secs(2);
+
+/// Assumed until a provider has counted a request. Code and JSON take more
+/// tokens than prose, so this is on the high side.
+const DEFAULT_TOKENS_PER_BYTE: f64 = 1.0 / 3.0;
 
 /// One conversation's agent. It owns the conversation's identity: the
 /// `SessionId` is fixed at construction, sent with every request, and is what
@@ -150,6 +158,10 @@ pub struct AgentLoop {
     settings: StdRwLock<Arc<RuntimeSettings>>,
     /// Context window of the model used last.
     window: std::sync::Mutex<Option<(ModelRef, Window)>>,
+    /// Model and time of the last request that may have left a warm cache.
+    last_request: std::sync::Mutex<Option<(ModelRef, SystemTime)>>,
+    /// As measured on the last request a provider counted.
+    tokens_per_byte: std::sync::Mutex<f64>,
 }
 
 /// Byte sizes of the parts of a request, for usage breakdowns.
@@ -204,6 +216,8 @@ impl AgentLoop {
             config,
             settings: StdRwLock::new(Arc::new(settings)),
             window: std::sync::Mutex::default(),
+            last_request: std::sync::Mutex::default(),
+            tokens_per_byte: std::sync::Mutex::new(DEFAULT_TOKENS_PER_BYTE),
         }
     }
 
@@ -324,8 +338,7 @@ impl AgentLoop {
         self.emit(AgentEvent::CompactionStarted);
         let (compaction, usage) = self.summarize(history, focus, cancel).await?;
         let specs = self.registry.read().await.specs();
-        let sizes = |h: &[Message]| context_sizes(self.config.system.as_deref(), &specs, h);
-        let before = sizes(history);
+        let before = self.estimate_tokens(&specs, history);
         *history = compact::apply(std::mem::take(history), &compaction);
         if let Some(log) = log {
             // A closed log means nobody is saving.
@@ -333,7 +346,7 @@ impl AgentLoop {
         }
         self.emit(AgentEvent::CompactionFinished {
             before,
-            after: sizes(history),
+            after: self.estimate_tokens(&specs, history),
             usage,
         });
         Ok(usage)
@@ -363,16 +376,144 @@ impl AgentLoop {
         }
     }
 
+    /// Bring `history` under the limits before a request: over the hard limit
+    /// always, over the soft limit only when the cache is cold, since the whole
+    /// history is then paid for in full anyway. Eliding old tool results is
+    /// tried first. Returns false if trying again in this run is pointless.
+    async fn make_room(
+        &self,
+        history: &mut Vec<Message>,
+        model: &ModelRef,
+        specs: &[ToolSpec],
+        log: Option<&UnboundedSender<LogEntry>>,
+        total: &mut Usage,
+        cancel: &CancellationToken,
+    ) -> Result<bool, AgentError> {
+        let before = self.estimate_tokens(specs, history);
+        let plan = compact::plan(history);
+        let cold = plan.is_some()
+            && before >= compact::MIN_SOFT_SAVINGS
+            && self.cache_is_cold(model, cancel).await?;
+        let window = if cold {
+            self.wait_for_window(model, cancel).await?
+        } else {
+            self.context_window(model)
+        };
+        let Some(window) = window else {
+            return Ok(true);
+        };
+        let hard = compact::hard_limit(window as usize);
+        let soft = compact::soft_limit(window as usize);
+        let full = before >= hard;
+        if !full && !(cold && before >= soft) {
+            return Ok(true);
+        }
+
+        let mut pruned = history.clone();
+        let everything = PrunePolicy {
+            min_savings_bytes: 0,
+            ..self.config.prune
+        };
+        prune_stale_results(&mut pruned, &everything);
+        let worth_it =
+            plan.is_some_and(|p| full || self.tokens(p.replaced) >= compact::MIN_SOFT_SAVINGS);
+        if self.estimate_tokens(specs, &pruned) < soft || !worth_it {
+            *history = pruned;
+            return Ok(true);
+        }
+        // The summary is made from the full results, not the pruned ones.
+        let done = self.compact_mid_run(history, log, total, cancel).await?;
+        if !done {
+            *history = pruned;
+        }
+        Ok(!full || (done && self.estimate_tokens(specs, history) < hard))
+    }
+
+    fn tokens(&self, bytes: usize) -> usize {
+        let ratio = *self
+            .tokens_per_byte
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (bytes as f64 * ratio) as usize
+    }
+
+    /// Estimated size of a request with `history`.
+    fn estimate_tokens(&self, specs: &[ToolSpec], history: &[Message]) -> usize {
+        self.tokens(context_sizes(self.config.system.as_deref(), specs, history).total())
+    }
+
+    /// Say when this conversation last made a request, and to which model. For
+    /// resumed sessions: without it their cache is assumed to be cold.
+    pub fn set_last_request(&self, model: ModelRef, at: SystemTime) {
+        *self
+            .last_request
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((model, at));
+    }
+
+    async fn cache_is_cold(
+        &self,
+        model: &ModelRef,
+        cancel: &CancellationToken,
+    ) -> Result<bool, AgentError> {
+        let last = self
+            .last_request
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some((_, at)) = last.filter(|(of, _)| of == model) else {
+            return Ok(true);
+        };
+        let provider = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AgentError::Cancelled),
+            p = self.providers.resolve(&model.provider) => p,
+        };
+        // Wall-clock time, so that a suspended laptop counts. A clock that went
+        // backwards, or a provider that can't be used, decides nothing.
+        Ok(match (provider, at.elapsed()) {
+            (Ok(provider), Ok(idle)) => idle > provider.cache_ttl(),
+            _ => false,
+        })
+    }
+
     /// The context window of `model`, if known by now. The first call for a
     /// model looks it up in the background, so no request waits for it.
     fn context_window(&self, model: &ModelRef) -> Option<u32> {
+        let window = self.window_lookup(model);
+        let known = *window.borrow();
+        known.flatten()
+    }
+
+    /// Like `context_window`, but gives a running lookup a moment to finish.
+    async fn wait_for_window(
+        &self,
+        model: &ModelRef,
+        cancel: &CancellationToken,
+    ) -> Result<Option<u32>, AgentError> {
+        let mut window = self.window_lookup(model);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(AgentError::Cancelled),
+            found = tokio::time::timeout(MAX_WINDOW_WAIT, window.wait_for(Option::is_some)) => {
+                Ok(found.ok().and_then(Result::ok).and_then(|w| w.flatten()))
+            }
+        }
+    }
+
+    fn window_lookup(&self, model: &ModelRef) -> Window {
         let mut current = self.window.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((of, window)) = &*current
             && of == model
         {
-            return window.get().copied().flatten();
+            // A lookup that ended without an answer (not signed in, say) is
+            // made again.
+            let failed = window.borrow().is_none() && window.has_changed().is_err();
+            if !failed {
+                return window.clone();
+            }
         }
-        let window = Window::default();
+        let (found, window) = watch::channel(None);
         *current = Some((model.clone(), window.clone()));
         let (providers, model) = (self.providers.clone(), model.clone());
         tokio::spawn(async move {
@@ -380,10 +521,10 @@ impl AgentLoop {
                 return;
             };
             let models = provider.list_models().await.unwrap_or_default();
-            let found = models.into_iter().find(|m| m.id == model.model);
-            let _ = window.set(found.and_then(|m| m.context_window));
+            let info = models.into_iter().find(|m| m.id == model.model);
+            let _ = found.send(Some(info.and_then(|m| m.context_window)));
         });
-        None
+        window
     }
 
     async fn summarize(
@@ -477,8 +618,6 @@ impl AgentLoop {
             history.push(message);
         };
         let mut auto = self.config.compaction.as_ref().is_some_and(|c| c.auto);
-        // Tokens the provider counted, and how many messages they cover.
-        let mut measured: Option<(usize, usize)> = None;
         let mut recovered = false;
 
         loop {
@@ -488,40 +627,22 @@ impl AgentLoop {
             turns += 1;
             let turn_began = std::time::Instant::now();
 
-            // Old tool results the model no longer needs only cost tokens.
-            if prune_stale_results(history, &self.config.prune) > 0 {
-                measured = None;
-            }
-
             // Re-read each turn so tools registered mid-run become visible.
             let specs = self.registry.read().await.specs();
             // One snapshot per turn: model and thinking can't change halfway
             // through building a request.
             let settings = self.settings();
-            let tokens = |history: &[Message], measured| match measured {
-                Some((tokens, len)) => {
-                    tokens + history[len..].iter().map(compact::size).sum::<usize>() / 4
-                }
-                None => context_sizes(self.config.system.as_deref(), &specs, history).total() / 4,
-            };
-            if auto
-                && let Some(window) = self.context_window(&settings.model)
-                && let limit = compact::hard_limit(window as usize)
-                && tokens(history, measured) >= limit
-                && compact::plan(history).is_some()
-            {
-                let done = self
-                    .compact_mid_run(history, log, &mut total, cancel)
+            if auto {
+                auto = self
+                    .make_room(history, &settings.model, &specs, log, &mut total, cancel)
                     .await?;
-                if done {
-                    measured = None;
-                }
-                // Trying again every turn would not go better.
-                auto = done && tokens(history, measured) < limit;
             }
+            // Old tool results the model no longer needs only cost tokens.
+            prune_stale_results(history, &self.config.prune);
+            let context = context_sizes(self.config.system.as_deref(), &specs, history);
             self.emit(AgentEvent::TurnStarted {
                 turn: turns,
-                context: context_sizes(self.config.system.as_deref(), &specs, history),
+                context,
             });
             // The provider is fixed for this request: a settings change from here
             // on applies from the next turn.
@@ -542,6 +663,7 @@ impl AgentLoop {
             self.emit(AgentEvent::RequestSent {
                 harness: turn_began.elapsed(),
             });
+            let sent_at = SystemTime::now();
             let turn = match self.respond(provider.as_ref(), request, true, cancel).await {
                 // The window was unknown or the estimate was off.
                 Err(AgentError::Provider(ProviderError::ContextOverflow(_)))
@@ -556,26 +678,28 @@ impl AgentLoop {
                             "the conversation no longer fits the model",
                         ));
                     }
-                    measured = None;
                     continue;
                 }
                 turn => turn?,
             };
             recovered = false;
+            self.set_last_request(settings.model.clone(), sent_at);
 
             total.add(&turn.usage);
             if !turn.blocks.is_empty() {
                 record(history, Message::assistant(turn.blocks));
             }
             let u = &turn.usage;
-            let counted = [
-                u.input_tokens,
-                u.cache_read_tokens,
-                u.cache_write_tokens,
-                u.output_tokens,
-            ];
-            let counted: usize = counted.iter().map(|n| *n as usize).sum();
-            measured = (counted > 0).then_some((counted, history.len()));
+            let counted = [u.input_tokens, u.cache_read_tokens, u.cache_write_tokens];
+            let counted: f64 = counted.iter().map(|n| f64::from(*n)).sum();
+            if counted > 0.0 {
+                // Bounded, so that one odd report can't disable the limits.
+                *self
+                    .tokens_per_byte
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) =
+                    (counted / context.total().max(1) as f64).clamp(0.2, 1.0);
+            }
 
             if turn.calls.is_empty() {
                 self.emit(AgentEvent::TurnCompleted { usage: turn.usage });
@@ -1158,7 +1282,7 @@ mod tests {
                 AgentEvent::CompactionStarted,
                 AgentEvent::CompactionFinished { before, after, .. },
                 AgentEvent::RunFinished
-            ] if after.total() < before.total()
+            ] if after < before
         ));
     }
 
@@ -1183,8 +1307,17 @@ mod tests {
                 return Err(ProviderError::ContextOverflow("too long".into()));
             }
             let text = if summary { "gist" } else { "answer" };
-            let chunk = StreamChunk::TextDelta(text.into());
-            Ok(Box::pin(futures_util::stream::iter([Ok(chunk)])))
+            // One token per byte.
+            let bytes: usize = r.messages.iter().map(compact::size).sum();
+            let usage = Usage {
+                input_tokens: bytes as u32,
+                ..Usage::default()
+            };
+            let chunks = [
+                StreamChunk::TextDelta(text.into()),
+                StreamChunk::Usage(usage),
+            ];
+            Ok(Box::pin(futures_util::stream::iter(chunks.map(Ok))))
         }
         async fn list_models(&self) -> Result<Vec<crate::ModelInfo>, ProviderError> {
             Ok(vec![crate::ModelInfo {
@@ -1195,6 +1328,22 @@ mod tests {
                 max_output_tokens: None,
             }])
         }
+    }
+
+    fn limited_agent(limit: usize, window: Option<u32>, auto: bool) -> (AgentLoop, Arc<Limited>) {
+        let provider = Arc::new(Limited {
+            limit,
+            window,
+            seen: Mutex::default(),
+        });
+        let settings = RuntimeSettings::new(model("p", "m"));
+        let (mut agent, _) = agent_over(Fixed::default().with("p", provider.clone()), settings);
+        agent.config.compaction = Some(CompactionConfig {
+            prompt: "summarize".into(),
+            model: None,
+            auto,
+        });
+        (agent, provider)
     }
 
     /// Run `history` to the end; returns the requests made and the log.
@@ -1208,39 +1357,110 @@ mod tests {
         Vec<(bool, bool)>,
         Vec<LogEntry>,
     ) {
-        let provider = Arc::new(Limited {
-            limit,
-            window,
-            seen: Mutex::default(),
-        });
-        let settings = RuntimeSettings::new(model("p", "m"));
-        let (mut agent, _rx) = agent_over(Fixed::default().with("p", provider.clone()), settings);
-        agent.config.compaction = Some(CompactionConfig {
-            prompt: "summarize".into(),
-            model: None,
-            auto,
-        });
+        let (agent, provider) = limited_agent(limit, window, auto);
+        let cancel = CancellationToken::new();
         // Let the background lookup finish, as it would during a first turn.
-        agent.context_window(&model("p", "m"));
-        while agent
-            .window
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .1
-            .get()
-            .is_none()
-        {
-            tokio::task::yield_now().await;
-        }
+        agent
+            .wait_for_window(&model("p", "m"), &cancel)
+            .await
+            .unwrap();
         let (log, mut logged) = mpsc::unbounded_channel();
-        let result = agent
-            .run_logged(history, &log, &CancellationToken::new())
-            .await;
+        let result = agent.run_logged(history, &log, &cancel).await;
         let logged = std::iter::from_fn(|| logged.try_recv().ok()).collect();
         let seen = provider.seen.lock().unwrap().clone();
         (result, seen, logged)
+    }
+
+    /// About 75k tokens: over the soft limit of a 100k window, under the hard one.
+    fn large_history() -> Vec<Message> {
+        let mut history = unanswered_history();
+        history[1] = Message::user("x".repeat(225_000));
+        history
+    }
+
+    #[tokio::test]
+    async fn a_large_context_is_compacted_only_when_the_cache_is_cold() {
+        let hours_ago = |h: u64| SystemTime::now() - Duration::from_secs(h * 3600);
+        for (last, compacts) in [
+            (None, true),
+            (Some(("m", hours_ago(0))), false),
+            (Some(("m", hours_ago(2))), true),
+            (Some(("other", hours_ago(0))), true),
+        ] {
+            // The window is not known beforehand, as after a resume.
+            let (agent, provider) = limited_agent(usize::MAX, Some(100_000), true);
+            if let Some((name, at)) = last {
+                agent.set_last_request(model("p", name), at);
+            }
+            let mut history = large_history();
+            let cancel = CancellationToken::new();
+            agent.run(&mut history, &cancel).await.unwrap();
+            let expected: &[_] = if compacts {
+                &[(true, true), (false, true)]
+            } else {
+                &[(false, true)]
+            };
+            assert_eq!(*provider.seen.lock().unwrap(), expected, "{last:?}");
+
+            // The request just made left a warm cache.
+            assert!(
+                !agent
+                    .cache_is_cold(&model("p", "m"), &cancel)
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cold_context_is_pruned_without_a_summary_when_that_is_enough() {
+        let mut history = vec![Message::user("go")];
+        // Too little to prune while the cache is warm.
+        for (id, bytes) in [("1", 75_000), ("2", 150_000)] {
+            history.push(Message::assistant(vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: "t".into(),
+                input: json!({}),
+            }]));
+            history.push(Message::new(
+                Role::Tool,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: id.into(),
+                    output: "x".repeat(bytes),
+                    is_error: false,
+                    images: Vec::new(),
+                }],
+            ));
+        }
+        history.push(Message::text(Role::Assistant, "done"));
+        history.push(Message::user("next"));
+        let (result, seen, log) = run_limited(usize::MAX, Some(100_000), true, &mut history).await;
+        result.unwrap();
+        assert_eq!(seen, [(false, true)]);
+        assert!(matches!(&log[..], [LogEntry::Message(_)]));
+        assert!(compact::size(&history[2]) < 200);
+        assert_eq!(compact::size(&history[4]), 150_000);
+    }
+
+    #[tokio::test]
+    async fn the_size_estimate_learns_from_what_the_provider_counts() {
+        let (agent, provider) = limited_agent(usize::MAX, Some(40_000), true);
+        agent.set_last_request(model("p", "m"), SystemTime::now());
+        let cancel = CancellationToken::new();
+        agent
+            .wait_for_window(&model("p", "m"), &cancel)
+            .await
+            .unwrap();
+        // 30k bytes look like 10k tokens, but this provider counts 30k.
+        let mut history = unanswered_history();
+        history[1] = Message::user("x".repeat(30_000));
+        agent.run(&mut history, &cancel).await.unwrap();
+        history.push(Message::user("more"));
+        agent.run(&mut history, &cancel).await.unwrap();
+        assert_eq!(
+            *provider.seen.lock().unwrap(),
+            [(false, true), (true, true), (false, true)]
+        );
     }
 
     fn unanswered_history() -> Vec<Message> {
