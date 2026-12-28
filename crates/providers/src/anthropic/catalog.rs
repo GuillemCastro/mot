@@ -18,6 +18,22 @@ pub(super) struct Model {
 /// Newest first.
 pub(super) const MODELS: &[Model] = &[
     Model {
+        id: "claude-opus-5-6",
+        name: "Claude Opus 5.6",
+        context: 1000000,
+        max_output: 128000,
+        efforts: &[E::Low, E::Medium, E::High, E::XHigh, E::Max],
+        listed: true,
+    },
+    Model {
+        id: "claude-sonnet-5-6",
+        name: "Claude Sonnet 5.6",
+        context: 1000000,
+        max_output: 128000,
+        efforts: &[E::Low, E::Medium, E::High, E::XHigh, E::Max],
+        listed: true,
+    },
+    Model {
         id: "claude-fable-5-2",
         name: "Claude Fable 5.2",
         context: 1000000,
