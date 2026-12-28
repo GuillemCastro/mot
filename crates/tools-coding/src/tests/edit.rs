@@ -25,8 +25,7 @@ async fn replaces_a_multi_line_range_and_returns_a_diff_with_fresh_anchors() {
         &dir,
         json!({
             "path": "f.txt",
-            "start_anchor": a(2, "b"),
-            "end_anchor": a(4, "d"),
+            "anchors": [a(2, "b"), a(3, "c"), a(4, "d")],
             "replacement": "X\nY"
         }),
     )
@@ -49,11 +48,11 @@ async fn replaces_a_multi_line_range_and_returns_a_diff_with_fresh_anchors() {
 }
 
 #[tokio::test]
-async fn single_line_edit_defaults_end_anchor_to_start() {
+async fn one_anchor_edits_one_line() {
     let dir = tree(&[("f.txt", "one\ntwo\nthree\n")]);
     let out = edit(
         &dir,
-        json!({"path": "f.txt", "start_anchor": a(2, "two"), "replacement": "TWO"}),
+        json!({"path": "f.txt", "anchors": [a(2, "two")], "replacement": "TWO"}),
     )
     .await
     .unwrap();
@@ -68,7 +67,7 @@ async fn result_anchors_neighbours_with_post_edit_line_numbers() {
     let dir = tree(&[("f.txt", "a\nb\nc\nd\ne\nf\n")]);
     let out = edit(
         &dir,
-        json!({"path": "f.txt", "start_anchor": a(2, "b"), "end_anchor": a(3, "c"), "replacement": "X"}),
+        json!({"path": "f.txt", "anchors": [a(2, "b"), a(3, "c")], "replacement": "X"}),
     )
     .await
     .unwrap();
@@ -87,7 +86,7 @@ async fn deleting_lines_still_returns_neighbour_anchors() {
     let dir = tree(&[("f.txt", "a\nb\nc\n")]);
     let out = edit(
         &dir,
-        json!({"path": "f.txt", "start_anchor": a(2, "b"), "replacement": ""}),
+        json!({"path": "f.txt", "anchors": [a(2, "b")], "replacement": ""}),
     )
     .await
     .unwrap();
@@ -105,17 +104,14 @@ async fn stale_hash_is_rejected_without_touching_disk_and_returns_fresh_anchors(
     let msg = err_text(
         edit(
             &dir,
-            json!({"path": "f.txt", "start_anchor": stale, "replacement": "nope"}),
+            json!({"path": "f.txt", "anchors": [stale], "replacement": "nope"}),
         )
         .await,
     );
 
     assert_eq!(read_disk(&dir, "f.txt"), before, "disk must be untouched");
     assert!(msg.contains("No changes were made"), "{msg}");
-    assert!(
-        msg.contains(&format!("start_anchor {stale} is stale")),
-        "{msg}"
-    );
+    assert!(msg.contains(&format!("anchor {stale} is stale")), "{msg}");
     // The current lines, with their updated anchors, come back in the error.
     let fresh = a(2, "BETA CHANGED");
     assert!(msg.contains(&format!("{fresh} | BETA CHANGED")), "{msg}");
@@ -125,7 +121,7 @@ async fn stale_hash_is_rejected_without_touching_disk_and_returns_fresh_anchors(
     // One-turn self-correction: retry with the anchor from the error.
     edit(
         &dir,
-        json!({"path": "f.txt", "start_anchor": fresh, "replacement": "fixed"}),
+        json!({"path": "f.txt", "anchors": [fresh], "replacement": "fixed"}),
     )
     .await
     .unwrap();
@@ -133,7 +129,7 @@ async fn stale_hash_is_rejected_without_touching_disk_and_returns_fresh_anchors(
 }
 
 #[tokio::test]
-async fn stale_end_anchor_alone_blocks_the_whole_edit() {
+async fn stale_last_anchor_alone_blocks_the_whole_edit() {
     let dir = tree(&[("f.txt", "a\nb\nc\nd\n")]);
     let before = read_disk(&dir, "f.txt");
     let msg = err_text(
@@ -141,8 +137,7 @@ async fn stale_end_anchor_alone_blocks_the_whole_edit() {
             &dir,
             json!({
                 "path": "f.txt",
-                "start_anchor": a(1, "a"),
-                "end_anchor": a(3, "WRONG"),
+                "anchors": [a(1, "a"), a(2, "b"), a(3, "WRONG")],
                 "replacement": "x"
             }),
         )
@@ -150,10 +145,14 @@ async fn stale_end_anchor_alone_blocks_the_whole_edit() {
     );
     assert_eq!(read_disk(&dir, "f.txt"), before);
     assert!(
-        msg.contains("end_anchor") && msg.contains("is stale"),
+        msg.contains(&format!("anchor {} is stale", a(3, "WRONG"))),
         "{msg}"
     );
-    assert!(!msg.contains("start_anchor"), "start was valid: {msg}");
+    assert_eq!(
+        msg.matches("is stale").count(),
+        1,
+        "others were valid: {msg}"
+    );
     assert!(msg.contains(&format!("{} | c", a(3, "c"))), "{msg}");
 }
 
@@ -166,7 +165,7 @@ async fn line_shift_makes_the_old_anchor_stale() {
     let msg = err_text(
         edit(
             &dir,
-            json!({"path": "f.txt", "start_anchor": old, "replacement": "x"}),
+            json!({"path": "f.txt", "anchors": [old], "replacement": "x"}),
         )
         .await,
     );
@@ -183,7 +182,7 @@ async fn out_of_range_line_is_rejected_with_the_file_tail() {
     let msg = err_text(
         edit(
             &dir,
-            json!({"path": "f.txt", "start_anchor": "99:abcd", "replacement": "x"}),
+            json!({"path": "f.txt", "anchors": ["99:abcd"], "replacement": "x"}),
         )
         .await,
     );
@@ -202,7 +201,7 @@ async fn insert_after_adds_lines_and_removes_nothing() {
         &dir,
         json!({
             "path": "f.txt",
-            "start_anchor": a(2, "b"),
+            "anchors": [a(2, "b")],
             "replacement": "b2\nb3",
             "insert_after": true
         }),
@@ -222,8 +221,7 @@ async fn empty_replacement_deletes_the_range() {
         &dir,
         json!({
             "path": "f.txt",
-            "start_anchor": a(2, "b"),
-            "end_anchor": a(3, "c"),
+            "anchors": [a(2, "b"), a(3, "c")],
             "replacement": ""
         }),
     )
@@ -238,14 +236,14 @@ async fn blank_line_replacement_and_trailing_newline_are_distinguished() {
     // "\n" is one empty line; "x\n" is just "x".
     edit(
         &dir,
-        json!({"path": "f.txt", "start_anchor": a(2, "b"), "replacement": "\n"}),
+        json!({"path": "f.txt", "anchors": [a(2, "b")], "replacement": "\n"}),
     )
     .await
     .unwrap();
     assert_eq!(read_disk(&dir, "f.txt"), b"a\n\nc\n");
     edit(
         &dir,
-        json!({"path": "f.txt", "start_anchor": a(2, ""), "replacement": "x\n"}),
+        json!({"path": "f.txt", "anchors": [a(2, "")], "replacement": "x\n"}),
     )
     .await
     .unwrap();
@@ -259,7 +257,7 @@ async fn crlf_files_keep_crlf_and_missing_final_newline_is_preserved() {
 
     edit(
         &dir,
-        json!({"path": "w.txt", "start_anchor": a(2, "b"), "replacement": "B1\nB2"}),
+        json!({"path": "w.txt", "anchors": [a(2, "b")], "replacement": "B1\nB2"}),
     )
     .await
     .unwrap();
@@ -268,7 +266,7 @@ async fn crlf_files_keep_crlf_and_missing_final_newline_is_preserved() {
     // Replacing the unterminated last line keeps it unterminated.
     edit(
         &dir,
-        json!({"path": "w.txt", "start_anchor": a(4, "c"), "replacement": "C"}),
+        json!({"path": "w.txt", "anchors": [a(4, "c")], "replacement": "C"}),
     )
     .await
     .unwrap();
@@ -277,7 +275,7 @@ async fn crlf_files_keep_crlf_and_missing_final_newline_is_preserved() {
     // Inserting after it adds the separator but no trailing newline.
     edit(
         &dir,
-        json!({"path": "w.txt", "start_anchor": a(4, "C"), "replacement": "D", "insert_after": true}),
+        json!({"path": "w.txt", "anchors": [a(4, "C")], "replacement": "D", "insert_after": true}),
     )
     .await
     .unwrap();
@@ -289,7 +287,7 @@ async fn identical_replacement_is_reported_as_no_change() {
     let dir = tree(&[("f.txt", "a\nb\n")]);
     let out = edit(
         &dir,
-        json!({"path": "f.txt", "start_anchor": a(1, "a"), "replacement": "a"}),
+        json!({"path": "f.txt", "anchors": [a(1, "a")], "replacement": "a"}),
     )
     .await
     .unwrap();
@@ -299,20 +297,41 @@ async fn identical_replacement_is_reported_as_no_change() {
 #[tokio::test]
 async fn malformed_anchors_and_ranges_are_invalid_input() {
     let dir = tree(&[("f.txt", "a\nb\nc\n")]);
-    for (start, end, want) in [
-        ("12", None, "line:hash"),
-        ("0:abcd", None, "line:hash"),
-        ("1:zzzz", None, "line:hash"),
-        ("1:abc", None, "line:hash"),
-        (&*a(3, "c"), Some(a(1, "a")), "before start_anchor"),
+    let (l1, l2, l3) = (a(1, "a"), a(2, "b"), a(3, "c"));
+    for (anchors, want) in [
+        (json!(["12"]), "line:hash"),
+        (json!(["0:abcd"]), "line:hash"),
+        (json!(["1:zzzz"]), "line:hash"),
+        (json!(["1:abc"]), "line:hash"),
+        (json!([]), "at least one"),
+        // Skipped, reversed and repeated lines.
+        (
+            json!([l1, l3]),
+            "line 1 is followed by line 3. Read any lines",
+        ),
+        (json!([l2, l1]), "line 2 is followed by line 1"),
+        (json!([l1, l1]), "line 1 is followed by line 1"),
     ] {
-        let mut input = json!({"path": "f.txt", "start_anchor": start, "replacement": "x"});
-        if let Some(e) = end {
-            input["end_anchor"] = json!(e);
-        }
+        let input = json!({"path": "f.txt", "anchors": anchors, "replacement": "x"});
         let msg = err_text(edit(&dir, input).await);
-        assert!(msg.contains(want), "{start}: {msg}");
+        assert!(msg.contains(want), "{anchors}: {msg}");
+        // Re-reading only helps when lines were skipped.
+        assert_eq!(
+            msg.contains("Read any lines"),
+            want.contains("Read any lines"),
+            "{anchors}: {msg}"
+        );
     }
+    // The old field names must not be silently ignored.
+    let input = json!({"path": "f.txt", "anchors": [l1], "end_anchor": l3, "replacement": "x"});
+    let msg = err_text(edit(&dir, input).await);
+    assert!(msg.contains("end_anchor"), "{msg}");
+
+    let input = json!({
+        "path": "f.txt", "anchors": [l1, l2], "replacement": "x", "insert_after": true
+    });
+    let msg = err_text(edit(&dir, input).await);
+    assert!(msg.contains("insert_after takes one anchor"), "{msg}");
     assert_eq!(read_disk(&dir, "f.txt"), b"a\nb\nc\n");
 }
 
@@ -322,7 +341,7 @@ async fn pasted_read_line_is_accepted_as_an_anchor() {
     let pasted = format!("{} | b", a(2, "b"));
     edit(
         &dir,
-        json!({"path": "f.txt", "start_anchor": pasted, "replacement": "B"}),
+        json!({"path": "f.txt", "anchors": [pasted], "replacement": "B"}),
     )
     .await
     .unwrap();
@@ -337,7 +356,7 @@ async fn missing_binary_and_escaping_paths_are_rejected() {
     let msg = err_text(
         edit(
             &dir,
-            json!({"path": "nope.txt", "start_anchor": "1:abcd", "replacement": "x"}),
+            json!({"path": "nope.txt", "anchors": ["1:abcd"], "replacement": "x"}),
         )
         .await,
     );
@@ -345,7 +364,7 @@ async fn missing_binary_and_escaping_paths_are_rejected() {
     let msg = err_text(
         edit(
             &dir,
-            json!({"path": "b.bin", "start_anchor": "1:abcd", "replacement": "x"}),
+            json!({"path": "b.bin", "anchors": ["1:abcd"], "replacement": "x"}),
         )
         .await,
     );
@@ -353,7 +372,7 @@ async fn missing_binary_and_escaping_paths_are_rejected() {
     let msg = err_text(
         edit(
             &dir,
-            json!({"path": "../x.txt", "start_anchor": "1:abcd", "replacement": "x"}),
+            json!({"path": "../x.txt", "anchors": ["1:abcd"], "replacement": "x"}),
         )
         .await,
     );
@@ -370,7 +389,7 @@ async fn edit_is_atomic_and_keeps_permissions() {
 
     edit(
         &dir,
-        json!({"path": "run.sh", "start_anchor": a(2, "echo hi"), "replacement": "echo bye"}),
+        json!({"path": "run.sh", "anchors": [a(2, "echo hi")], "replacement": "echo bye"}),
     )
     .await
     .unwrap();
@@ -384,4 +403,66 @@ async fn edit_is_atomic_and_keeps_permissions() {
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(names, ["run.sh"], "no temp files left behind");
+}
+
+const SNAPSHOT: &str = "header\nunique-start\nold-middle\nunique-end\nfooter\n";
+
+/// Edit of lines 2-4 of `SNAPSHOT`, as a model that read it would send it.
+fn range_edit(replacement: &str) -> Value {
+    json!({
+        "path": "f.txt",
+        "anchors": [a(2, "unique-start"), a(3, "old-middle"), a(4, "unique-end")],
+        "replacement": replacement
+    })
+}
+
+#[tokio::test]
+async fn interior_change_rejects_replacement_and_deletion_without_touching_disk() {
+    let changed = SNAPSHOT.replace("old-middle", "human-change");
+    for replacement in ["agent-change", ""] {
+        let dir = tree(&[("f.txt", changed.as_str())]);
+        let msg = err_text(edit(&dir, range_edit(replacement)).await);
+
+        assert_eq!(read_disk(&dir, "f.txt"), changed.as_bytes());
+        assert!(msg.contains("No changes were made"), "{msg}");
+        let stale = a(3, "old-middle");
+        assert!(msg.contains(&format!("anchor {stale} is stale")), "{msg}");
+        for (n, l) in [(2, "unique-start"), (3, "human-change"), (4, "unique-end")] {
+            assert!(msg.contains(&format!("{} | {l}", a(n, l))), "{msg}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unchanged_range_is_editable() {
+    let dir = tree(&[("f.txt", SNAPSHOT)]);
+    edit(&dir, range_edit("agent-change")).await.unwrap();
+    assert_eq!(read_disk(&dir, "f.txt"), b"header\nagent-change\nfooter\n");
+}
+
+#[tokio::test]
+async fn rejection_shows_the_whole_range_but_lists_few_stale_anchors() {
+    let file: String = (1..=30).map(|n| format!("new {n}\n")).collect();
+    let dir = tree(&[("f.txt", file.as_str())]);
+    let anchors: Vec<_> = (5..=25).map(|n| a(n, &format!("old {n}"))).collect();
+    let input = json!({"path": "f.txt", "anchors": anchors, "replacement": "x"});
+    let msg = err_text(edit(&dir, input).await);
+
+    assert_eq!(read_disk(&dir, "f.txt"), file.as_bytes());
+    assert_eq!(msg.matches("is stale").count(), 5, "{msg}");
+    assert!(msg.contains("16 more anchors"), "{msg}");
+    for n in 5..=25 {
+        let l = format!("new {n}");
+        assert!(msg.contains(&format!("{} | {l}\n", a(n, &l))), "{msg}");
+    }
+}
+
+#[tokio::test]
+async fn multi_line_edit_covers_invalid_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("f.txt"), b"a\n\xe9\nc\nd\n").unwrap();
+    let anchors = [a(1, "a"), anchor(2, b"\xe9"), a(3, "c")];
+    let input = json!({"path": "f.txt", "anchors": anchors, "replacement": "x"});
+    edit(&dir, input).await.unwrap();
+    assert_eq!(read_disk(&dir, "f.txt"), b"x\nd\n");
 }

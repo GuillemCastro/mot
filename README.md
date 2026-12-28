@@ -230,7 +230,7 @@ auth = "none"                              # the server takes no key
 | Tool | Parameters | Notes |
 |---|---|---|
 | `read` | `path`, `offset` (1-indexed), `limit` (default 500, max 10000) | Lines as `<line>:<hash> \| <content>` |
-| `edit` | `path`, `start_anchor`, `end_anchor`, `replacement` | Anchors are `line:hash`, verified against disk before writing. Empty `replacement` deletes the range |
+| `edit` | `path`, `anchors`, `replacement`, `insert_after` | Anchors are `line:hash`, verified against disk before writing. Pass one for every line to replace, so a change anywhere in the range is caught. Empty `replacement` deletes the lines |
 | `write` | `path`, `content` | Creates or atomically overwrites a file |
 | `bash` | `command`, `timeout_secs` (max 3600) | Own process group, stdout and stderr interleaved, Unix only |
 | `grep` | `pattern`, `path`, `glob`, `case_sensitive` | In-process regex search, output carries edit-ready anchors |
