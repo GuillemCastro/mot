@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use mot_core::{ModelInfo, ModelRef, ModelRefError, Provider, ProviderError, ProviderResolver};
+use mot_providers::ModelOverride;
 use mot_providers::anthropic::AnthropicProvider;
 use mot_providers::credentials::{env_vars, normalize_provider};
-use mot_providers::openai::{self, ModelOverride, OpenAiProvider};
+use mot_providers::openai::{self, OpenAiProvider};
 use mot_providers::{AuthFlow, AuthStatus, ConfiguredProvider, CredentialStore};
 
 use crate::config::{AuthMode, Kind, ModelConfig, ProviderConfig, WireApi};
@@ -373,6 +374,9 @@ fn build(name: &str, spec: &ProviderConfig, store: CredentialStore) -> Built {
             }
             if let Some(url) = &spec.base_url {
                 p = p.with_base_url(url);
+            }
+            if !spec.models.is_empty() {
+                p = p.with_model_overrides(model_overrides(&spec.models));
             }
             Built::Anthropic(Arc::new(p))
         }

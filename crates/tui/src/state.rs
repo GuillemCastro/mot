@@ -483,6 +483,7 @@ impl AppState {
         match event {
             AgentEvent::TurnStarted { context, .. } => {
                 self.busy = true;
+                self.compacting = false; // also after a failed compaction
                 self.stats.turn_started(context);
             }
             AgentEvent::RequestSent { harness } => self.stats.request_sent(harness),

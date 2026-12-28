@@ -28,10 +28,30 @@ pub(crate) async fn send(rb: reqwest::RequestBuilder) -> Result<reqwest::Respons
             retry_after,
         });
     }
+    let message = api_error_message(&text);
+    if status == 413 || (status == 400 && is_context_overflow(&text)) {
+        return Err(ProviderError::ContextOverflow(message));
+    }
     Err(ProviderError::Api {
         status: status.as_u16(),
-        message: api_error_message(&text),
+        message,
     })
+}
+
+/// Whether an error says the input is over the model's limit. There is no
+/// common error code, so this knows the wording of the servers `mot` talks to.
+pub(crate) fn is_context_overflow(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "context_length_exceeded",
+        "prompt is too long",
+        "maximum context length",
+        "exceeds the context window",
+        "exceed context limit",
+        "exceeds the available context size",
+    ]
+    .iter()
+    .any(|known| text.contains(known))
 }
 
 /// `retry-after-ms` (OpenAI) or `retry-after` in seconds. The HTTP date form is
@@ -90,6 +110,25 @@ pub(crate) fn api_error_message(body: &str) -> String {
             None => error.message,
         },
         Err(_) => body.trim().chars().take(500).collect(),
+    }
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::is_context_overflow;
+
+    #[test]
+    fn overflow_wording_is_told_apart_from_other_bad_requests() {
+        for text in [
+            "prompt is too long: 210000 tokens > 200000 maximum",
+            r#"{"error":{"code":"context_length_exceeded","message":"x"}}"#,
+            "This model's maximum context length is 8192 tokens.",
+            "the request exceeds the available context size",
+        ] {
+            assert!(is_context_overflow(text), "{text}");
+        }
+        assert!(!is_context_overflow("max_tokens: must be at least 1"));
+        assert!(!is_context_overflow("Unsupported value: 'max'."));
     }
 }
 

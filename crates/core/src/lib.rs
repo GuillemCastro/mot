@@ -16,7 +16,8 @@ pub mod session;
 pub mod tool;
 
 pub use agent::{
-    AgentConfig, AgentError, AgentLoop, DEFAULT_MAX_PARALLEL_TOOLS, RunSummary, RuntimeSettings,
+    AgentConfig, AgentError, AgentLoop, DEFAULT_MAX_PARALLEL_TOOLS, LogEntry, RunSummary,
+    RuntimeSettings,
 };
 pub use compact::{Compaction, CompactionConfig};
 pub use event::{AgentEvent, ContextSizes, EventSender};

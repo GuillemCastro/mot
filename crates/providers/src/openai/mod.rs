@@ -31,8 +31,7 @@ use mot_core::{ChatRequest, ChunkStream, ModelInfo, Provider, ProviderError};
 
 use crate::credentials::{self, CredentialStore, StoredCredential};
 use crate::http::{error_chain, send};
-
-pub use models::ModelOverride;
+use crate::overrides::{ModelOverride, merge};
 
 /// Account name of the built-in login in the credential store.
 pub const PROVIDER_ID: &str = "openai";
@@ -252,7 +251,7 @@ impl OpenAiProvider {
     /// catalog on the official endpoint, plus configured models. Other ids
     /// can be typed.
     pub fn builtin_models(&self) -> Vec<ModelInfo> {
-        models::merge(self.catalog_models(), &self.overrides, &self.id)
+        merge(self.catalog_models(), &self.overrides, &self.id)
     }
 
     /// Whether [`fetch_models`](Self::fetch_models) asks a server: custom
@@ -285,7 +284,7 @@ impl OpenAiProvider {
             .await
             .map_err(|e| ProviderError::Request(error_chain(&e)))?;
         let listed = models::parse(&text, &self.id)?;
-        Ok(models::merge(listed, &self.overrides, &self.id))
+        Ok(merge(listed, &self.overrides, &self.id))
     }
 
     /// The ChatGPT backend's list for this account, with limits from the
@@ -331,7 +330,7 @@ impl OpenAiProvider {
                 }
             })
             .collect();
-        Ok(models::merge(models, &self.overrides, &self.id))
+        Ok(merge(models, &self.overrides, &self.id))
     }
 
     fn catalog_models(&self) -> Vec<ModelInfo> {

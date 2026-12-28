@@ -165,7 +165,8 @@ max_parallel_tools = 8        # max tool calls from one response running at once
 thinking = "off"              # reasoning effort: off, low, medium, high, xhigh, or max
 
 [compaction]
-# model = "anthropic/claude-haiku-5-5"   # optional: model that writes `/compact` summaries (default: the active model)
+auto = true                   # summarize older messages when the context is nearly full
+# model = "anthropic/claude-haiku-5-5"   # optional: model that writes the summaries (default: the active model)
 
 # Named providers. None exist until you add one: `mot login` creates the entry for you. The name is the <provider>
 # in <provider>/<model> and the keyring account, so you can have several accounts.
@@ -175,6 +176,10 @@ base_url = "https://proxy.example.com"     # optional
 api_key_env = "WORK_CLAUDE_KEY"            # optional: env var holding this provider's key/token
 web_search_model = "claude-haiku-5-5"      # optional: model for web_search/web_fetch
                                            # (default: the session model)
+
+# Optional limits for one model. They win over what the provider reports. A smaller window compacts earlier.
+[providers.work-claude.models."claude-opus-5-6"]
+context_window = 200000
 
 [providers.openai]
 kind = "openai"                            # API key from OPENAI_API_KEY, or a key or ChatGPT sign-in in the keyring

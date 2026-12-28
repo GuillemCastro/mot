@@ -86,6 +86,9 @@ pub enum ProviderError {
         /// How long the server asked to wait, when it said so.
         retry_after: Option<Duration>,
     },
+    /// The request does not fit the model's context window.
+    #[error("the conversation is too long for the model: {0}")]
+    ContextOverflow(String),
     #[error("stream error: {0}")]
     Stream(String),
     #[error("protocol violation: {0}")]

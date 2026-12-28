@@ -79,6 +79,7 @@ fn prefixed(e: ProviderError, name: &str) -> ProviderError {
     use ProviderError::*;
     match e {
         Request(m) => Request(format!("{name}: {m}")),
+        ContextOverflow(m) => ContextOverflow(format!("{name}: {m}")),
         Stream(m) => Stream(format!("{name}: {m}")),
         Protocol(m) => Protocol(format!("{name}: {m}")),
         Unsupported(m) => Unsupported(format!("{name}: {m}")),

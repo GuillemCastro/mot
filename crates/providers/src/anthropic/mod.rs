@@ -12,6 +12,7 @@ mod sse;
 mod tool_names;
 mod web;
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ pub use auth::{AuthError, Credentials};
 
 use crate::credentials::{CredentialStore, StoredCredential};
 use crate::http::{error_chain, send};
+use crate::overrides::{ModelOverride, merge};
 
 /// Account name of the Anthropic login in the credential store.
 pub(crate) const PROVIDER_ID: &str = models::PROVIDER;
@@ -76,6 +78,7 @@ pub struct AnthropicProvider {
     env_vars: Vec<String>,
     token_url: String,
     base_url: String,
+    overrides: BTreeMap<String, ModelOverride>,
     /// Built on first request so startup never pays for TLS initialization.
     client: OnceLock<reqwest::Client>,
 }
@@ -86,6 +89,7 @@ impl AnthropicProvider {
             auth: tokio::sync::Mutex::new(state),
             store,
             id: PROVIDER_ID.to_string(),
+            overrides: BTreeMap::new(),
             env_vars: crate::credentials::env_vars(PROVIDER_ID),
             token_url: oauth::TOKEN_URL.to_string(),
             base_url: DEFAULT_BASE_URL.to_string(),
@@ -194,6 +198,12 @@ impl AnthropicProvider {
     /// Override the API origin (proxies, tests). A trailing `/` is ignored.
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    /// Limits that win over what the API reports. These models are always listed.
+    pub fn with_model_overrides(mut self, overrides: BTreeMap<String, ModelOverride>) -> Self {
+        self.overrides = overrides;
         self
     }
 
@@ -404,12 +414,13 @@ impl AnthropicProvider {
         Ok(self.relabel(models))
     }
 
-    /// Models attributed to this instance, so `<provider>/<model>` ids use its name.
+    /// Models attributed to this instance, so `<provider>/<model>` ids use its
+    /// name, with configured limits applied.
     fn relabel(&self, mut models: Vec<ModelInfo>) -> Vec<ModelInfo> {
         for m in &mut models {
             m.provider = self.id.clone();
         }
-        models
+        merge(models, &self.overrides, &self.id)
     }
 
     /// Curated models used when live discovery is unavailable.
@@ -795,6 +806,27 @@ mod tests {
                 max_output_tokens: Some(128_000),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn configured_limits_win_over_the_api_and_the_built_in_list() {
+        let (base, _server) = serve_once("200 OK", "application/json", MODELS_JSON.into()).await;
+        let builtin = AnthropicProvider::fallback_models()[0].id.clone();
+        let limit = ModelOverride {
+            context_window: Some(40_000),
+            max_output_tokens: None,
+        };
+        let p = provider(Credentials::ApiKey("k".into()), &base).with_model_overrides(
+            BTreeMap::from([("claude-new".to_string(), limit), (builtin.clone(), limit)]),
+        );
+        for (models, id) in [
+            (p.fetch_models().await.unwrap(), "claude-new"),
+            (p.builtin_models(), builtin.as_str()),
+        ] {
+            let m = models.iter().find(|m| m.id == id).unwrap();
+            assert_eq!(m.context_window, Some(40_000));
+            assert!(m.max_output_tokens.is_some(), "unset limits are kept");
+        }
     }
 
     #[tokio::test]

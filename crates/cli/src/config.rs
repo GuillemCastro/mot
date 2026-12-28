@@ -164,12 +164,23 @@ impl ProviderConfig {
     }
 }
 
-/// How `/compact` summarizes a conversation.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// How long conversations are summarized.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct CompactionSettings {
+    /// Compact when the context is nearly full, not only on `/compact`.
+    pub auto: bool,
     /// `<provider>/<model>` that writes the summary. Defaults to the active model.
     pub model: Option<String>,
+}
+
+impl Default for CompactionSettings {
+    fn default() -> Self {
+        Self {
+            auto: true,
+            model: None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -281,10 +292,13 @@ mod tests {
     }
 
     #[test]
-    fn compaction_model_is_optional() {
+    fn compaction_is_automatic_unless_turned_off() {
         let c: Config = toml::from_str("[compaction]\nmodel = \"p/m\"").unwrap();
         assert_eq!(c.compaction.model.as_deref(), Some("p/m"));
-        assert_eq!(toml::from_str::<Config>("").unwrap().compaction.model, None);
+        assert!(c.compaction.auto);
+        assert!(toml::from_str::<Config>("").unwrap().compaction.auto);
+        let c: Config = toml::from_str("[compaction]\nauto = false").unwrap();
+        assert!(!c.compaction.auto);
     }
 
     #[test]
