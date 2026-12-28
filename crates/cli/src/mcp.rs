@@ -11,7 +11,8 @@ use mot_providers::{OsKeyring, SecretBackend};
 use mot_tools_mcp::{McpConfig, McpManager, SecretStore, ServerInfo, ServerStatus};
 
 use crate::browser;
-use crate::config::{data_dir, mcp_config_path};
+use crate::config::mcp_config_path;
+use crate::paths::data_dir;
 
 /// Secrets live in the OS keyring under the account `mcp:<server>`; they are
 /// kept out of the provider credential index on purpose.

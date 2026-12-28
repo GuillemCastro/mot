@@ -7,7 +7,7 @@ use mot_core::{Provider, ToolRegistry};
 use mot_tools_coding::{CodingConfig, register_coding_tools_with};
 use mot_tools_web::register_web_tools;
 
-use crate::config::data_dir;
+use crate::paths::data_dir;
 
 /// Where the agent loop saves tool output that is too long for the model.
 pub fn spill_dir() -> Option<PathBuf> {

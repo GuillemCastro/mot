@@ -37,10 +37,7 @@ pub struct Project {
 }
 
 pub fn load_project(cwd: &Path) -> Project {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
-    project(cwd, home.as_deref())
+    project(cwd, crate::paths::home_dir().as_deref())
 }
 
 fn project(cwd: &Path, home: Option<&Path>) -> Project {

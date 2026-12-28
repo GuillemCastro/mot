@@ -147,7 +147,9 @@ impl AuthService {
                     return Err(format!("{provider:?} is already set up"));
                 }
                 if self.config_path.is_none() {
-                    return Err("cannot locate config.toml (set HOME or XDG_CONFIG_HOME)".into());
+                    return Err(
+                        "cannot locate config.toml because your home directory is unknown".into(),
+                    );
                 }
                 Ok((new.kind, Some(new)))
             }

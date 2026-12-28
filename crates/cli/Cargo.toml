@@ -25,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+etcetera.workspace = true
 toml.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true

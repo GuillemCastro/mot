@@ -42,8 +42,6 @@ pub enum SessionError {
     Incomplete,
     #[error("invalid session id {0:?}")]
     InvalidId(String),
-    #[error("cannot locate data dir: neither XDG_DATA_HOME nor HOME is set")]
-    NoDataDir,
 }
 
 /// Identity of a conversation: the session file name and the provider cache key.
@@ -153,16 +151,6 @@ impl SessionStore {
     /// Store rooted at an explicit directory (created lazily).
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
-    }
-
-    /// `$XDG_DATA_HOME/mot/sessions`, else `~/.local/share/mot/sessions`.
-    pub fn default_location() -> Result<Self, SessionError> {
-        let base = match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            Some(x) => PathBuf::from(x),
-            None => PathBuf::from(std::env::var_os("HOME").ok_or(SessionError::NoDataDir)?)
-                .join(".local/share"),
-        };
-        Ok(Self::new(base.join("mot").join("sessions")))
     }
 
     pub fn dir(&self) -> &Path {

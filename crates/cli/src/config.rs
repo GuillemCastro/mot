@@ -1,6 +1,5 @@
-//! Optional `~/.config/mot/config.toml`.
+//! Optional `config.toml` in the user's config directory.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use std::collections::BTreeMap;
@@ -9,6 +8,8 @@ use std::num::NonZeroUsize;
 use anyhow::{Context, Result};
 use mot_core::{DEFAULT_MAX_PARALLEL_TOOLS, ThinkingLevel};
 use serde::Deserialize;
+
+use crate::paths::config_dir;
 
 /// Provider implementation a `[providers.<name>]` table uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -220,10 +221,7 @@ impl Default for Config {
 impl Config {
     /// Load from the default location; a missing file yields defaults.
     pub fn load() -> Result<Self> {
-        match config_path(
-            std::env::var_os("XDG_CONFIG_HOME"),
-            std::env::var_os("HOME"),
-        ) {
+        match default_path() {
             Some(path) => Self::load_from(&path),
             None => Ok(Self::default()),
         }
@@ -239,39 +237,14 @@ impl Config {
     }
 }
 
-/// `$XDG_CONFIG_HOME/mot/config.toml`, else `$HOME/.config/mot/config.toml`.
-fn config_path(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
-    let base = match xdg.filter(|v| !v.is_empty()) {
-        Some(x) => PathBuf::from(x),
-        None => PathBuf::from(home?).join(".config"),
-    };
-    Some(base.join("mot").join("config.toml"))
-}
-
 /// The default `config.toml` location.
 pub fn default_path() -> Option<PathBuf> {
-    config_path(
-        std::env::var_os("XDG_CONFIG_HOME"),
-        std::env::var_os("HOME"),
-    )
+    config_dir().map(|d| d.join("config.toml"))
 }
 
 /// `mcp.toml`, next to `config.toml`.
 pub fn mcp_config_path() -> Option<PathBuf> {
-    config_path(
-        std::env::var_os("XDG_CONFIG_HOME"),
-        std::env::var_os("HOME"),
-    )
-    .map(|p| p.with_file_name("mcp.toml"))
-}
-
-/// `$XDG_DATA_HOME/mot`, else `~/.local/share/mot`.
-pub fn data_dir() -> Option<PathBuf> {
-    let base = match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        Some(x) => PathBuf::from(x),
-        None => PathBuf::from(std::env::var_os("HOME")?).join(".local/share"),
-    };
-    Some(base.join("mot"))
+    config_dir().map(|d| d.join("mcp.toml"))
 }
 
 #[cfg(test)]
@@ -410,19 +383,6 @@ mod tests {
         std::fs::write(&bad, "max_parallel_tools = \"many\"").unwrap();
         let err = format!("{:#}", Config::load_from(&bad).unwrap_err());
         assert!(err.contains("config.toml"), "{err}");
-    }
-
-    #[test]
-    fn path_prefers_xdg_then_home() {
-        assert_eq!(
-            config_path(Some("/x".into()), Some("/h".into())),
-            Some(PathBuf::from("/x/mot/config.toml"))
-        );
-        assert_eq!(
-            config_path(Some("".into()), Some("/h".into())),
-            Some(PathBuf::from("/h/.config/mot/config.toml"))
-        );
-        assert_eq!(config_path(None, None), None);
     }
 
     #[test]

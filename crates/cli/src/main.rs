@@ -9,6 +9,7 @@ mod headless;
 mod interactive;
 mod mcp;
 mod models;
+mod paths;
 mod provider_setup;
 mod providers;
 mod runtime_state;
@@ -229,7 +230,7 @@ fn headless_mode(
 ) -> Result<ExitCode> {
     let mut config = Config::load()?;
     let providers = load_providers(&mut config)?;
-    let mut runtime_state = runtime_state::RuntimeState::load(config::data_dir());
+    let mut runtime_state = runtime_state::RuntimeState::load(paths::data_dir());
     let compaction = compaction_config(&config, &providers)?;
     let max_parallel_tools = config.max_parallel_tools;
     let (model, thinking) = resolve(
@@ -319,8 +320,12 @@ fn interactive_mode(
     }
     let mut config = Config::load()?;
     let providers = load_providers(&mut config)?;
-    let runtime_state = runtime_state::RuntimeState::load(config::data_dir());
-    let store = SessionStore::default_location().context("cannot locate the session directory")?;
+    let runtime_state = runtime_state::RuntimeState::load(paths::data_dir());
+    let store = SessionStore::new(
+        paths::data_dir()
+            .context("cannot locate your home directory")?
+            .join("sessions"),
+    );
     let resume = resume
         .map(|id| {
             let id = mot_core::SessionId::parse(&id)?;

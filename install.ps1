@@ -1,11 +1,12 @@
 # mot installer for Windows (PowerShell 5.1+).
 #
 # Downloads the pre-built release binary from GitHub, verifies it against the
-# SHA-256 checksum published next to it, and installs mot.exe into ~\.local\bin.
+# SHA-256 checksum published next to it, and installs mot.exe into
+# %LOCALAPPDATA%\Programs\mot.
 #
 # Environment:
 #   MOT_VERSION      release tag to install, e.g. v0.1.0 (default: latest)
-#   MOT_INSTALL_DIR  install directory (default: ~\.local\bin)
+#   MOT_INSTALL_DIR  install directory (default: %LOCALAPPDATA%\Programs\mot)
 #   MOT_YES=1        skip the confirmation prompt
 #   MOT_REPO         GitHub owner/repo (default: GuillemCastro/mot)
 
@@ -14,7 +15,7 @@ $ProgressPreference = 'SilentlyContinue'
 
 $Repo = if ($env:MOT_REPO) { $env:MOT_REPO } else { 'GuillemCastro/mot' }
 $Version = if ($env:MOT_VERSION) { $env:MOT_VERSION } else { 'latest' }
-$InstallDir = if ($env:MOT_INSTALL_DIR) { $env:MOT_INSTALL_DIR } else { Join-Path $HOME '.local\bin' }
+$InstallDir = if ($env:MOT_INSTALL_DIR) { $env:MOT_INSTALL_DIR } else { Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\mot' }
 $GitHub = "https://github.com/$Repo"
 
 function Fail([string]$Message) {
