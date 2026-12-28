@@ -403,7 +403,8 @@ fn system_prompt(cwd: &std::path::Path) -> String {
          Use the tools instead of guessing: grep and glob to find code, read to view files, \
          edit and write to change them, bash to run commands, web_search and web_fetch for \
          current information online. `read` and `grep` print \
-         `line:hash` anchors; pass them to `edit` as start_anchor/end_anchor. Be concise.",
+         `line:hash` anchors; pass them to `edit` as anchors, \
+         one for every line you replace or delete. Be concise.",
         cwd.display()
     )
 }
@@ -536,7 +537,7 @@ mod tests {
     fn system_prompt_names_the_workspace_and_the_anchor_workflow() {
         let p = system_prompt(std::path::Path::new("/work/proj"));
         assert!(p.contains("/work/proj"));
-        for needle in ["grep", "read", "edit", "start_anchor"] {
+        for needle in ["grep", "read", "edit", "anchors"] {
             assert!(p.contains(needle), "{needle}");
         }
     }

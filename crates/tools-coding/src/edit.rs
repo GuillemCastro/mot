@@ -1,8 +1,10 @@
 //! `edit`: replace or insert lines addressed by hash anchors.
 //!
-//! The file is re-read and both anchors are verified against fresh hashes
-//! before anything is written. On any mismatch nothing is touched and the
-//! current lines (with fresh anchors) are returned so the model can retry.
+//! The caller names every line it replaces, so a change anywhere in the range
+//! since it was read is caught, not only at the endpoints. The file is re-read
+//! and all anchors are verified before anything is written. On any mismatch
+//! nothing is touched and the current lines (with fresh anchors) are returned
+//! so the model can retry.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -17,8 +19,11 @@ use crate::fsutil::{BINARY_PROBE_BYTES, atomic_write, io_error, looks_binary};
 use crate::lines::{self, Line, detect_eol, push_anchored, spans};
 use crate::paths::{self, Workspace};
 
-/// Context lines shown around a stale anchor and around a diff hunk.
+/// Context lines shown around the requested range in a rejection.
 const STALE_CONTEXT: usize = 3;
+/// Stale anchors listed one by one in a rejection.
+const MAX_LISTED: usize = 5;
+/// Context lines shown around a diff hunk.
 const DIFF_CONTEXT: usize = 2;
 /// Unchanged lines anchored on each side of the edit in the result.
 const ANCHOR_CONTEXT: usize = 3;
@@ -33,11 +38,13 @@ impl EditTool {
     }
 }
 
+// Unknown fields are errors: ignoring an `end_anchor` would edit fewer lines
+// than the model meant.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Input {
     path: String,
-    start_anchor: String,
-    end_anchor: Option<String>,
+    anchors: Vec<String>,
     replacement: String,
     #[serde(default)]
     insert_after: bool,
@@ -49,10 +56,10 @@ struct Anchor {
     hash: u16,
 }
 
-fn parse_anchor(field: &str, raw: &str) -> Result<Anchor, ToolError> {
+fn parse_anchor(raw: &str) -> Result<Anchor, ToolError> {
     let bad = || {
         ToolError::InvalidInput(format!(
-            "{field} {raw:?} is not a `line:hash` anchor like \"12:9a1f\" (copy it from read or grep output)"
+            "{raw:?} is not a `line:hash` anchor like \"12:9a1f\" (copy it from read or grep output)"
         ))
     };
     // Tolerate a pasted `12:9a1f | content`.
@@ -64,6 +71,35 @@ fn parse_anchor(field: &str, raw: &str) -> Result<Anchor, ToolError> {
     }
     let hash = u16::from_str_radix(hash, 16).map_err(|_| bad())?;
     Ok(Anchor { line, hash })
+}
+
+/// Anchors of consecutive lines, in order. Never empty.
+fn parse_anchors(raw: &[String]) -> Result<Vec<Anchor>, ToolError> {
+    let anchors = raw
+        .iter()
+        .map(|a| parse_anchor(a))
+        .collect::<Result<Vec<_>, _>>()?;
+    if anchors.is_empty() {
+        return Err(ToolError::InvalidInput(
+            "anchors needs at least one `line:hash` anchor".into(),
+        ));
+    }
+    for pair in anchors.windows(2) {
+        let (prev, next) = (pair[0].line, pair[1].line);
+        if next - 1 != prev {
+            // Only a gap can hide unread lines, not a reversed or repeated anchor.
+            let hint = if next > prev {
+                ". Read any lines you have not seen"
+            } else {
+                ""
+            };
+            return Err(ToolError::InvalidInput(format!(
+                "anchors must name every line of the range in order: line {prev} is followed by \
+                 line {next}{hint}"
+            )));
+        }
+    }
+    Ok(anchors)
 }
 
 /// Replacement text as lines. `""` is no lines (delete); one trailing newline
@@ -79,68 +115,48 @@ fn replacement_lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
-enum Problem {
-    Stale {
-        field: &'static str,
-        anchor: Anchor,
-        /// Anchor the line has now.
-        actual: String,
-    },
-    OutOfBounds {
-        field: &'static str,
-        anchor: Anchor,
-        total: usize,
-    },
+fn is_current(anchor: &Anchor, buf: &[u8], file_lines: &[Line]) -> bool {
+    file_lines
+        .get(anchor.line - 1)
+        .is_some_and(|line| lines::hash(line.content(buf)) == anchor.hash)
 }
 
-fn check(field: &'static str, anchor: Anchor, buf: &[u8], file_lines: &[Line]) -> Option<Problem> {
-    match file_lines.get(anchor.line - 1) {
-        None => Some(Problem::OutOfBounds {
-            field,
-            anchor,
-            total: file_lines.len(),
-        }),
-        Some(line) => {
-            let content = line.content(buf);
-            (lines::hash(content) != anchor.hash).then(|| Problem::Stale {
-                field,
-                anchor,
-                actual: lines::anchor(anchor.line, content),
-            })
-        }
-    }
-}
-
-fn rejection(shown: &str, buf: &[u8], file_lines: &[Line], problems: &[Problem]) -> ToolError {
+/// Explains which of `anchors` are stale and shows the whole range as it is
+/// now, since a retry has to name all of it.
+fn rejection(
+    shown: &str,
+    buf: &[u8],
+    file_lines: &[Line],
+    anchors: &[Anchor],
+    stale: &[&Anchor],
+) -> ToolError {
+    let total = file_lines.len();
     let mut msg =
         format!("Edit rejected: {shown} no longer matches your anchors. No changes were made.\n");
-    let mut show: BTreeSet<usize> = BTreeSet::new();
-    for p in problems {
-        match p {
-            Problem::Stale {
-                field,
-                anchor,
-                actual,
-            } => {
-                msg.push_str(&format!(
-                    "- {field} {}:{:04x} is stale: line {} is now {actual}\n",
-                    anchor.line, anchor.hash, anchor.line
-                ));
-                let lo = anchor.line.saturating_sub(1 + STALE_CONTEXT);
-                show.extend(lo..(anchor.line + STALE_CONTEXT).min(file_lines.len()));
+    for a in stale.iter().take(MAX_LISTED) {
+        let (n, hash) = (a.line, a.hash);
+        msg.push_str(&match file_lines.get(n - 1) {
+            Some(line) => format!(
+                "- anchor {n}:{hash:04x} is stale: line {n} is now {}\n",
+                lines::anchor(n, line.content(buf))
+            ),
+            None => {
+                format!("- anchor {n}:{hash:04x} is out of range: the file has {total} lines\n")
             }
-            Problem::OutOfBounds {
-                field,
-                anchor,
-                total,
-            } => {
-                msg.push_str(&format!(
-                    "- {field} {}:{:04x} is out of range: the file has {total} lines\n",
-                    anchor.line, anchor.hash
-                ));
-                show.extend(total.saturating_sub(2 * STALE_CONTEXT)..*total);
-            }
-        }
+        });
+    }
+    if stale.len() > MAX_LISTED {
+        msg.push_str(&format!(
+            "- and {} more anchors do not match\n",
+            stale.len() - MAX_LISTED
+        ));
+    }
+
+    let (first, last) = (anchors[0].line, anchors[anchors.len() - 1].line);
+    let lo = first.saturating_sub(1 + STALE_CONTEXT);
+    let mut show: BTreeSet<usize> = (lo..last.saturating_add(STALE_CONTEXT).min(total)).collect();
+    if last > total {
+        show.extend(total.saturating_sub(2 * STALE_CONTEXT)..total);
     }
     msg.push_str("Current lines:\n");
     let mut prev: Option<usize> = None;
@@ -155,7 +171,7 @@ fn rejection(shown: &str, buf: &[u8], file_lines: &[Line], problems: &[Problem])
     if show.is_empty() {
         msg.push_str("(file is empty)\n");
     }
-    msg.push_str("Retry with the current anchors.");
+    msg.push_str("Review the current lines, then retry with their anchors.");
     ToolError::Failed(msg)
 }
 
@@ -165,24 +181,25 @@ impl Tool for EditTool {
         ToolSpec {
             name: "edit".into(),
             description: "Edit an existing file by line anchors from `read`/`grep` output \
-                (`<line>:<hash>`). Replaces lines start_anchor..=end_anchor (end_anchor defaults \
-                to start_anchor) with `replacement`; an empty replacement deletes them. With \
-                `insert_after: true`, inserts `replacement` after end_anchor instead and removes \
-                nothing. Both anchors are verified against the file on disk first; if either is \
-                stale nothing is changed and the current lines with fresh anchors are returned. \
-                After an edit the result lists current anchors for the new lines and their \
-                 neighbours; other lines below keep their hashes but shift by the line-count change."
+                (`<line>:<hash>`). Replaces the lines named in `anchors` with `replacement`; an \
+                empty replacement deletes them. To change several lines, pass the anchor of every \
+                line in the range, in order, not just the first and last. With \
+                `insert_after: true`, pass one anchor: `replacement` is inserted after it and \
+                nothing is removed. All anchors are verified against the file on disk first; if \
+                any is stale nothing is changed and the current lines with fresh anchors are \
+                returned. After an edit the result lists current anchors for the new lines and \
+                their neighbours; other lines below keep their hashes but shift by the \
+                line-count change."
                 .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "File path, relative to the working directory"},
-                    "start_anchor": {"type": "string", "description": "First line to replace, e.g. \"12:9a1f\""},
-                    "end_anchor": {"type": "string", "description": "Last line to replace, e.g. \"15:c301\" (default: start_anchor)"},
-                    "replacement": {"type": "string", "description": "New text; lines separated by \\n. Empty string deletes the range."},
-                    "insert_after": {"type": "boolean", "description": "Insert after end_anchor instead of replacing (default false)"}
+                    "anchors": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Anchor of every line to replace, consecutive and in order, e.g. [\"12:9a1f\", \"13:04be\", \"14:c301\"]"},
+                    "replacement": {"type": "string", "description": "New text; lines separated by \\n. Empty string deletes the lines."},
+                    "insert_after": {"type": "boolean", "description": "Insert after the single anchor instead of replacing (default false)"}
                 },
-                "required": ["path", "start_anchor", "replacement"]
+                "required": ["path", "anchors", "replacement"]
             }),
         }
     }
@@ -197,22 +214,20 @@ impl Tool for EditTool {
 
     async fn execute(&self, input: Value, ctx: &ToolContext) -> Result<String, ToolError> {
         let input: Input = crate::parse_input(input)?;
-        let start = parse_anchor("start_anchor", &input.start_anchor)?;
-        let end = match &input.end_anchor {
-            Some(raw) => parse_anchor("end_anchor", raw)?,
-            None => start,
-        };
-        if end.line < start.line {
-            return Err(ToolError::InvalidInput(format!(
-                "end_anchor line {} is before start_anchor line {}",
-                end.line, start.line
-            )));
-        }
+        let anchors = parse_anchors(&input.anchors)?;
+        let (start, end) = (anchors[0], anchors[anchors.len() - 1]);
         let new_lines = replacement_lines(&input.replacement);
-        if input.insert_after && new_lines.is_empty() {
-            return Err(ToolError::InvalidInput(
-                "insert_after needs a non-empty replacement".into(),
-            ));
+        if input.insert_after {
+            if new_lines.is_empty() {
+                return Err(ToolError::InvalidInput(
+                    "insert_after needs a non-empty replacement".into(),
+                ));
+            }
+            if anchors.len() > 1 {
+                return Err(ToolError::InvalidInput(
+                    "insert_after takes one anchor: the line to insert after".into(),
+                ));
+            }
         }
 
         let ws = Workspace::new(&ctx.cwd, self.config.allow_outside_cwd).await?;
@@ -232,13 +247,12 @@ impl Tool for EditTool {
         }
         let file_lines = spans(&buf);
 
-        let mut problems: Vec<Problem> = Vec::new();
-        problems.extend(check("start_anchor", start, &buf, &file_lines));
-        if end != start {
-            problems.extend(check("end_anchor", end, &buf, &file_lines));
-        }
-        if !problems.is_empty() {
-            return Err(rejection(&shown, &buf, &file_lines, &problems));
+        let stale: Vec<&Anchor> = anchors
+            .iter()
+            .filter(|a| !is_current(a, &buf, &file_lines))
+            .collect();
+        if !stale.is_empty() {
+            return Err(rejection(&shown, &buf, &file_lines, &anchors, &stale));
         }
 
         // Splice. `first` is the 0-based index of the first old line affected.

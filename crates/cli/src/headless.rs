@@ -581,7 +581,7 @@ mod tests {
         let d = |name, input| describe_call(name, &input);
         assert_eq!(d("read", json!({"path": "a.rs"})), "a.rs");
         assert_eq!(
-            d("edit", json!({"path": "a.rs", "start_anchor": "1:abcd"})),
+            d("edit", json!({"path": "a.rs", "anchors": ["1:abcd"]})),
             "a.rs"
         );
         assert_eq!(d("write", json!({"path": "n.rs", "content": "x"})), "n.rs");
